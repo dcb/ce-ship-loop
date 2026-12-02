@@ -1,0 +1,18 @@
+# tools.pin - pinned upstream quality tools (mutator, crapper, dryer)
+#
+# Read by scripts/tools-sync.sh with sed/grep, not a YAML parser. Exactly one
+# <TOOL>_REF line and one <TOOL>_SHA256 line per tool are required.
+#
+# <TOOL>_REF is a full 40-character commit sha, never a branch or a tag: both
+# move, and the digest below is the whole point of this file. GitHub serves a
+# byte-stable archive per commit, so the digest is the sha256 of
+#   https://github.com/unclebob/<tool>/archive/<ref>.tar.gz
+#
+# Move them with `scripts/tools-sync.sh --repin`, which recomputes the digests
+# and regenerates tools.requirements.txt.
+DRYER_REF=66ff6d21a42c04afcad89c78a80066176d1294b0
+DRYER_SHA256=94609c58e1d35a74fba0f9b9385deddbd824d4cb00aa8c842436423eae20f62e
+CRAPPER_REF=6fd92c4c9bcc56efb64a2f8743d5a2993bcfd42d
+CRAPPER_SHA256=b132c09e2902da8e433e6b372cdfc84a6af61a79a32b52e148f3bfdef8eaa77d
+MUTATOR_REF=a5a0cb803b66e0cdb8bf471b3b08af701d424a41
+MUTATOR_SHA256=6c104b9c5db1a85bec98c815e77baa5f458364242abdd41747ad0581dcdae7c3

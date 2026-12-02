@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+# replace - exact (literal) replacement in a file, exactly one match.
+#
+# Usage:
+#   replace FILE --old TEXT --new TEXT
+#   replace FILE --old-file PATH --new-file PATH     (multi-line blocks)
+#   replace FILE --old TEXT --new TEXT --all         (every match; prints the count)
+# TEXT is literal, not a regex. Fails (exit 1) when the old text matches 0
+# times, or more than once without --all. On 0 matches it prints the closest
+# line; on several, their line numbers. On success it prints the replaced
+# region with 3 lines of context and line numbers. The file's mode and its
+# trailing newline are kept; the file is written through a temp file in the
+# same directory and moved over it. Files holding NUL bytes are refused.
+# Exit codes: 0 done, 1 no unique match, 64 usage.
+
+. "$(dirname "$(readlink -f "$0")")/_conf.sh"
+
+file=; old=; new=; oldf=; newf=; all=0; have_old=0; have_new=0
+[ $# -ge 1 ] || usage_exit "$0"
+file="$1"; shift
+[ "$file" != -h ] && [ "$file" != --help ] || usage_exit "$0"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --old) [ $# -ge 2 ] || usage_exit "$0"; old="$2"; have_old=1; shift 2 ;;
+    --new) [ $# -ge 2 ] || usage_exit "$0"; new="$2"; have_new=1; shift 2 ;;
+    --old-file) [ $# -ge 2 ] || usage_exit "$0"; oldf="$2"; shift 2 ;;
+    --new-file) [ $# -ge 2 ] || usage_exit "$0"; newf="$2"; shift 2 ;;
+    --all) all=1; shift ;;
+    *) usage_exit "$0" ;;
+  esac
+done
+readfile() { # exact bytes into REPLY, trailing newlines kept
+  REPLY=$(cat -- "$1"; printf x) || return 1
+  REPLY="${REPLY%x}"
+}
+if [ -n "$oldf" ]; then readfile "$oldf" || { echo "replace: cannot read $oldf" >&2; exit 64; }; old="$REPLY"; have_old=1; fi
+if [ -n "$newf" ]; then readfile "$newf" || { echo "replace: cannot read $newf" >&2; exit 64; }; new="$REPLY"; have_new=1; fi
+[ "$have_old" = 1 ] && [ "$have_new" = 1 ] || usage_exit "$0"
+[ -n "$old" ] || { echo "replace: the old text is empty" >&2; exit 64; }
+[ -f "$file" ] || { echo "replace: no such file: $file" >&2; exit 1; }
+target=$(readlink -f -- "$file")
+if [ "$(tr -d '\0' < "$target" | wc -c)" -ne "$(wc -c < "$target")" ]; then
+  echo "replace: $file holds NUL bytes; refused" >&2; exit 1
+fi
+readfile "$target"; content="$REPLY"
+
+newlines() { local t="${1//[!$'\n']/}"; echo "${#t}"; }
+
+# find the matches: prefix lengths of each match start
+count=0; rest="$content"; consumed=0; starts=()
+while [[ "$rest" == *"$old"* ]]; do
+  pre="${rest%%"$old"*}"
+  starts+=($(( consumed + ${#pre} )))
+  consumed=$(( consumed + ${#pre} + ${#old} ))
+  rest="${rest#*"$old"}"
+  count=$((count + 1))
+done
+
+if [ "$count" -eq 0 ]; then
+  echo "replace: no match in $file" >&2
+  first="${old%%$'\n'*}"
+  first="${first:0:200}"
+  FIRST="$first" LC_ALL=C awk '
+    function lcs(a, b,   la, lb, i, j, best, prev, cur, k) {
+      la = length(a); lb = length(b); best = 0
+      for (j = 0; j <= lb; j++) prev[j] = 0
+      for (i = 1; i <= la; i++) {
+        cur[0] = 0
+        for (j = 1; j <= lb; j++) {
+          if (substr(a, i, 1) == substr(b, j, 1)) { cur[j] = prev[j-1] + 1; if (cur[j] > best) best = cur[j] } else cur[j] = 0
+        }
+        for (j = 0; j <= lb; j++) prev[j] = cur[j]
+      }
+      return best
+    }
+    BEGIN { first = ENVIRON["FIRST"]; n = split(first, w, /[ \t]+/); nt = 0
+      for (i = 1; i <= n; i++) if (length(w[i]) >= 3) tok[++nt] = w[i]
+      fw = ""; for (i = 1; i <= n; i++) if (w[i] != "") { fw = w[i]; break } }
+    { cand = 0
+      for (i = 1; i <= nt; i++) if (index($0, tok[i])) { cand = 1; break }
+      if (!cand) next
+      if (++checked > 3000) next
+      s = lcs(first, substr($0, 1, 400))
+      if (s > best) { best = s; bl = NR; bt = $0 }
+    }
+    { if (fw != "" && index($0, fw) && fwn < 5) { fwn++; fwl[fwn] = NR; fwt[fwn] = $0 } }
+    END {
+      if (best >= 3) printf "closest line (shares %d characters with the first line of the old text):\n%6d  %s\n", best, bl, substr(bt, 1, 300)
+      else if (fwn > 0) { print "lines containing the first word:"; for (i = 1; i <= fwn; i++) printf "%6d  %s\n", fwl[i], substr(fwt[i], 1, 300) }
+      else print "no similar line found"
+    }' "$target" >&2
+  exit 1
+fi
+
+if [ "$count" -gt 1 ] && [ "$all" = 0 ]; then
+  echo "replace: $count matches in $file (use --all, or make the old text longer); at lines:" >&2
+  for s in "${starts[@]}"; do
+    echo "  $(( $(newlines "${content:0:$s}") + 1 ))" >&2
+  done
+  exit 1
+fi
+
+# build the new content (no pattern substitution: the text may hold glob characters and &)
+out=; rest="$content"
+while [[ "$rest" == *"$old"* ]]; do
+  pre="${rest%%"$old"*}"
+  out+="$pre$new"
+  rest="${rest#*"$old"}"
+done
+out+="$rest"
+
+dir=$(dirname -- "$target")
+tmp=$(mktemp "$dir/.replace.XXXXXX") || { echo "replace: cannot write in $dir" >&2; exit 1; }
+trap 'rm -f "$tmp"' EXIT
+printf '%s' "$out" > "$tmp"
+chmod --reference="$target" "$tmp" 2>/dev/null
+chown --reference="$target" "$tmp" 2>/dev/null
+mv -f "$tmp" "$target"
+trap - EXIT
+
+if [ "$all" = 1 ]; then
+  lines=()
+  for s in "${starts[@]}"; do lines+=("$(( $(newlines "${content:0:$s}") + 1 ))"); done
+  echo "replace: $count replacements in $file (original lines: ${lines[*]})"
+  exit 0
+fi
+s="${starts[0]}"
+first=$(( $(newlines "${content:0:$s}") + 1 ))
+last=$(( first + $(newlines "$new") ))
+[[ "$new" == *$'\n' ]] && [ "$last" -gt "$first" ] && last=$((last - 1))
+echo "replace: $file lines $first-$last replaced"
+awk -v a=$((first - 3)) -v b=$((last + 3)) -v f="$first" -v l="$last" \
+  'NR>=a && NR<=b {printf "%s %6d  %s\n", (NR>=f && NR<=l ? ">" : " "), NR, $0} NR>b {exit}' "$target"

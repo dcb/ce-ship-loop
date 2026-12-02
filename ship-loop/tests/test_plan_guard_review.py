@@ -1,0 +1,594 @@
+"""Tests for plan-guard's severity gate, round cap, loop signals and auto-allowed files.
+
+Every test builds a throwaway git repo and a throwaway runs root, then drives
+plan-guard.py as a subprocess and asserts on the printed word and exit code,
+which is the contract the skills depend on. Git is isolated from the real
+user's configuration and identity: the global and system configs are disabled
+and the identity comes from environment variables that name nobody.
+
+Run: python3 -m unittest discover -s ~/.claude/skills/ship-loop/tests -v
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "plan-guard.py"
+
+PLAN = """---
+artifact_readiness: implementation-ready
+execution: code
+---
+
+# Feature - one-unit implementation plan
+
+## Goal Capsule
+
+Make foo do the thing.
+
+## Implementation Units
+
+### U1. Foo
+
+**Goal:** foo does the thing
+**Dependencies:** none
+**Files:** `pkg/foo.go`
+**Approach:**
+1. change foo
+**Test scenarios:** foo does the thing
+
+## Verification Contract
+
+`go test ./...`
+
+## Definition of Done
+
+foo does the thing.
+
+## Scope Boundaries
+
+Non-goals: everything else.
+
+### Deferred to Follow-Up Work
+
+nothing.
+"""
+
+RUN = "r1"
+UNIT = "U1"
+
+
+class Harness(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="plan-guard-test-")).resolve()
+        self.addCleanup(shutil.rmtree, str(self.tmp), True)
+        self.repo = self.tmp / "repo"
+        self.runs = self.tmp / "runs"
+        self.repo.mkdir()
+        self.env = dict(os.environ)
+        self.env.update(
+            {
+                "GIT_CONFIG_GLOBAL": "/dev/null",
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_AUTHOR_NAME": "Test",
+                "GIT_AUTHOR_EMAIL": "test@example.invalid",
+                "GIT_COMMITTER_NAME": "Test",
+                "GIT_COMMITTER_EMAIL": "test@example.invalid",
+                "SHIP_LOOP_RUNS_ROOT": str(self.runs),
+            }
+        )
+        self.env.pop("GIT_DIR", None)
+        self.git("init", "-q")
+        self.write("pkg/foo.go", "package pkg\n")
+        self.write("pkg/existing_test.go", "package pkg\n")
+        self.write("docs/plan.md", PLAN)
+        self.commit("base")
+        proc = self.guard("lock", "--run-id", RUN, "--plan", "docs/plan.md", "--repo", str(self.repo))
+        self.assertEqual(proc[0], "LOCKED", proc)
+        proc = self.guard("packet", "--run-id", RUN, "--unit", UNIT)
+        self.assertEqual(proc[0], "PREPARED", proc)
+
+    # ------------------------------------------------------------ plumbing
+
+    def git(self, *args):
+        proc = subprocess.run(
+            ["git", "-C", str(self.repo)] + list(args),
+            env=self.env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return proc.stdout
+
+    def write(self, rel, text):
+        path = self.repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    def commit(self, message):
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", message)
+
+    def conf(self, text):
+        self.write(".plan-guard.conf", text)
+
+    def guard(self, *args):
+        """(word, json-or-None, returncode, stderr) of one plan-guard invocation."""
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPT)] + list(args),
+            env=self.env,
+            cwd=str(self.repo),
+            capture_output=True,
+            text=True,
+        )
+        lines = proc.stdout.splitlines()
+        word = lines[0] if lines else ""
+        body = None
+        if len(lines) > 1:
+            try:
+                body = json.loads(lines[1])
+            except ValueError:
+                body = None
+        return word, body, proc.returncode, proc.stderr
+
+    def findings(self, items, unit=UNIT):
+        path = self.tmp / "findings.json"
+        path.write_text(json.dumps({"unit": unit, "findings": items}), encoding="utf-8")
+        return self.guard("findings", "--run-id", RUN, "--unit", unit, "--file", str(path))
+
+    def verdict(self, kind="conforms"):
+        man = self.manifest()
+        path = self.tmp / "verdict.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "unit": UNIT,
+                    "plan_digest": man["plan_digest"],
+                    "verdict": kind,
+                    "extra_work": [],
+                    "missing_work": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        return self.guard("verdict", "--run-id", RUN, "--unit", UNIT, "--file", str(path))
+
+    def result(self, requested):
+        path = self.tmp / "result.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "terminal_status": "scope_expansion",
+                    "summary": "needs more paths",
+                    "changed_files": [],
+                    "evidence": [],
+                    "scope_expansion": {"requested_paths": requested, "reason": "tests"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        out = self.guard("result", "--run-id", RUN, "--unit", UNIT, "--file", str(path))
+        if out[0] == "BLOCKED":
+            self.skipTest("Compound Engineering result schema is not installed here")
+        return out
+
+    def manifest_file(self):
+        return self.runs / RUN / "manifest.json"
+
+    def manifest(self):
+        return json.loads(self.manifest_file().read_text(encoding="utf-8"))
+
+    def edit_manifest(self, fn):
+        man = self.manifest()
+        fn(man)
+        self.manifest_file().write_text(json.dumps(man), encoding="utf-8")
+
+    def log_entries(self):
+        path = self.runs / RUN / "log.jsonl"
+        if not path.exists():
+            return []
+        return [json.loads(ln) for ln in path.read_text(encoding="utf-8").splitlines() if ln]
+
+
+def blocking(title, **kw):
+    item = {"title": title, "severity": "high"}
+    item.update(kw)
+    return item
+
+
+def low(title, **kw):
+    item = {"title": title, "severity": "low"}
+    item.update(kw)
+    return item
+
+
+class SeverityGate(Harness):
+    def test_clean_round(self):
+        word, body, rc, _ = self.findings([])
+        self.assertEqual((word, rc), ("FINDINGS_CLEAR", 0))
+        self.assertEqual(body["round"], 1)
+
+    def test_low_only_is_nonblocking(self):
+        word, body, rc, _ = self.findings([low("a nit"), low("another nit", file="pkg/foo.go")])
+        self.assertEqual((word, rc), ("FINDINGS_NONBLOCKING", 0))
+        self.assertEqual(sorted(body["nonblocking"]), ["a nit", "another nit"])
+        self.assertIn("no re-review is required", body["next"])
+        rnd = self.manifest()["unit_state"][UNIT]["review_rounds"][0]
+        self.assertEqual(rnd["blocking"], [])
+        self.assertEqual(len(rnd["nonblocking"]), 2)
+        self.assertEqual(rnd["fix_origin_blocking"], 0)
+        self.assertEqual(rnd["nonblocking"][0]["severity"], "low")
+
+    def test_medium_unreachable_is_nonblocking(self):
+        word, _, rc, _ = self.findings([{"title": "odd input", "severity": "medium", "reachable": False}])
+        self.assertEqual((word, rc), ("FINDINGS_NONBLOCKING", 0))
+
+    def test_medium_reachable_by_default_blocks(self):
+        word, body, rc, _ = self.findings([{"title": "real bug", "severity": "medium"}])
+        self.assertEqual((word, rc), ("FINDINGS_RECORDED", 0))
+        self.assertEqual((body["count"], body["blocking_count"]), (1, 1))
+        self.assertNotIn("hint", body)
+
+    def test_missing_severity_blocks_with_hint(self):
+        word, body, rc, _ = self.findings([{"title": "reviewer forgot severity"}])
+        self.assertEqual((word, rc), ("FINDINGS_RECORDED", 0))
+        self.assertEqual(body["blocking_count"], 1)
+        self.assertIn("no severity", body["hint"])
+
+    def test_invalid_fields_are_refused(self):
+        for item in (
+            {"title": "x", "severity": "urgent"},
+            {"title": "x", "severity": "low", "reachable": "no"},
+            {"title": "x", "severity": "low", "origin": "me"},
+        ):
+            word, body, rc, _ = self.findings([item])
+            self.assertEqual((word, rc), ("REFUSED", 1), item)
+            self.assertTrue(body["errors"])
+
+    def test_mixed_round_records_both_sets(self):
+        word, body, _, _ = self.findings([blocking("real"), low("nit")])
+        self.assertEqual(word, "FINDINGS_RECORDED")
+        self.assertEqual((body["count"], body["blocking_count"]), (2, 1))
+        rnd = self.manifest()["unit_state"][UNIT]["review_rounds"][0]
+        self.assertEqual(len(rnd["blocking"]), 1)
+        self.assertEqual([n["title"] for n in rnd["nonblocking"]], ["nit"])
+
+
+class Verdict(Harness):
+    def test_refused_with_no_rounds(self):
+        word, _, rc, err = self.verdict()
+        self.assertEqual((word, rc), ("REFUSED", 1))
+        self.assertIn("no review round recorded for U1", err)
+        self.assertIn("plan-guard.py findings", err)
+
+    def test_refused_when_last_round_blocking(self):
+        self.findings([blocking("open defect")])
+        word, body, rc, err = self.verdict()
+        self.assertEqual((word, rc), ("REFUSED", 1))
+        self.assertIn("record a new review round before the verdict", err)
+        self.assertEqual(len(body["blocking"]), 1)
+
+    def test_minted_after_clean_round(self):
+        self.findings([blocking("open defect")])
+        self.findings([])
+        word, body, rc, _ = self.verdict()
+        self.assertEqual((word, rc), ("VERDICT_CLEAN", 0))
+        self.assertNotIn("nonblocking_at_verdict", body)
+
+    def test_minted_after_nonblocking_round_with_note(self):
+        self.findings([low("minor one"), low("minor two")])
+        word, body, rc, _ = self.verdict()
+        self.assertEqual((word, rc), ("VERDICT_CLEAN", 0))
+        self.assertEqual(sorted(body["nonblocking_at_verdict"]), ["minor one", "minor two"])
+        notes = [e for e in self.log_entries() if e["kind"] == "note" and "at verdict" in e["text"]]
+        self.assertEqual(len(notes), 1)
+        self.assertIn("minor one", notes[0]["text"])
+        self.assertEqual(notes[0]["because"], "severity gate")
+
+    def test_drift_verdict_does_not_need_rounds(self):
+        man = self.manifest()
+        path = self.tmp / "drift.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "unit": UNIT,
+                    "plan_digest": man["plan_digest"],
+                    "verdict": "drift",
+                    "extra_work": ["added x"],
+                    "missing_work": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        word, _, rc, _ = self.guard("verdict", "--run-id", RUN, "--unit", UNIT, "--file", str(path))
+        self.assertEqual((word, rc), ("VERDICT_DRIFT", 1))
+
+
+class RoundCap(Harness):
+    def design_review(self, reason="state table written"):
+        table = self.tmp / "table.md"
+        table.write_text("| input | state | must happen |\n", encoding="utf-8")
+        return self.guard(
+            "design-review", "--run-id", RUN, "--unit", UNIT, "--file", str(table), "--reason", reason
+        )
+
+    def test_cap_at_round_four_then_escalate(self):
+        for title in ("a", "b", "c"):
+            self.assertEqual(self.findings([blocking(title)])[0], "FINDINGS_RECORDED")
+        word, body, rc, err = self.findings([blocking("d")])
+        self.assertEqual((word, rc), ("LOOP_STOP", 1))
+        self.assertEqual((body["route"], body["signals"], body["round_cap"]), ("design-review", ["cap"], 4))
+        self.assertEqual(body["blocking"], ["d"])
+        self.assertIn("state table", err)
+        self.assertEqual(self.manifest()["unit_state"][UNIT]["loop_state"], "design-review-required")
+        # Still blocked and no design review: the same route, not a skip ahead.
+        word, body, _, _ = self.findings([blocking("e")])
+        self.assertEqual((word, body["route"]), ("LOOP_STOP", "design-review"))
+        self.assertEqual(self.design_review()[0], "DESIGN_REVIEW_RECORDED")
+        word, body, rc, err = self.findings([blocking("f")])
+        self.assertEqual((word, rc, body["route"]), ("LOOP_STOP", 1, "escalate"))
+        self.assertIn("ship-models.py resolve --harness claude --role exceptional --step 1", err)
+        notes = [e for e in self.log_entries() if e["kind"] == "note" and "LOOP_STOP" in e["text"]]
+        self.assertEqual(len(notes), 3)
+        self.assertTrue([e for e in self.log_entries() if e["kind"] == "decision"])
+
+    def test_nonblocking_round_never_hits_cap(self):
+        for _ in range(5):
+            self.assertEqual(self.findings([low("nit")])[0], "FINDINGS_NONBLOCKING")
+
+    def test_cap_configurable(self):
+        self.conf("MAX_REVIEW_ROUNDS=5\n")
+        for n in range(4):
+            self.assertEqual(self.findings([blocking("f%d" % n)])[0], "FINDINGS_RECORDED")
+        word, body, _, _ = self.findings([blocking("f4")])
+        self.assertEqual((word, body["route"]), ("LOOP_STOP", "design-review"))
+        self.assertEqual(body["round_cap"], 5)
+
+    def test_cap_typo_is_refused_and_records_nothing(self):
+        self.conf("MAX_REVIEW_ROUNDS=abc\n")
+        word, _, rc, err = self.findings([blocking("a")])
+        self.assertEqual((word, rc), ("REFUSED", 1))
+        self.assertIn("MAX_REVIEW_ROUNDS", err)
+        self.assertFalse(self.manifest()["unit_state"][UNIT].get("review_rounds"))
+        # A round with no blocking findings never consults the cap.
+        self.assertEqual(self.findings([])[0], "FINDINGS_CLEAR")
+
+    def test_cap_zero_is_refused(self):
+        self.conf("MAX_REVIEW_ROUNDS=0\n")
+        self.assertEqual(self.findings([blocking("a")])[0], "REFUSED")
+
+    def test_cap_beats_repeating_and_mentions_it(self):
+        self.conf("MAX_REVIEW_ROUNDS=2\n")
+        self.findings([blocking("same")])
+        word, body, _, _ = self.findings([blocking("same")])
+        self.assertEqual(word, "LOOP_STOP")
+        self.assertEqual(body["signals"], ["cap"])
+        self.assertEqual(body["repeated"], ["same"])
+
+
+class FixNotFalling(Harness):
+    def setUp(self):
+        super().setUp()
+        self.conf("MAX_REVIEW_ROUNDS=9\n")
+
+    def test_not_before_round_three(self):
+        self.assertEqual(self.findings([blocking("a", origin="fix")])[0], "FINDINGS_RECORDED")
+        self.assertEqual(self.findings([blocking("b", origin="fix")])[0], "FINDINGS_RECORDED")
+        word, body, rc, err = self.findings([blocking("c", origin="fix")])
+        self.assertEqual((word, rc), ("LOOP_STOP", 1))
+        self.assertEqual((body["route"], body["signals"]), ("design-review", ["fix-not-falling"]))
+        self.assertIn("state table", err)
+
+    def test_falling_count_does_not_fire(self):
+        self.findings([blocking("a", origin="fix"), blocking("b", origin="fix")])
+        self.findings([blocking("c", origin="fix"), blocking("d", origin="fix")])
+        word, _, _, _ = self.findings([blocking("e", origin="fix")])
+        self.assertEqual(word, "FINDINGS_RECORDED")
+
+    def test_medium_unreachable_fix_counts(self):
+        # Medium-or-worse is a loop signal, not the blocking rule.
+        medium = {"title": "m", "severity": "medium", "reachable": False, "origin": "fix"}
+        self.findings([blocking("a"), dict(medium, title="m1")])
+        self.findings([blocking("b"), dict(medium, title="m2")])
+        word, body, _, _ = self.findings([blocking("c"), dict(medium, title="m3")])
+        self.assertEqual((word, body["signals"]), ("LOOP_STOP", ["fix-not-falling"]))
+
+    def test_low_fix_origin_does_not_count(self):
+        self.findings([blocking("a"), low("l1", origin="fix")])
+        self.findings([blocking("b"), low("l2", origin="fix")])
+        word, _, _, _ = self.findings([blocking("c"), low("l3", origin="fix")])
+        self.assertEqual(word, "FINDINGS_RECORDED")
+
+    def test_nonblocking_round_while_design_review_required_proceeds(self):
+        for title in ("a", "b", "c"):
+            self.findings([blocking(title, origin="fix")])
+        self.assertEqual(self.findings([low("c")])[0], "FINDINGS_NONBLOCKING")
+        self.assertEqual(self.manifest()["unit_state"][UNIT]["loop_state"], "design-review-required")
+        word, _, _, _ = self.verdict()
+        self.assertEqual(word, "LOOP_STOPPED")
+
+    def test_every_signal_that_fired_is_named(self):
+        self.conf("MAX_REVIEW_ROUNDS=3\n")
+        self.findings([blocking("a", origin="fix")])
+        self.findings([blocking("b", origin="fix")])
+        word, body, _, _ = self.findings([blocking("c", origin="fix")])
+        self.assertEqual((word, body["signals"]), ("LOOP_STOP", ["cap", "fix-not-falling"]))
+
+
+class Repeating(Harness):
+    def setUp(self):
+        super().setUp()
+        self.conf("MAX_REVIEW_ROUNDS=9\n")
+
+    def test_repeated_low_is_ignored(self):
+        self.findings([blocking("real one"), low("same nit")])
+        word, _, rc, _ = self.findings([blocking("real two"), low("same nit")])
+        self.assertEqual((word, rc), ("FINDINGS_RECORDED", 0))
+
+    def test_repeated_high_fires(self):
+        self.findings([blocking("same defect")])
+        word, body, rc, _ = self.findings([blocking("same defect")])
+        self.assertEqual((word, rc), ("REPEATING", 1))
+        self.assertEqual(body["route"], "new-builder")
+        word, body, _, _ = self.findings([blocking("same defect")])
+        self.assertEqual((word, body["route"], body["signals"]), ("LOOP_STOP", "design-review", ["repeating"]))
+
+    def test_low_then_blocking_same_title_is_not_a_repeat(self):
+        self.findings([low("shape")])
+        word, _, _, _ = self.findings([blocking("shape")])
+        self.assertEqual(word, "FINDINGS_RECORDED")
+
+
+class OldFormat(Harness):
+    OLD = {"round": 1, "fingerprints": ["::old defect"], "repeated": [], "repeat_streak": 0}
+
+    def inject(self, **extra):
+        def fn(man):
+            man["unit_state"][UNIT]["review_rounds"] = [dict(self.OLD)]
+            man["unit_state"][UNIT].update(extra)
+
+        self.edit_manifest(fn)
+
+    def test_old_round_loads_and_blocks_verdict(self):
+        self.inject()
+        word, body, rc, _ = self.verdict()
+        self.assertEqual((word, rc), ("REFUSED", 1))
+        self.assertEqual(body["blocking"], ["::old defect"])
+        self.assertEqual(self.guard("status", "--run-id", RUN)[0], "STATUS")
+
+    def test_old_round_fingerprints_count_for_repeating(self):
+        self.conf("MAX_REVIEW_ROUNDS=9\n")
+        self.inject()
+        word, body, _, _ = self.findings([blocking("old defect")])
+        self.assertEqual(word, "REPEATING")
+        self.assertEqual(body["round"], 2)
+
+    def test_old_round_has_no_fix_count(self):
+        self.conf("MAX_REVIEW_ROUNDS=9\n")
+        self.inject()
+        word, _, _, _ = self.findings([blocking("new", origin="fix")])
+        self.assertEqual(word, "FINDINGS_RECORDED")
+
+    def test_old_design_pass_counts_as_a_design_review_done(self):
+        self.conf("MAX_REVIEW_ROUNDS=9\n")
+        self.inject(design_pass={"required_at_round": 1})
+        word, body, _, _ = self.findings([blocking("new")])
+        self.assertEqual((word, body["route"]), ("LOOP_STOP", "escalate"))
+
+
+class Status(Harness):
+    def test_status_reports_rounds_and_loop_state(self):
+        out = self.guard("status", "--run-id", RUN)
+        unit = out[1]["units"][UNIT]
+        self.assertEqual(
+            (unit["review_rounds"], unit["loop_state"], unit["design_review_done_at_round"]),
+            (0, "open", None),
+        )
+        for n in range(4):
+            self.findings([blocking("f%d" % n)])
+        unit = self.guard("status", "--run-id", RUN)[1]["units"][UNIT]
+        self.assertEqual(unit["review_rounds"], 4)
+        self.assertEqual(unit["rounds_counted"], 4)
+        self.assertEqual(unit["loop_state"], "design-review-required")
+
+
+class AutoAllowResult(Harness):
+    def test_new_test_beside_declared_file_is_allowed(self):
+        word, body, rc, _ = self.result(["pkg/foo_test.go"])
+        self.assertEqual((word, rc), ("RESULT_RECORDED", 0))
+        self.assertEqual(body["auto_allowed"], {"pkg/foo_test.go": "new-test"})
+        self.assertEqual(
+            self.manifest()["unit_state"][UNIT]["auto_allowed"], {"pkg/foo_test.go": "new-test"}
+        )
+        self.assertTrue([e for e in self.log_entries() if "auto-allowed" in e["text"]])
+
+    def test_existing_test_still_expands_scope(self):
+        word, body, rc, _ = self.result(["pkg/existing_test.go"])
+        self.assertEqual((word, rc), ("SCOPE_EXPANSION", 1))
+        self.assertEqual(body["requested_paths"], ["pkg/existing_test.go"])
+
+    def test_mixed_request_keeps_only_the_remainder(self):
+        word, body, rc, _ = self.result(["pkg/foo_test.go", "other/thing.go"])
+        self.assertEqual((word, rc), ("SCOPE_EXPANSION", 1))
+        self.assertEqual(body["requested_paths"], ["other/thing.go"])
+        self.assertEqual(body["auto_allowed"], {"pkg/foo_test.go": "new-test"})
+
+    def test_new_test_elsewhere_is_not_beside_declared_code(self):
+        word, _, _, _ = self.result(["unrelated/bar_test.go"])
+        self.assertEqual(word, "SCOPE_EXPANSION")
+
+    def test_testdata_beside_declared_code(self):
+        word, body, _, _ = self.result(["pkg/testdata/case.json"])
+        self.assertEqual(word, "RESULT_RECORDED")
+        self.assertEqual(body["auto_allowed"], {"pkg/testdata/case.json": "new-test"})
+
+    def test_non_test_new_file_still_expands_scope(self):
+        word, _, _, _ = self.result(["pkg/bar.go"])
+        self.assertEqual(word, "SCOPE_EXPANSION")
+
+    def test_generated_glob_is_allowed_even_when_existing(self):
+        self.write("gen/api.pb.go", "package gen\n")
+        self.commit("generated file at base")
+        # The glob lives in the config file, which is read fresh on each call.
+        self.conf("AUTO_ALLOW_GENERATED=gen/*.pb.go, **/*.snap\n")
+        word, body, rc, _ = self.result(["gen/api.pb.go"])
+        self.assertEqual((word, rc), ("RESULT_RECORDED", 0))
+        self.assertEqual(body["auto_allowed"], {"gen/api.pb.go": "generated"})
+
+    def test_generated_glob_unset_means_expansion(self):
+        word, _, _, _ = self.result(["gen/api.pb.go"])
+        self.assertEqual(word, "SCOPE_EXPANSION")
+
+
+class AutoAllowAudit(Harness):
+    def land(self, files):
+        for rel, text in files.items():
+            self.write(rel, text)
+        self.commit("land unit\n\nPlan-Unit: U1\nShip-Token: %s" % ("a" * 32))
+
+    def test_new_test_is_reported_not_unexpected(self):
+        self.land({"pkg/foo.go": "package pkg\n// changed\n", "pkg/foo_test.go": "package pkg\n"})
+        word, body, _, _ = self.guard("audit", "--run-id", RUN)
+        self.assertIn(word, ("AUDIT_CLEAN", "AUDIT_DRIFT"))
+        self.assertEqual(body["auto_allowed_files"], {UNIT: {"pkg/foo_test.go": "new-test"}})
+        self.assertNotIn(UNIT, body["unexpected_files"])
+        self.assertTrue([a for a in body["advisory"] if "auto_allowed_files" in a])
+
+    def test_edited_existing_test_is_unexpected(self):
+        self.land({"pkg/foo.go": "package pkg\n// changed\n", "pkg/existing_test.go": "package pkg\n// weakened\n"})
+        _, body, _, _ = self.guard("audit", "--run-id", RUN)
+        self.assertEqual(body["unexpected_files"], {UNIT: ["pkg/existing_test.go"]})
+        self.assertEqual(body["auto_allowed_files"], {})
+
+    def test_generated_glob_is_reported(self):
+        self.conf("AUTO_ALLOW_GENERATED=gen/*\n")
+        self.commit("config")
+        self.land({"pkg/foo.go": "package pkg\n// changed\n", "gen/out.txt": "x\n"})
+        _, body, _, _ = self.guard("audit", "--run-id", RUN)
+        self.assertEqual(body["auto_allowed_files"], {UNIT: {"gen/out.txt": "generated"}})
+        self.assertNotIn(UNIT, body["unexpected_files"])
+
+    def test_no_auto_allowed_means_no_advisory(self):
+        self.land({"pkg/foo.go": "package pkg\n// changed\n"})
+        _, body, _, _ = self.guard("audit", "--run-id", RUN)
+        self.assertEqual(body["auto_allowed_files"], {})
+        self.assertFalse([a for a in body["advisory"] if "auto_allowed_files" in a])
+
+
+class Cli(unittest.TestCase):
+    def test_help_works(self):
+        for args in (["--help"], ["findings", "--help"]):
+            proc = subprocess.run(
+                [sys.executable, str(SCRIPT)] + args, capture_output=True, text=True
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("FINDINGS_NONBLOCKING", proc.stdout)
+            self.assertIn("LOOP_STOP", proc.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

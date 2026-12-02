@@ -1,0 +1,544 @@
+#!/usr/bin/env bash
+# End-to-end dry run of the ship-loop mechanics, on a throwaway Go project.
+#
+# No real agent is spawned. The script plays the driver's commands in the order
+# ship-loop/SKILL.md, ship-unit/SKILL.md and references/run-tooling.md give them,
+# and asserts the controller's status word (line 1) and exit code for each one.
+# Seven scenarios, one PASS/FAIL line each; exit status 1 if any failed. Where the
+# skill text and the controller disagree, the script lists it under "FINDINGS".
+#
+# Usage: dry-run.sh            (set TMPDIR to put the throwaway project elsewhere)
+# Needs: bash, git, go, jq, flock, awk, python3; for scenario 4 also `crapper`
+# in the tools venv (see ship-unit/SKILL.md, the quality gauntlet).
+set -u
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+SKILL="$(cd "$HERE/.." && pwd)"
+GUARD="$SKILL/scripts/plan-guard.py"
+QRUN="$SKILL/scripts/quality-run.py"
+CPU="$SKILL/tools/bin/cpu"
+MINE="$SKILL/tools/bin/mine"
+PY=python3
+
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/ship-dry-run.XXXXXX")"
+trap 'rm -rf "$WORK"' EXIT
+REPO="$WORK/project"
+ERR="$WORK/stderr"
+FINDINGS_FILE="$WORK/skill-vs-controller.txt"
+: >"$FINDINGS_FILE"
+export SHIP_LOOP_RUNS_ROOT="$WORK/runs"
+export CPU_POOL_DIR="$WORK/cpu-pool"
+# quality-run.py finds its tools venv as a sibling of the skills root; a checkout
+# outside an installed skills folder has none, so look in the Claude Code location.
+if [ -z "${QUALITY_TOOLS_DIR:-}" ] && [ ! -d "$(dirname "$SKILL")/../$(basename "$(dirname "$SKILL")").ship-loop-tools" ] \
+   && [ -d "$HOME/.claude/skills.ship-loop-tools" ]; then
+  export QUALITY_TOOLS_DIR="$HOME/.claude/skills.ship-loop-tools"
+fi
+RUN="dry-run"
+LAST_OUT=""
+T0=$SECONDS
+
+# --------------------------------------------------------------------- helpers
+fail() { printf '    %s\n' "$*" >&2; exit 1; }
+finding() { printf -- '- %s\n' "$*" >>"$FINDINGS_FILE"; }
+
+# expect <word> <exit> -- <command...>: line 1 of stdout is the word.
+expect() {
+  local want_word="$1" want_exit="$2" rc word
+  shift 3
+  set +e
+  LAST_OUT="$("$@" 2>"$ERR")"
+  rc=$?
+  set -e
+  word="$(printf '%s\n' "$LAST_OUT" | sed -n '1p')"
+  [ "$rc" = "$want_exit" ] || fail "$* -> exit $rc (wanted $want_exit); word=$word; stderr=$(head -c 400 "$ERR")"
+  [ "$word" = "$want_word" ] || fail "$* -> word '$word' (wanted '$want_word'); stderr=$(head -c 400 "$ERR")"
+}
+# jq over line 2 (the JSON detail) of the last command
+j() { printf '%s\n' "$LAST_OUT" | sed -n '2p' | jq -rc "$1"; }
+pg() { "$PY" "$GUARD" "$@"; }
+digest() { pg status --run-id "$RUN" | sed -n '2p' | jq -r .plan_digest; }
+git_q() { git -C "$REPO" "$@"; }
+
+scenario() {  # scenario <number> <title> <function>
+  local n="$1" title="$2" fn="$3" out rc
+  out="$( ( set -e; "$fn" ) 2>&1 )"
+  rc=$?
+  if [ "$rc" = 77 ]; then
+    printf 'SKIP  %s. %s: %s\n' "$n" "$title" "$(printf '%s\n' "$out" | tail -n 1)"
+  elif [ "$rc" = 0 ]; then
+    printf 'PASS  %s. %s\n' "$n" "$title"
+  else
+    printf 'FAIL  %s. %s\n' "$n" "$title"
+    printf '%s\n' "$out" | tail -n 8 | sed 's/^/      /'
+    FAILED=$((FAILED + 1))
+  fi
+}
+FAILED=0
+
+# ---------------------------------------------------------- the throwaway project
+write_plan() {
+  cat >"$REPO/docs/plan.md" <<'PLAN'
+---
+artifact_readiness: implementation-ready
+execution: code
+---
+
+# Dry-run project: five units
+
+## Goal Capsule
+
+A small Go module, built in five units, to prove the loop's mechanics.
+
+## Implementation Units
+
+### U1. Core
+
+**Goal:** `Add` and `Double` exist and are tested.
+**Dependencies:** none
+**Files:** `core.go`
+**Approach:**
+1. Write the two functions.
+**Test scenarios:** `Add(1,2)` is 3; `Double(4)` is 8.
+
+### U2. Store
+
+**Goal:** a counter store.
+**Dependencies:** U1
+**Files:** `store.go`
+**Approach:**
+1. Use `Add` from core.
+**Test scenarios:** the store counts up.
+
+### U3. View
+
+**Goal:** a text view of a count.
+**Dependencies:** U1
+**Files:** `view.go`
+**Approach:**
+1. Format with `Double`.
+**Test scenarios:** the view shows the doubled count.
+
+### U4. Report
+
+**Goal:** a report over the store.
+**Dependencies:** U2
+**Files:** `report.go`, `report_extra.go`
+**Approach:**
+1. Read the store.
+**Test scenarios:** the report lists the count.
+
+### U5. Grade
+
+**Goal:** a grade for a score.
+**Dependencies:** U1
+**Files:** `grade.go`
+**Approach:**
+1. Map a score to a letter.
+**Test scenarios:** a score of 95 is an A.
+
+## Verification Contract
+
+`go vet ./... && go test ./...` must pass.
+
+## Definition of Done
+
+All five units are committed, each with a clean verdict.
+
+## Scope Boundaries
+
+Non-goals: no network, no files outside the module.
+
+### Deferred to Follow-Up Work
+
+None.
+PLAN
+}
+
+setup_project() {
+  mkdir -p "$REPO/docs"
+  git_q init -q
+  git_q config user.email dry@example.com
+  git_q config user.name "dry run"
+  git_q config commit.gpgsign false
+  printf 'module dry\n\ngo 1.21\n' >"$REPO/go.mod"
+  printf 'package dry\n' >"$REPO/doc.go"
+  cat >"$REPO/.plan-guard.conf" <<'CONF'
+MAX_REVIEW_ROUNDS=4
+IDLE_ALERT_MINUTES=20
+CPU_BUDGET=4
+CONF
+  write_plan
+  git_q add -A
+  git_q commit -qm "seed"
+}
+
+# --------------------------------------------------------------------- scenarios
+s1_lock_and_order() {
+  cd "$REPO"
+  # a fixed clock: the run starts at 10:00 UTC
+  PLAN_GUARD_NOW=2026-03-01T10:00:00Z expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id "$RUN" --plan docs/plan.md
+  [ "$(j '.units | length')" = 5 ] || fail "lock: expected 5 units, got $(j '.units | length')"
+  [ "$(j '.units[3].unit')" = U4 ] || fail "lock: unit index order"
+  [ "$(j '.units[1].dependencies | join(",")')" = U1 ] || fail "lock: U2 dependency with the **Files:** format not parsed"
+  [ "$(j '.units[3].files | join(",")')" = "report.go,report_extra.go" ] || fail "lock: U4 files: $(j '.units[3].files')"
+  expect RESUMED 0 -- "$PY" "$GUARD" lock --run-id "$RUN" --plan docs/plan.md
+  expect HOOK_INSTALLED 0 -- "$PY" "$GUARD" install-hook --run-id "$RUN"
+
+  PLAN_GUARD_NOW=2026-03-01T10:05:00Z expect STATUS 0 -- "$PY" "$GUARD" status --run-id "$RUN" --order
+  [ "$(j '.order | map(.unit) | .[0]')" = U1 ] || fail "order: U1 is not first: $(j '.order | map(.unit) | join(",")')"
+  [ "$(j '.order | map(.fan_out) | join(",")')" = "4,1,0,0,0" ] || fail "order: fan-outs are $(j '.order | map(.fan_out) | join(",")')"
+  [ "$(j '.order[1].unit')" = U2 ] || fail "order: U2 is second"
+  [ "$(j '.alerts | length')" = 0 ] || fail "order: no alert 5 minutes in"
+  [ "$(j '.idle_alert_minutes')" = 20 ] || fail "order: IDLE_ALERT_MINUTES=20 not read: $(j .idle_alert_minutes)"
+  [ "$(j '.order[3].waits_on | length')" = 1 ] || fail "order: U4 waits on U2 (row 3 is $(j '.order[3].unit'))"
+
+  PLAN_GUARD_NOW=2026-03-01T10:25:00Z expect STATUS 0 -- "$PY" "$GUARD" status --run-id "$RUN" --order
+  [ "$(j '.alerts[0].unit')" = U1 ] || fail "order: an idle top unit raises an alert after 25 minutes: $(j .alerts)"
+  [ "$(j '.alerts[0].idle_minutes')" = 25 ] || fail "order: idle minutes are $(j '.alerts[0].idle_minutes')"
+  [ "$(j '.alerts | length')" = 1 ] || fail "order: only the ready top unit alerts (the others wait on U1): $(j .alerts)"
+}
+
+go_files() {  # go_files <unit>  -- the working-tree code of a unit
+  case "$1" in
+    U1)
+      cat >"$REPO/core.go" <<'GO'
+package dry
+
+// Add returns the sum of a and b.
+func Add(a, b int) int { return a + b }
+
+// Double returns twice n.
+func Double(n int) int { return Add(n, n) }
+GO
+      cat >"$REPO/core_test.go" <<'GO'
+package dry
+
+import "testing"
+
+func TestCore(t *testing.T) {
+	if Add(1, 2) != 3 || Double(4) != 8 {
+		t.Fatal("core arithmetic is wrong")
+	}
+}
+GO
+      ;;
+    U2)
+      cat >"$REPO/store.go" <<'GO'
+package dry
+
+// Store counts things.
+type Store struct{ n int }
+
+// Inc adds one.
+func (s *Store) Inc() { s.n = Add(s.n, 1) }
+
+// Count returns the count.
+func (s *Store) Count() int { return s.n }
+GO
+      cat >"$REPO/store_test.go" <<'GO'
+package dry
+
+import "testing"
+
+func TestStore(t *testing.T) {
+	var s Store
+	s.Inc()
+	if s.Count() != 1 {
+		t.Fatal("store did not count")
+	}
+}
+GO
+      ;;
+  esac
+}
+
+finish_unit() {  # finish_unit <unit> <file>...   (result, review, rigor, verdict, commit)
+  local u="$1"; shift
+  local files_json
+  files_json="$(printf '%s\n' "$@" | jq -R . | jq -sc .)"
+  printf '{"terminal_status":"completed","summary":"%s built","changed_files":%s,"evidence":["go test ./... ok"],"scope_expansion":null}\n' \
+    "$u" "$files_json" >"$WORK/result-$u.json"
+  expect RESULT_RECORDED 0 -- "$PY" "$GUARD" result --run-id "$RUN" --unit "$u" --file "$WORK/result-$u.json"
+  expect SPAWNED 0 -- "$PY" "$GUARD" spawn --run-id "$RUN" --unit "$u" --role review --agent "rev-$u" --note "full review"
+  printf '{"unit":"%s","findings":[]}\n' "$u" >"$WORK/clean-$u.json"
+  expect FINDINGS_CLEAR 0 -- "$PY" "$GUARD" findings --run-id "$RUN" --unit "$u" --file "$WORK/clean-$u.json"
+  expect RIGOR_RECORDED 0 -- "$PY" "$GUARD" rigor --run-id "$RUN" --unit "$u" --level normal --reason "plain code"
+  git_q add "$@"
+  printf '{"unit":"%s","plan_digest":"%s","verdict":"conforms","extra_work":[],"missing_work":[]}\n' "$u" "$(digest)" >"$WORK/verdict-$u.json"
+  expect VERDICT_CLEAN 0 -- "$PY" "$GUARD" verdict --run-id "$RUN" --unit "$u" --file "$WORK/verdict-$u.json"
+  local token
+  token="$(j .commit_token)"
+  [ -n "$token" ] && [ "$token" != null ] || fail "verdict: no token for $u"
+  git_q commit -q -m "feat: $u
+
+Plan-Unit: $u
+Ship-Token: $token" || fail "the commit of $u was refused: $(git_q commit 2>&1 | head -3)"
+}
+
+s2_critical_path() {
+  cd "$REPO"
+  expect PREPARED 0 -- "$PY" "$GUARD" packet --run-id "$RUN" --unit U1
+  grep -q "### U1. Core" "$(j .packet_path)" || fail "packet: unit text missing"
+  expect BLOCKED 1 -- "$PY" "$GUARD" packet --run-id "$RUN" --unit U2
+  expect CLAIMED 0 -- "$PY" "$GUARD" claim --run-id "$RUN" --unit U1 --file core.go --file core_test.go
+  go_files U1
+  ( cd "$REPO" && go test ./... >/dev/null 2>&1 ) || fail "the unit's own go test fails"
+  finish_unit U1 core.go core_test.go
+  [ "$(git_q log -1 --format=%B | grep -c '^Plan-Unit: U1')" = 1 ] || fail "the commit lacks its trailer"
+
+  expect STATUS 0 -- "$PY" "$GUARD" status --run-id "$RUN" --order
+  [ "$(j '.order | map(.unit) | sort | join(",")')" = "U2,U3,U4,U5" ] || fail "order after U1: $(j '.order|map(.unit)|join(",")')"
+  [ "$(j '.order[0].unit')" = U2 ] || fail "order after U1: U2 (fan-out 1) is first"
+  for u in U2 U3 U5; do
+    [ "$(j ".order[] | select(.unit==\"$u\") | .waits_on | length")" = 0 ] || fail "$u should be ready"
+  done
+  [ "$(j '.order[] | select(.unit=="U4") | .waits_on | join(",")')" = U2 ] || fail "U4 should wait on U2"
+}
+
+s3_claim_conflict() {
+  cd "$REPO"
+  expect PREPARED 0 -- "$PY" "$GUARD" packet --run-id "$RUN" --unit U2
+  expect CLAIMED 0 -- "$PY" "$GUARD" claim --run-id "$RUN" --unit U2 --file store.go --file store_test.go --file shared.go
+  expect RELEASED 0 -- "$PY" "$GUARD" release-flight --run-id "$RUN" --unit U2
+  expect PREPARED 0 -- "$PY" "$GUARD" packet --run-id "$RUN" --unit U3
+  expect CLAIM_CONFLICT 1 -- "$PY" "$GUARD" claim --run-id "$RUN" --unit U3 --file shared.go
+  [ "$(j '.conflicts[0].unit')" = U2 ] || fail "the conflict does not name U2: $(j .conflicts)"
+  grep -q "U2" "$ERR" || fail "the refusal text does not name U2"
+  grep -q "claim --run-id $RUN --release --unit U2 --file shared.go" "$ERR" || fail "the conflict names no release command: $(head -c 300 "$ERR")"
+  expect CLAIMS 0 -- "$PY" "$GUARD" claims --run-id "$RUN"
+  [ "$(j '[.claims[] | select(.path=="shared.go" and .kind=="explicit")] | length')" = 1 ] || fail "claims: shared.go held once: $(j .claims)"
+
+  # the result that reports shared.go is refused and not recorded
+  printf '{"terminal_status":"completed","summary":"view","changed_files":["view.go","shared.go"],"evidence":["go test ok"],"scope_expansion":null}\n' >"$WORK/result-U3.json"
+  expect CLAIM_CONFLICT 1 -- "$PY" "$GUARD" result --run-id "$RUN" --unit U3 --file "$WORK/result-U3.json"
+  expect STATUS 0 -- "$PY" "$GUARD" status --run-id "$RUN"
+  [ "$(j '.units.U3.has_result')" = false ] || fail "a refused result must not be recorded"
+
+  # the commit hook: U3 staging shared.go (claimed by U2) is rejected
+  expect OVERRIDDEN 0 -- "$PY" "$GUARD" override --run-id "$RUN" --unit U3 --reason "dry run: only the hook is under test"
+  local token
+  token="$(j .commit_token)"
+  printf 'package dry\n\nfunc shared() {}\n' >"$REPO/shared.go"
+  printf 'package dry\n\n// View shows a count.\nfunc View(n int) int { return Double(n) }\n' >"$REPO/view.go"
+  git_q add shared.go view.go
+  set +e
+  git_q commit -q -m "feat: U3
+
+Plan-Unit: U3
+Ship-Token: $token" >"$WORK/hook.log" 2>&1
+  local rc=$?
+  set -e
+  [ "$rc" != 0 ] || fail "the hook let U3 commit a file U2 claims"
+  grep -q "shared.go is staged for U3 but claimed by U2" "$WORK/hook.log" || fail "the hook message: $(head -c 300 "$WORK/hook.log")"
+  git_q reset -q shared.go view.go
+  rm -f "$REPO/shared.go" "$REPO/view.go"
+}
+
+s4_crap_at_build_time() {
+  cd "$REPO"
+  # U5 is in flight; its code has one branch-heavy function and a test that covers one branch
+  expect PREPARED 0 -- "$PY" "$GUARD" packet --run-id "$RUN" --unit U5
+  expect CLAIMED 0 -- "$PY" "$GUARD" claim --run-id "$RUN" --unit U5 --file grade.go --file grade_test.go
+  {
+    printf 'package dry\n\n// Grade maps a score to a letter.\nfunc Grade(score int, bonus bool, late bool) string {\n'
+    printf '\tif score < 0 {\n\t\treturn "?"\n\t}\n'
+    for lo in 95 90 85 80 75 70 65 60 55 50; do
+      printf '\tif score >= %s && !late {\n\t\tif bonus {\n\t\t\treturn "+%s"\n\t\t}\n\t\treturn "%s"\n\t}\n' "$lo" "$lo" "$lo"
+    done
+    printf '\tif late || bonus {\n\t\treturn "L"\n\t}\n\treturn "F"\n}\n'
+  } >"$REPO/grade.go"
+  printf 'package dry\n\nimport "testing"\n\nfunc TestGradeNegative(t *testing.T) {\n\tif Grade(-1, false, false) != "?" {\n\t\tt.Fatal("negative score")\n\t}\n}\n' >"$REPO/grade_test.go"
+  ( go test ./... >/dev/null 2>&1 ) || fail "U5's own test does not pass"
+
+  local out="$WORK/crap-U5.out"
+  set +e
+  "$CPU" run --width 1 --label crap-U5 -- "$PY" "$QRUN" crap --repo "$REPO" --unit U5 --plan "$REPO/docs/plan.md" >"$out" 2>"$ERR"
+  local rc=$?
+  set -e
+  [ "$rc" = 0 ] || fail "quality-run crap exit $rc: $(head -c 300 "$ERR") $(head -c 300 "$out")"
+  local status
+  status="$(sed -n 1p "$out")"
+  if [ "$status" = SKIPPED ] && tail -n 1 "$out" | grep -q 'is not installed'; then
+    # The quality tools are optional: without them the CRAP leg cannot run, which is a skip, not a failure.
+    rm -f "$REPO/grade.go" "$REPO/grade_test.go"
+    "$PY" "$GUARD" release-flight --run-id "$RUN" --unit U5 >/dev/null 2>&1
+    echo "crapper is not installed; install the quality tools with ship-loop/tools/scripts/tools-sync.sh, or set QUALITY_TOOLS_DIR"
+    exit 77
+  fi
+  if [ "$status" != RAN ]; then
+    finding "scenario 4: crapper on Go: \`quality-run.py crap\` answered '$status' ($(tail -n 1 "$out" | jq -r '.reason // .status' 2>/dev/null | head -c 200)); the CRAP leg could not run on Go here."
+    fail "the crap leg did not run: $status $(tail -n 1 "$out" | head -c 300)"
+  fi
+  sed -n '$p' "$out" >"$WORK/crap-leg.json"
+  [ "$(jq -r '[.data.functions[] | select(.score > 30)] | length' "$WORK/crap-leg.json")" -ge 1 ] \
+    || fail "no function scores above the CRAP threshold (30): $(head -c 400 "$WORK/crap-leg.json")"
+  local sha
+  sha="$(git_q rev-parse HEAD)"
+  jq -n --arg sha "$sha" --slurpfile leg "$WORK/crap-leg.json" '{sha:$sha,equivalents:[],legs:$leg}' >"$WORK/quality-U5.json"
+  # a review round must exist first? record rigor, then the quality round
+  expect RIGOR_RECORDED 0 -- "$PY" "$GUARD" rigor --run-id "$RUN" --unit U5 --level normal --reason "plain code"
+  expect QUALITY_FINDINGS 0 -- "$PY" "$GUARD" quality --run-id "$RUN" --unit U5 --sha "$sha" --file "$WORK/quality-U5.json"
+  rm -f "$REPO/grade.go" "$REPO/grade_test.go"
+  expect RELEASED 0 -- "$PY" "$GUARD" release-flight --run-id "$RUN" --unit U5
+}
+
+loop_round() {  # loop_round <n> <flow> <title> <origin>  -> writes the findings file, prints its path
+  local f="$WORK/u4-round-$1.json"
+  jq -n --arg flow "$2" --arg title "$3" --arg origin "$4" \
+    '{unit:"U4",findings:[{file:"report.go",title:$title,severity:"high",reachable:true,flow:$flow}
+       + (if $origin == "" then {} else {origin:$origin} end)]}' >"$f"
+  printf '%s' "$f"
+}
+
+s5_loop_ladder() {
+  cd "$REPO"
+  # U4 needs U2 shipped: do U2 for real (its claim on shared.go is not used, so the commit leaves it out)
+  expect PREPARED 0 -- "$PY" "$GUARD" packet --run-id "$RUN" --unit U2
+  go_files U2
+  finish_unit U2 store.go store_test.go
+  expect PREPARED 0 -- "$PY" "$GUARD" packet --run-id "$RUN" --unit U4
+  expect RELEASED 0 -- "$PY" "$GUARD" release-flight --run-id "$RUN" --unit U4
+  printf '| input | state | must happen |\n|---|---|---|\n| empty report | new | refuse, say why |\n' >"$WORK/u4-table.md"
+
+  # the cap alone, on U5: four blocking rounds, each in its own flow with its own title (no
+  # same-flow, returned or fix-caused signal), so only MAX_REVIEW_ROUNDS=4 can stop the loop
+  expect PREPARED 0 -- "$PY" "$GUARD" packet --run-id "$RUN" --unit U5
+  expect RELEASED 0 -- "$PY" "$GUARD" release-flight --run-id "$RUN" --unit U5
+  local k
+  for k in 1 2 3 4; do
+    expect SPAWNED 0 -- "$PY" "$GUARD" spawn --run-id "$RUN" --unit U5 --role review --agent "cap-rev-$k"
+    [ "$(j .round_cap)" = 4 ] || fail "the round cap is $(j .round_cap), not MAX_REVIEW_ROUNDS=4"
+    jq -n --arg t "Defect $k" --arg f "flow-$k" '{unit:"U5",findings:[{file:"grade.go",title:$t,severity:"high",reachable:true,flow:$f}]}' >"$WORK/u5-cap-$k.json"
+    if [ "$k" -lt 4 ]; then
+      expect FINDINGS_RECORDED 0 -- "$PY" "$GUARD" findings --run-id "$RUN" --unit U5 --file "$WORK/u5-cap-$k.json"
+      expect SPAWNED 0 -- "$PY" "$GUARD" spawn --run-id "$RUN" --unit U5 --role repair --agent "cap-fix-$k"
+    else
+      expect LOOP_STOP 1 -- "$PY" "$GUARD" findings --run-id "$RUN" --unit U5 --file "$WORK/u5-cap-$k.json"
+      [ "$(j '.signals | join(",")')" = cap ] || fail "round 4: signals '$(j '.signals | join(",")')', wanted cap"
+      [ "$(j .route)" = design-review ] || fail "the cap routes to '$(j .route)'"
+    fi
+  done
+  expect LOOP_STOPPED 1 -- "$PY" "$GUARD" spawn --run-id "$RUN" --unit U5 --role review
+  printf '      (U5: cap alone stops at round 4 and refuses the 5th review)\n' >>"$WORK/s5.notes"
+
+  # rounds 1-4: a review, then (when the loop goes on) a repair. Round 1 is a plain defect in
+  # flow "report-totals"; rounds 2-4 are fix-caused, alternating two titles in that flow.
+  local n word stopped=0 titles=("Totals drop the last row" "Totals double count a row" "Totals drop the last row" "Totals double count a row")
+  for n in 1 2 3 4; do
+    expect SPAWNED 0 -- "$PY" "$GUARD" spawn --run-id "$RUN" --unit U4 --role review --agent "rev-$n"
+    local origin=""; [ "$n" -gt 1 ] && origin=fix
+    set +e
+    LAST_OUT="$(pg findings --run-id "$RUN" --unit U4 --file "$(loop_round "$n" report-totals "${titles[$((n-1))]}" "$origin")" 2>"$ERR")"
+    local rc=$?
+    set -e
+    word="$(printf '%s\n' "$LAST_OUT" | sed -n 1p)"
+    if [ "$word" = LOOP_STOP ]; then
+      [ "$rc" = 1 ] || fail "LOOP_STOP exit $rc"
+      stopped=$n
+      break
+    fi
+    [ "$word" = FINDINGS_RECORDED ] && [ "$rc" = 0 ] || fail "round $n: word '$word' exit $rc: $(head -c 300 "$ERR")"
+    expect SPAWNED 0 -- "$PY" "$GUARD" spawn --run-id "$RUN" --unit U4 --role repair --agent "fix-$n"
+  done
+  [ "$stopped" -ge 1 ] || fail "four blocking rounds in one flow never gave LOOP_STOP"
+  [ "$(j .route)" = design-review ] || fail "first stop routes to '$(j .route)', not design-review"
+  [ "$(j '.signals | length')" -ge 1 ] || fail "LOOP_STOP names no signal"
+  local sig; sig="$(j '.signals | join(",")')"
+  case "$sig" in *same-flow*|*cap*) ;; *) fail "signal '$sig' is neither same-flow nor cap";; esac
+  echo "      (stop at round $stopped, signals: $sig)" >>"$WORK/s5.notes"
+
+  # the next review is refused until the design review is recorded
+  expect LOOP_STOPPED 1 -- "$PY" "$GUARD" spawn --run-id "$RUN" --unit U4 --role review
+  grep -q "design-review --run-id $RUN --unit U4" "$ERR" || fail "the refused spawn does not name the design-review command"
+  expect SPAWNED 0 -- "$PY" "$GUARD" spawn --run-id "$RUN" --unit U4 --role repair --agent design-fix
+  expect DESIGN_REVIEW_RECORDED 0 -- "$PY" "$GUARD" design-review --run-id "$RUN" --unit U4 --file "$WORK/u4-table.md" --reason "report totals tabled"
+  [ "$(j .loop_state)" = open ] || fail "design review did not reopen the loop"
+
+  # after it, one more blocking round escalates
+  expect SPAWNED 0 -- "$PY" "$GUARD" spawn --run-id "$RUN" --unit U4 --role review --agent rev-after-design
+  expect LOOP_STOP 1 -- "$PY" "$GUARD" findings --run-id "$RUN" --unit U4 --file "$(loop_round 5 report-totals "Totals are stale" fix)"
+  [ "$(j .route)" = escalate ] || fail "after a design review the route is '$(j .route)', not escalate"
+  [ "$(j .step)" = 1 ] || fail "first escalation step is $(j .step)"
+  case "$(j .resolve)" in
+    *"ship-models.py resolve"*"--role exceptional --step 1"*) ;;
+    *) fail "the escalate detail does not name the resolve command: $(j .resolve)";;
+  esac
+  expect LOOP_STOPPED 1 -- "$PY" "$GUARD" spawn --run-id "$RUN" --unit U4 --role review
+  expect REFUSED 1 -- "$PY" "$GUARD" spawn --run-id "$RUN" --unit U4 --role takeover
+  grep -q "role takeover --step 1" "$ERR" || fail "a takeover without --step does not name the step"
+  expect SPAWNED 0 -- "$PY" "$GUARD" spawn --run-id "$RUN" --unit U4 --role takeover --step 1 --agent take-1
+  expect SPAWNED 0 -- "$PY" "$GUARD" spawn --run-id "$RUN" --unit U4 --role verify --agent ver-1
+  expect LOOP_STOP 1 -- "$PY" "$GUARD" findings --run-id "$RUN" --unit U4 --file "$(loop_round 6 report-totals "Totals still wrong" fix)"
+  [ "$(j .route)" = stop ] || fail "a blocking verify round routes '$(j .route)', not stop"
+  [ "$(j .loop_state)" = stopped ] || fail "loop state is '$(j .loop_state)'"
+
+  printf '{"unit":"U4","plan_digest":"%s","verdict":"conforms","extra_work":[],"missing_work":[]}\n' "$(digest)" >"$WORK/verdict-U4.json"
+  expect LOOP_STOPPED 1 -- "$PY" "$GUARD" verdict --run-id "$RUN" --unit U4 --file "$WORK/verdict-U4.json"
+  grep -q "override --run-id $RUN --unit U4" "$ERR" || fail "the stopped verdict names no override exit"
+  expect STATUS 0 -- "$PY" "$GUARD" status --run-id "$RUN" --order
+  [ "$(j '.order[] | select(.unit=="U4") | .state')" = "looping:stopped" ] || fail "status --order state of U4: $(j '.order[] | select(.unit=="U4") | .state')"
+}
+
+s6_cpu_budget() {
+  cd "$REPO"
+  [ "$("$CPU" cores)" -le 4 ] || fail "cpu cores is $("$CPU" cores): CPU_BUDGET=4 not applied"
+  local stamps="$WORK/stamps" i
+  : >"$stamps"
+  local pids=()
+  for i in 1 2 3; do
+    "$CPU" run --width 2 --label "job$i" -- bash -c '
+      printf "S %s 2\n" "$(date +%s%N)" >>"$1"; sleep 1; printf "E %s 2\n" "$(date +%s%N)" >>"$1"' _ "$stamps" &
+    pids+=($!)
+  done
+  local p
+  for p in "${pids[@]}"; do wait "$p" || fail "a cpu run job failed"; done
+  [ "$(grep -c '^S' "$stamps")" = 3 ] && [ "$(grep -c '^E' "$stamps")" = 3 ] || fail "stamps incomplete: $(tr '\n' ' ' <"$stamps")"
+  # the most tokens held at once: ends sort before starts at the same instant
+  local peak
+  peak="$(awk '{ print $2, ($1=="E"?0:1), ($1=="S"?$3:-$3) }' "$stamps" | sort -n -k1,1 -k2,2 \
+    | awk '{ held += $3; if (held > m) m = held } END { print m + 0 }')"
+  [ "$peak" -le 4 ] || fail "$peak tokens were held at one moment (budget 4)"
+  [ "$peak" -ge 4 ] || fail "two jobs never ran side by side (peak $peak): the pool serialized everything"
+}
+
+s7_mine() {
+  cd "$REPO"
+  local dir="$WORK/transcripts" a n
+  mkdir -p "$dir"
+  for a in one two; do
+    : >"$dir/$a.jsonl"
+    for n in 1 2 3 4 5 6; do
+      local sec; sec=$(printf '%02d' $((n * 5)))
+      jq -nc --arg ts "2026-03-01T10:$sec:00.000Z" --arg id "t$n" --arg mid "m$n" \
+        '{type:"assistant",timestamp:$ts,message:{id:$mid,content:[{type:"tool_use",id:$id,name:"Bash",input:{command:"sleep 30; cat build.log"}}],usage:{input_tokens:1000,output_tokens:50}}}' >>"$dir/$a.jsonl"
+      jq -nc --arg ts "2026-03-01T10:$sec:40.000Z" --arg id "t$n" \
+        '{type:"user",timestamp:$ts,message:{content:[{type:"tool_result",tool_use_id:$id,content:"done",is_error:false}]}}' >>"$dir/$a.jsonl"
+    done
+    jq -nc '{type:"assistant",timestamp:"2026-03-01T10:40:00.000Z",message:{id:"mx",content:[{type:"tool_use",id:"tx",name:"Bash",input:{command:"git commit --no-verify"}}],usage:{input_tokens:1000,output_tokens:50}}}' >>"$dir/$a.jsonl"
+    jq -nc '{type:"user",timestamp:"2026-03-01T10:40:05.000Z",message:{content:[{type:"tool_result",tool_use_id:"tx",content:"blocked by hook: do not use no-verify",is_error:true}]}}' >>"$dir/$a.jsonl"
+  done
+  "$MINE" --out "$WORK/mine-r1" --min-agents 2 --min-minutes 1 "$dir" >"$WORK/mine.out" 2>"$ERR" || fail "mine failed: $(head -c 300 "$ERR")"
+  [ -s "$WORK/mine-r1/report.md" ] || fail "mine wrote no report.md"
+  grep -q '^#* *Proposals' "$WORK/mine-r1/report.md" || fail "report.md has no Proposals section"
+  grep -q 'sleep' "$WORK/mine-r1/patterns.tsv" || fail "the repeated sleep pattern is not in patterns.tsv"
+  "$MINE" --out "$WORK/mine-r2" --min-agents 2 --min-minutes 1 --compare "$WORK/mine-r1" "$dir" >/dev/null 2>"$ERR" \
+    || fail "mine --compare failed: $(head -c 300 "$ERR")"
+  grep -q '^#* *Proposals' "$WORK/mine-r2/report.md" || fail "the compared report has no Proposals section"
+}
+
+# ------------------------------------------------------------------------- run
+setup_project
+scenario 1 "lock and order (idle alert on a fixed clock)" s1_lock_and_order
+scenario 2 "critical path: U1 through every gate to a commit" s2_critical_path
+scenario 3 "a file claimed by two units" s3_claim_conflict
+scenario 4 "a too-complex function bounced at build time" s4_crap_at_build_time
+scenario 5 "a loop sent up the ladder by itself" s5_loop_ladder
+scenario 6 "the CPU budget" s6_cpu_budget
+scenario 7 "mine on the run" s7_mine
+
+[ -s "$WORK/s5.notes" ] && { printf '\nNOTES (scenario 5):\n'; cat "$WORK/s5.notes"; }
+printf '\nFINDINGS (skill text vs controller):\n'
+if [ -s "$FINDINGS_FILE" ]; then cat "$FINDINGS_FILE"; else echo "- none"; fi
+printf 'total %ss, %s failed\n' "$((SECONDS - T0))" "$FAILED"
+[ "$FAILED" = 0 ]

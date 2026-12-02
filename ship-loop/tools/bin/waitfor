@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# waitfor - one blocking call instead of a loop of sleep + cat.
+#
+# Usage:
+#   waitfor FILE REGEX [--max SECONDS] [--context N] [--new]
+#       Until a line matching REGEX (grep -E) is in FILE, also a line that is
+#       already there (unless --new: only lines written after the call
+#       starts). Prints the first match plus the N lines before it (default 5).
+#   waitfor --pid PID [--max SECONDS]
+#       Until the process ends.
+#   waitfor --gone FILE [--max SECONDS]
+#       Until the file no longer exists.
+#
+# --max defaults to WAITFOR_MAX (default 540, which stays under the usual tool
+# time limit). On timeout it exits 124 and prints the last 10 lines of FILE.
+# A longer wait is a background job (run the command in the background and
+# wait on its log or pid), not a longer --max. The file is checked once a
+# second. Exit codes: 0 found, 124 timeout, 64 usage.
+
+. "$(dirname "$(readlink -f "$0")")/_conf.sh"
+
+max="${WAITFOR_MAX:-540}"; ctx=5; mode=file; new=0; pid=; gone=; file=; re=
+pos=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h|--help) usage_exit "$0" ;;
+    --max) max="${2:-}"; shift 2 || usage_exit "$0" ;;
+    --context) ctx="${2:-}"; shift 2 || usage_exit "$0" ;;
+    --new) new=1; shift ;;
+    --pid) mode=pid; pid="${2:-}"; shift 2 || usage_exit "$0" ;;
+    --gone) mode=gone; gone="${2:-}"; shift 2 || usage_exit "$0" ;;
+    *) pos+=("$1"); shift ;;
+  esac
+done
+[[ "$max" =~ ^[0-9]+$ ]] && [[ "$ctx" =~ ^[0-9]+$ ]] || usage_exit "$0"
+case "$mode" in
+  file) [ "${#pos[@]}" -eq 2 ] || usage_exit "$0"; file="${pos[0]}"; re="${pos[1]}" ;;
+  pid) [[ "$pid" =~ ^[0-9]+$ ]] && [ "${#pos[@]}" -eq 0 ] || usage_exit "$0" ;;
+  gone) [ -n "$gone" ] && [ "${#pos[@]}" -eq 0 ] || usage_exit "$0" ;;
+esac
+
+t0=$(date +%s)
+expired() { [ $(( $(date +%s) - t0 )) -ge "$max" ]; }
+
+alive() {
+  [ -d "/proc/$pid" ] || return 1
+  local st; st=$(awk '{print $3}' "/proc/$pid/stat" 2>/dev/null)
+  [ "$st" != Z ] && [ -n "$st" ]
+}
+
+case "$mode" in
+  pid)
+    while alive; do
+      expired && { echo "waitfor: process $pid still running after ${max}s" >&2; exit 124; }
+      sleep 1
+    done
+    exit 0 ;;
+  gone)
+    while [ -e "$gone" ]; do
+      expired && { echo "waitfor: $gone still exists after ${max}s" >&2; exit 124; }
+      sleep 1
+    done
+    exit 0 ;;
+esac
+
+# file mode: K = first line to look at, L = first line not yet scanned
+K=1
+[ "$new" = 1 ] && [ -f "$file" ] && K=$(( $(wc -l < "$file") + 1 ))
+L=$K
+while :; do
+  if [ -f "$file" ]; then
+    total=$(wc -l < "$file")
+    if [ "$total" -lt $((L - 1)) ]; then K=1; L=1; fi   # the file was truncated
+    if [ "$total" -ge "$L" ] && tail -n +"$L" "$file" | grep -E -q -- "$re"; then
+      tail -n +"$K" "$file" | grep -E -m1 -B "$ctx" -- "$re"
+      exit 0
+    fi
+    L=$((total + 1))
+  fi
+  if expired; then
+    echo "waitfor: no line matching '$re' in $file after ${max}s; last 10 lines:" >&2
+    [ -f "$file" ] && tail -n 10 "$file"
+    exit 124
+  fi
+  sleep 1
+done

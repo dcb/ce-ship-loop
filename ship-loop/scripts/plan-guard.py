@@ -1,0 +1,5552 @@
+#!/usr/bin/env python3
+"""plan-guard - fail-closed plan-adherence controller for the ship-loop skill.
+
+Keeps an autonomous multi-unit build honest about its plan. The plan is hashed and
+locked; each unit's brief is extracted from the plan *by this script* so no agent ever
+retypes a spec; a unit cannot earn a commit token without a two-directional conformance
+verdict; and an installed commit-msg hook rejects commits that carry no earned token.
+
+Output contract
+  success            status WORD on line 1, compact JSON on line 2, exit 0
+  operational fail   WORD, optional JSON detail, message on stderr, exit 1
+  trust fail         UNREADABLE, message on stderr, exit 4
+
+Every failure message names the command that unblocks it.
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import difflib
+import fnmatch
+import errno
+import fcntl
+import hashlib
+import json
+import os
+import posixpath
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+ZERO_HASH = "0" * 64
+RUN_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+UNIT_HEAD_RE = re.compile(r"^###\s+(U\d+)\.\s*(.*?)\s*$")
+FIELD_RE = re.compile(r"^\*\*([A-Za-z][A-Za-z /-]*?)\s*:?\*\*\s*:?\s*(.*)$")
+H2_RE = re.compile(r"^##\s+(?!#)(.*?)\s*$")
+H3_RE = re.compile(r"^###\s+")
+TRAILER_UNIT_RE = re.compile(r"^Plan-Unit:[ \t]*(U\d+)[ \t]*$", re.M)
+TRAILER_TOKEN_RE = re.compile(r"^Ship-Token:[ \t]*([0-9a-f]{32})[ \t]*$", re.M)
+UNIT_REF_RE = re.compile(r"\bU\d+\b")
+
+PACKET_SECTIONS = (
+    "Goal Capsule",
+    "Verification Contract",
+    "Definition of Done",
+    "Scope Boundaries",
+)
+LOG_KINDS = ("decision", "blocker", "note", "relock", "override", "scope_expansion", "drift")
+BYPASS_KINDS = ("override", "dependency")
+
+# The escalation cap is read from a tracked file in the repo under work, never
+# from the run manifest: the manifest is scratch state that every controller
+# command rewrites, so a caller already writing there could raise its own
+# ceiling. A config file change is one reviewable diff instead.
+CONFIG_REL = ".plan-guard.conf"
+CONFIG_LINE_RE = re.compile(r"^([A-Z][A-Z0-9_]*)=(.*)$")
+ATTEMPT_CAP_KEY = "MAX_DRIFT_ATTEMPTS"
+DEFAULT_ATTEMPT_CAP = 2
+# Review rounds a unit gets while blocking findings keep arriving, before the
+# loop stops patching and routes to a design review (see cmd_findings): one
+# full review and three change reviews.
+ROUND_CAP_KEY = "MAX_REVIEW_ROUNDS"
+DEFAULT_ROUND_CAP = 4
+# Minutes an open unit at the top of `status --order` may go without a
+# recorded event before it is named in the alerts.
+IDLE_ALERT_KEY, DEFAULT_IDLE_ALERT_MINUTES = "IDLE_ALERT_MINUTES", 20
+# ISO 8601 time that replaces the clock, so tests can fix "now".
+CLOCK_ENV = "PLAN_GUARD_NOW"
+# Comma-separated globs of generated files a unit may regenerate without
+# declaring them (lockfiles, snapshots, codegen output). Empty by default:
+# which files are generated is a fact about the repo, not about this tool.
+AUTO_ALLOW_GENERATED_KEY = "AUTO_ALLOW_GENERATED"
+
+SEVERITIES = ("critical", "high", "medium", "low")
+FINDING_ORIGINS = ("fix", "pre-existing", "unknown")
+# A new file matching one of these, beside declared code, is not a scope
+# expansion. Editing an EXISTING test is, because weakening a test to get green
+# is the shortcut the declared-files gate exists to stop.
+TEST_FILE_PATTERNS = (
+    "*_test.go",
+    "test_*.py",
+    "*_test.py",
+    "*.test.ts",
+    "*.test.tsx",
+    "*.test.js",
+    "*.spec.ts",
+    "*.spec.js",
+)
+TEST_DIR_SEGMENTS = ("testdata", "fixtures", "__fixtures__", "__snapshots__")
+
+# How many units a shared-checkout `packet --wave` may hold in flight at once.
+PARALLEL_KEY, DEFAULT_PARALLEL = "MAX_PARALLEL_UNITS", 2
+
+# Quality-gauntlet bars. Percentages are whole numbers, DRY_THRESHOLD is
+# a fraction, QUALITY_HARD_GATE is a switch.
+KILL_THRESHOLD_KEY, DEFAULT_KILL_THRESHOLD = "MUTATION_KILL_THRESHOLD", 90
+MUTATION_BUDGET_KEY, DEFAULT_MUTATION_BUDGET = "MUTATION_TIME_BUDGET_SECONDS", 600
+QUALITY_ROUNDS_KEY, DEFAULT_QUALITY_ROUNDS = "MAX_QUALITY_ROUNDS", 3
+CRAP_KEY, DEFAULT_CRAP_THRESHOLD = "CRAP_THRESHOLD", 30
+CRAP_FIX_KEY, DEFAULT_CRAP_FIX_COMPLEXITY = "CRAP_TEST_FIX_MAX_COMPLEXITY", 6
+HARD_GATE_KEY, DEFAULT_HARD_GATE = "QUALITY_HARD_GATE", False
+DRY_KEY, DEFAULT_DRY_THRESHOLD = "DRY_THRESHOLD", 0.82
+RIGOR_LEVELS = ("critical", "normal", "trivial")
+BOOLEAN_SPELLINGS = {"on": True, "true": True, "yes": True, "1": True,
+                     "off": False, "false": False, "no": False, "0": False}
+
+MANIFEST_VERSION = 2
+LOCK_FILE = "lock"
+LOCK_WAIT_SECONDS = 30
+LOCK_POLL_SECONDS = 0.05
+# Commands that name no run. hook-check names none either, but it does write
+# (the heartbeat and reaping), so cmd_hook_check takes the locks it needs
+# itself once it knows which run it resolved.
+UNLOCKED_COMMANDS = ("check-citations", "check-workflow", "hook-check")
+
+# One unit's life, and nothing else is a legal move. `packet` briefs a unit
+# (building); a clean verdict or an override walks it through review to
+# certified; its commit on HEAD makes it integrated. A relock that moves the
+# unit's spec, or release-flight, resets it to pending.
+STAGES = (
+    "pending",
+    "building",
+    "candidate",
+    "reviewing",
+    "certified",
+    "integrating",
+    "integrated",
+)
+TRANSITIONS = {
+    "pending": ("building",),
+    "building": ("candidate",),
+    "candidate": ("reviewing",),
+    "reviewing": ("certified",),
+    "certified": ("integrating",),
+    "integrating": ("integrated",),
+    "integrated": (),
+}
+# A unit holds the checkout in these stages. The run stops counting it once it
+# has a commit token.
+IN_FLIGHT_STAGES = (
+    "building",
+    "candidate",
+    "reviewing",
+    "certified",
+    "integrating",
+)
+TERMINAL_STAGES = ("pending", "integrated")
+# The path a unit walks to `certified`: it is briefed, reviewed in the same
+# checkout, and a clean verdict or an override closes the round.
+CERTIFY_PATH = {
+    "pending": ("building", "candidate", "reviewing", "certified"),
+    "building": ("candidate", "reviewing", "certified"),
+    "candidate": ("reviewing", "certified"),
+    "reviewing": ("certified",),
+}
+UNIT_STATE_DEFAULTS = (
+    ("stage", "pending"),
+    ("reviewed_shas", list),
+    ("last_event_ts", None),
+    ("quality_rounds", list),
+    ("rigor", None),
+)
+# What `status` shows of a unit that is neither pending nor integrated.
+STAGE_VIEW_KEYS = (
+    "stage",
+    "reviewed_shas",
+    "last_event_ts",
+)
+
+SKILL_DIR = Path(__file__).resolve().parent.parent
+RESULT_SCHEMA_REL = Path("ce-work") / "references" / "implementation-result-schema.json"
+# Kept for the error message's sake: the name to say when the file is absent.
+RESULT_SCHEMA_PATH = SKILL_DIR.parent / RESULT_SCHEMA_REL
+
+
+def claude_plugin_ce_roots() -> list:
+    """CE installed as the Claude Code plugin: <installPath>/skills per recorded install."""
+    manifest = Path("~/.claude/plugins/installed_plugins.json").expanduser()
+    try:
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    roots = []
+    for key, installs in (data.get("plugins") or {}).items():
+        if not key.startswith("compound-engineering@") or not isinstance(installs, list):
+            continue
+        for entry in installs:
+            path = entry.get("installPath") if isinstance(entry, dict) else None
+            if isinstance(path, str) and path:
+                roots.append(Path(path) / "skills")
+    return roots
+
+
+def ce_roots():
+    """Where a CE tree might be, in the order worth trying.
+
+    CE installed side by side with this skill needs no environment.
+    SKILL_ROOT names another skills root that holds the ce-* skills, such as a
+    throwaway copy for a test. Otherwise CE is the compound-engineering Claude
+    Code plugin, found through the plugin install record.
+    """
+    roots = [SKILL_DIR.parent]
+    env = os.environ.get("SKILL_ROOT")
+    if env:
+        # An explicit SKILL_ROOT is the caller naming the skills root. Falling
+        # back past it to somewhere else would contradict the instruction --
+        # and would make "CE is absent" unreachable to a test on a machine
+        # that happens to have the plugin installed.
+        roots.append(Path(env).expanduser())
+    else:
+        roots.extend(claude_plugin_ce_roots())
+    return roots
+
+
+def ce_prerequisite(rel: Path) -> Path:
+    """Resolve a path inside the synced CE tree, or refuse legibly.
+
+    A bare "no such file" naming a path under someone's skills directory
+    reads as a bug in this controller. It is a missing prerequisite, and the
+    recovery is one command, so the refusal says which one.
+    """
+    tried = []
+    for root in ce_roots():
+        candidate = root / rel
+        if candidate.exists():
+            return candidate
+        tried.append(str(candidate))
+    raise Operational(
+        "BLOCKED",
+        "Compound Engineering is not installed, so %s is missing; install the "
+        "compound-engineering Claude Code plugin, or re-run with SKILL_ROOT=<dir> naming "
+        "a skills root that holds the ce-* skills" % rel,
+        {"missing": str(rel), "looked_in": tried},
+    )
+
+
+class Operational(Exception):
+    """A refusal the caller can act on. Exit 1."""
+
+    def __init__(self, word: str, message: str, detail=None):
+        super().__init__(message)
+        self.word = word
+        self.detail = detail
+
+
+class TrustFailure(Exception):
+    """State cannot be trusted. Exit 4."""
+
+
+# --------------------------------------------------------------------------- io
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_text(text: str) -> str:
+    return sha256_bytes(text.encode("utf-8"))
+
+
+def canonical(obj) -> str:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"))
+
+
+def clock_epoch() -> float:
+    """Seconds since the epoch: PLAN_GUARD_NOW when it is set, else the clock.
+
+    Only the times this tool records and compares against its own records go
+    through here; leases and reaping keep the real clock, so a fixed test
+    time can never reap a live run.
+    """
+    raw = os.environ.get(CLOCK_ENV)
+    if not raw:
+        return time.time()
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        moment = datetime.fromisoformat(text)
+    except ValueError:
+        raise Operational(
+            "REFUSED",
+            "%s=%r is not an ISO 8601 time (e.g. 2026-01-31T12:00:00Z); fix or unset it"
+            % (CLOCK_ENV, raw),
+        )
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.timestamp()
+
+
+def now_ts() -> str:
+    return datetime.fromtimestamp(clock_epoch(), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def secure_dir(path: Path) -> Path:
+    if path.is_symlink():
+        raise TrustFailure("state path is a symlink: %s" % path)
+    if not path.exists():
+        path.mkdir(parents=True, exist_ok=True)
+    if not path.is_dir():
+        raise TrustFailure("state path is not a directory: %s" % path)
+    st = path.stat()
+    if st.st_uid != os.geteuid():
+        raise TrustFailure("state directory not owned by this user: %s" % path)
+    if st.st_mode & 0o077:
+        os.chmod(path, 0o700)
+    return path
+
+
+def read_secure(path: Path) -> bytes:
+    try:
+        fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError as exc:
+        raise TrustFailure("cannot open state file %s: %s" % (path, exc))
+    try:
+        st = os.fstat(fd)
+        if st.st_uid != os.geteuid():
+            raise TrustFailure("state file not owned by this user: %s" % path)
+        if st.st_mode & 0o077:
+            raise TrustFailure("state file is group/world accessible: %s" % path)
+        return os.read(fd, st.st_size) if st.st_size else b""
+    finally:
+        os.close(fd)
+
+
+def write_secure(path: Path, data: bytes) -> None:
+    secure_dir(path.parent)
+    tmp = path.parent / ("%s.%d.%s.tmp" % (path.name, os.getpid(), secrets.token_hex(4)))
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view):]
+    except BaseException:
+        os.close(fd)
+        with contextlib.suppress(OSError):
+            os.unlink(str(tmp))
+        raise
+    os.close(fd)
+    os.replace(str(tmp), str(path))
+    os.chmod(path, 0o600)
+
+
+def read_json_file(path: Path):
+    if not path.exists():
+        raise Operational("NOT_FOUND", "file does not exist: %s" % path)
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise Operational("REFUSED", "not readable JSON: %s (%s)" % (path, exc))
+
+
+# ------------------------------------------------------------------------- git
+
+
+def git(repo: Path, *args: str, check: bool = True) -> str:
+    proc = subprocess.run(
+        ["git", "-C", str(repo)] + list(args),
+        capture_output=True,
+        text=True,
+    )
+    if check and proc.returncode != 0:
+        raise Operational(
+            "REFUSED",
+            "git %s failed: %s" % (" ".join(args), proc.stderr.strip()),
+        )
+    return proc.stdout
+
+
+def repo_toplevel(start: Path) -> Path:
+    proc = subprocess.run(
+        ["git", "-C", str(start), "rev-parse", "--show-toplevel"],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        raise Operational(
+            "REFUSED",
+            "not inside a git repository: %s; run plan-guard from the repo, or pass --repo"
+            % start,
+        )
+    return Path(proc.stdout.strip()).resolve()
+
+
+def current_head(repo: Path):
+    proc = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True
+    )
+    return proc.stdout.strip() if proc.returncode == 0 else None
+
+
+def commit_records(repo: Path, base):
+    """[{sha, subject, body, unit}] for commits after base on HEAD (or all of history)."""
+    rng = ("%s..HEAD" % base) if base else "HEAD"
+    proc = subprocess.run(
+        ["git", "-C", str(repo), "log", "--reverse", "--format=%H%x1f%s%x1f%B%x1e", rng],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        return []
+    out = []
+    for chunk in proc.stdout.split("\x1e"):
+        chunk = chunk.strip("\n")
+        if not chunk.strip():
+            continue
+        parts = chunk.split("\x1f")
+        if len(parts) < 3:
+            continue
+        sha, subject, body = parts[0].strip(), parts[1], parts[2]
+        found = TRAILER_UNIT_RE.findall(body)
+        out.append(
+            {
+                "sha": sha,
+                "subject": subject,
+                "body": body,
+                "unit": found[-1] if found else None,
+            }
+        )
+    return out
+
+
+def commit_files(repo: Path, sha: str):
+    out = git(repo, "show", "--pretty=", "--name-only", sha, check=False)
+    return [line.strip() for line in out.splitlines() if line.strip()]
+
+
+# ------------------------------------------------------------------ plan parser
+
+
+def parse_fields(lines):
+    fields = {}
+    current = None
+    for line in lines:
+        if H3_RE.match(line) or H2_RE.match(line):
+            break
+        m = FIELD_RE.match(line)
+        if m:
+            current = m.group(1).strip()
+            fields[current] = m.group(2).strip()
+        elif current is not None:
+            fields[current] = (fields[current] + "\n" + line).strip()
+    return fields
+
+
+# The label may be written `**Files**` or `**Files:**` -- FIELD_RE accepts the
+# colon inside the bold markers, and that is the form this plan prescribes for
+# standalone-synthesized plans, which is the very path the exemption exists to
+# serve. The separator after it may be a hyphen, a double hyphen, an en dash,
+# an em dash or a colon. Accepting only some of these meant a legitimate
+# append silently stopped earning the exemption on a typographic choice --
+# exactly the needless re-review the exemption is meant to prevent.
+FILES_FIELD_RE = re.compile(
+    r"^\s*(?:[-*+]\s+)?(?:\*\*Files\s*:?\*\*\s*:?\s*(?:--|[-\u2013\u2014:])?\s*)?(.*)$"
+)
+
+
+def looks_like_path(token: str) -> bool:
+    """Could this backtick-quoted token be a declared file path?
+
+    Whitespace is the discriminator that matters: prose reads as a path to a
+    bare extension check -- `do not touch b.py` ends in `.py` -- while a real
+    declared path in these plans never contains a space. The shape rules below
+    are the ones extract_files uses; unlike extract_files this does not strip
+    trailing decoration, so a decorated token fails closed here.
+    """
+    token = token.strip()
+    if not token or any(ch.isspace() for ch in token):
+        return False
+    if token.startswith(("http://", "https://")):
+        # extract_files skips URLs, so one contributes no declared path --
+        # deleting it would otherwise look like a Files-only edit.
+        return False
+    if token.startswith("./"):
+        token = token[2:]
+    if not token or token in (".", ".."):
+        return False
+    return bool(
+        "/" in token
+        or re.search(r"\.[A-Za-z0-9]{1,6}$", token)
+        or BARE_FILE_RE.match(token)
+    )
+
+
+def is_files_declaration_line(line: str) -> bool:
+    """True when this line declares paths and says nothing else.
+
+    The widening exemption is decided by asking which lines changed, not by
+    carving a field out of the body. Carving it out was wrong twice over: the
+    field's span runs to the next field, so unlabelled prose beneath it was
+    erased from the comparison and a meaning-reversing edit rode through as a
+    widening; and stopping the span at the first blank line instead broke the
+    ordinary `**Files**` + blank line + bulleted list layout, invalidating
+    genuine appends.
+
+    So a line qualifies only if, after removing an optional bullet marker and
+    an optional `**Files**` label, it carries at least one backtick-quoted
+    token, EVERY such token looks like a path, and nothing outside them
+    remains but separators. A blank line qualifies too.
+
+    Checking only the text outside the backticks was not enough: a line whose
+    whole content sits inside one backtick span passed regardless of what it
+    said, and a fully-backticked bullet is the commonest shape in these plan
+    bodies. Deleting a required `- \u0060make install\u0060` verification step then
+    counted as a Files widening and kept its certification.
+    """
+    if not line.strip():
+        return True
+    # FILES_FIELD_RE is all-optional groups plus (.*), so it matches any line.
+    rest = FILES_FIELD_RE.match(line).group(1)
+    if not rest.strip():
+        # The bare `**Files**` label on its own line, as used before a
+        # bulleted list.
+        return bool(FIELD_RE.match(line.strip()))
+    tokens = re.findall(r"`([^`]*)`", rest)
+    if not tokens:
+        return False
+    if not all(looks_like_path(token) for token in tokens):
+        return False
+    remainder = re.sub(r"`[^`]*`", "", rest)
+    return remainder.strip(" \t,;.") == ""
+
+
+def files_field_span(lines):
+    """[start, end) line range of the `**Files**` field, or None.
+
+    The span runs to the next field label and deliberately does NOT stop at a
+    blank line, because a field's value legitimately continues across
+    one -- `**Files**`, blank, bulleted paths is ordinary Markdown and is how
+    parse_fields reads it too.
+    """
+    start = None
+    for idx, line in enumerate(lines):
+        if FIELD_RE.match(line):
+            if start is not None:
+                return (start, idx)
+            if FIELD_RE.match(line).group(1).strip() == "Files":
+                start = idx
+    return (start, len(lines)) if start is not None else None
+
+
+def files_only_widening(old_body: str, new_body: str):
+    """(is_widening, changed_lines) for one unit's body across a relock.
+
+    A widening means every line that differs -- in either direction -- both
+    looks like a path declaration AND lies inside its own body's `**Files**`
+    field. Shape alone was not enough: it is position-blind, so a bulleted
+    Test-scenario, Goal or Approach line made of path-shaped tokens counted as
+    a declaration wherever it sat, and deleting `- \u0060AUDIT_CLEAN\u0060` from the
+    test scenarios while appending a path passed as a widening with the
+    pre-edit certification intact. Position alone was not enough either --
+    that was the field-carving approach, which hid prose living inside the
+    field's span. Requiring both is what actually means "only the Files
+    declaration changed".
+    """
+    old_lines = old_body.splitlines()
+    new_lines = new_body.splitlines()
+    spans = (files_field_span(old_lines), files_field_span(new_lines))
+    changed = []
+    matcher = difflib.SequenceMatcher(None, old_lines, new_lines)
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            continue
+        changed.extend((old_lines[k], 0, k) for k in range(i1, i2))
+        changed.extend((new_lines[k], 1, k) for k in range(j1, j2))
+    ok = True
+    for line, side, idx in changed:
+        span = spans[side]
+        if span is None or not (span[0] <= idx < span[1]):
+            ok = False
+            break
+        if not is_files_declaration_line(line):
+            ok = False
+            break
+    return ok, [line for line, _, _ in changed]
+
+
+def extract_unit_refs(value: str):
+    if not value:
+        return []
+    refs = UNIT_REF_RE.findall(value)
+    if not refs and "none" in value.lower():
+        return []
+    seen, out = set(), []
+    for ref in refs:
+        if ref not in seen:
+            seen.add(ref)
+            out.append(ref)
+    return out
+
+
+# A backtick-marked filename with no usable extension: Makefile, LICENSE, and
+# dotfiles such as .gitignore, whose only dot is the leading one.
+BARE_FILE_RE = re.compile(r"^\.?[A-Za-z0-9][A-Za-z0-9._+-]*$")
+
+
+def extract_files(value: str):
+    out = []
+    for raw in (value or "").splitlines():
+        line = re.sub(r"^[-*+]\s+", "", raw.strip())
+        if not line:
+            continue
+        ticked = re.findall(r"`([^`]+)`", line)
+        candidates = ticked if ticked else re.split(r"[,\s]+", line)
+        for cand in candidates:
+            cand = re.sub(r"\(.*?\)", "", cand).strip()
+            # Trim decoration WITHOUT touching a leading dot: a dot-path like
+            # `.gitignore` or `.github/workflows/ci.yml` must survive verbatim.
+            cand = cand.strip("`*").lstrip("([").rstrip(",;:.)]").strip()
+            if not cand or cand.startswith("**") or cand.startswith(("http://", "https://")):
+                continue
+            # Strip at most one leading "./", never a bare leading dot.
+            if cand.startswith("./"):
+                cand = cand[2:]
+            if not cand or cand in (".", ".."):
+                continue
+            has_ext = re.search(r"\.[A-Za-z0-9]{1,6}$", cand)
+            # Extensionless names (Makefile, Dockerfile, LICENSE) count only when the
+            # author marked them as paths with backticks, so prose can't leak in.
+            bare_ok = bool(ticked) and BARE_FILE_RE.match(cand)
+            if "/" in cand or has_ext or bare_ok:
+                out.append(cand)
+    seen, res = set(), []
+    for path in out:
+        if path not in seen:
+            seen.add(path)
+            res.append(path)
+    return res
+
+
+FRONTMATTER_FIELD_RE = re.compile(r"^([A-Za-z][A-Za-z0-9_-]*):\s*(.*)$")
+
+
+def parse_frontmatter(text: str):
+    """Flat "key: value" lines from a `---`-delimited block at the very top of
+    the plan, or None if the plan has no such block. Only enough of YAML's
+    front-matter shape is read to gate on a couple of scalar keys - this is
+    not a YAML parser and does not need to be one for that.
+
+    Returns None when there is genuinely no block, and raises when a block is
+    opened and never closed. Those two cases must not be conflated: treating
+    an unterminated block as "no frontmatter" made the readiness gate fail
+    OPEN, so a plan marked requirements-only locked successfully as long as
+    its closing `---` was missing.
+    """
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return None
+    end = None
+    for idx in range(1, len(lines)):
+        if lines[idx].strip() == "---":
+            end = idx
+            break
+    if end is None:
+        raise Operational(
+            "REFUSED",
+            "the plan opens a '---' frontmatter block on line 1 that is never closed; "
+            "add the closing '---' so the readiness keys can be read, then re-run lock",
+        )
+    fields = {}
+    for raw in lines[1:end]:
+        raw = raw.strip()
+        if not raw:
+            continue
+        m = FRONTMATTER_FIELD_RE.match(raw)
+        if not m:
+            continue
+        value = m.group(2).strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        fields[m.group(1)] = value
+    return fields
+
+
+def parse_plan(text: str):
+    lines = text.splitlines()
+
+    heads2 = []
+    for idx, line in enumerate(lines):
+        m = H2_RE.match(line)
+        if m:
+            heads2.append((m.group(1).strip(), idx))
+    sections = {}
+    for pos, (name, start) in enumerate(heads2):
+        end = heads2[pos + 1][1] if pos + 1 < len(heads2) else len(lines)
+        if name not in sections:
+            sections[name] = "\n".join(lines[start:end]).rstrip()
+
+    heads3 = []
+    for idx, line in enumerate(lines):
+        m = UNIT_HEAD_RE.match(line)
+        if m:
+            heads3.append((m.group(1), m.group(2), idx))
+
+    units, duplicates = {}, []
+    for order, (uid, title, start) in enumerate(heads3):
+        end = len(lines)
+        for j in range(start + 1, len(lines)):
+            if H3_RE.match(lines[j]) or H2_RE.match(lines[j]):
+                end = j
+                break
+        if uid in units:
+            if uid not in duplicates:
+                duplicates.append(uid)
+            continue
+        fields = parse_fields(lines[start + 1 : end])
+        units[uid] = {
+            "unit": uid,
+            "title": title,
+            "order": order,
+            "body": "\n".join(lines[start:end]).rstrip(),
+            "dependencies": extract_unit_refs(fields.get("Dependencies", "")),
+            "files": extract_files(fields.get("Files", "")),
+        }
+    return {"sections": sections, "units": units, "duplicates": sorted(duplicates)}
+
+
+# ----------------------------------------------------------------- run state
+
+
+def runs_root() -> Path:
+    env = os.environ.get("SHIP_LOOP_RUNS_ROOT")
+    return Path(env) if env else Path("/tmp/ship-loop-%d" % os.geteuid())
+
+
+def run_dir(run_id: str) -> Path:
+    return runs_root() / run_id
+
+
+class _LockBusy(Exception):
+    """A non-blocking lock attempt found the lock held."""
+
+
+_RUN_LOCKS_HELD = {}
+
+
+@contextlib.contextmanager
+def _flock_file(path: Path, what: str, detail: dict, wait: bool = True):
+    fd = os.open(str(path), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    deadline = time.monotonic() + LOCK_WAIT_SECONDS
+    try:
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as exc:
+                if exc.errno not in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+                    raise
+                if not wait:
+                    raise _LockBusy(str(path))
+                if time.monotonic() >= deadline:
+                    raise Operational(
+                        "BUSY",
+                        "another plan-guard command held %s for %d seconds; retry the command, "
+                        "and if no other command is running, remove that file"
+                        % (path, LOCK_WAIT_SECONDS),
+                        dict(detail, lock=str(path), what=what),
+                    )
+                time.sleep(LOCK_POLL_SECONDS)
+        yield
+    finally:
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def run_lock(run_id: str, create: bool = False):
+    """Hold the run's exclusive lock for the length of one command.
+
+    The manifest and the log are read-modify-write files, so two commands
+    interleaving lose one of the updates, and a log append that loses a race
+    breaks the hash chain. One flock per run, taken once per command in main,
+    makes every command a critical section. A run that has no directory yet
+    has nothing to protect, so `create` is only passed by `lock`, which makes
+    the directory; any other command leaves a typo'd run id unrecorded.
+
+    Lock order is fixed: a run lock is taken before any pointer lock, never
+    after one. Code holding only a pointer lock must not take a run lock.
+    """
+    directory = run_dir(run_id)
+    if not directory.is_dir() and not create:
+        yield
+        return
+    if _RUN_LOCKS_HELD.get(run_id):
+        _RUN_LOCKS_HELD[run_id] += 1
+        try:
+            yield
+        finally:
+            _RUN_LOCKS_HELD[run_id] -= 1
+        return
+    secure_dir(directory)
+    with _flock_file(directory / LOCK_FILE, "run", {"run_id": run_id}):
+        _RUN_LOCKS_HELD[run_id] = 1
+        try:
+            yield
+        finally:
+            del _RUN_LOCKS_HELD[run_id]
+
+
+@contextlib.contextmanager
+def try_run_lock(run_id: str):
+    """Yield True holding the run's lock, or False when someone else holds it
+    or this process already does. Never waits.
+
+    A run with no state directory has nothing to lock and counts as free.
+    """
+    directory = run_dir(run_id)
+    if _RUN_LOCKS_HELD.get(run_id):
+        yield False
+        return
+    if not directory.is_dir():
+        yield True
+        return
+    try:
+        secure_dir(directory)
+        guard = _flock_file(directory / LOCK_FILE, "run", {"run_id": run_id}, wait=False)
+        guard.__enter__()
+    except _LockBusy:
+        yield False
+        return
+    _RUN_LOCKS_HELD[run_id] = 1
+    try:
+        yield True
+    finally:
+        del _RUN_LOCKS_HELD[run_id]
+        guard.__exit__(None, None, None)
+
+
+_POINTER_LOCKS_HELD = {}
+
+
+@contextlib.contextmanager
+def pointer_lock(repo: Path):
+    """Exclusive lock on one repository's active-run pointer.
+
+    Wraps every read-modify-write of the pointer: registration, heartbeat,
+    reaping, release and uninstall. Reentrant within one process. Taken after
+    the run lock when both are needed (see run_lock).
+    """
+    path = pointer_path(repo)
+    key = str(path)
+    if _POINTER_LOCKS_HELD.get(key):
+        _POINTER_LOCKS_HELD[key] += 1
+        try:
+            yield
+        finally:
+            _POINTER_LOCKS_HELD[key] -= 1
+        return
+    secure_dir(path.parent)
+    with _flock_file(path.with_name(path.name + ".lock"), "pointer", {"repo": str(repo)}):
+        _POINTER_LOCKS_HELD[key] = 1
+        try:
+            yield
+        finally:
+            del _POINTER_LOCKS_HELD[key]
+
+
+def pointer_path(repo: Path) -> Path:
+    return runs_root() / ("active-%s" % sha256_text(str(repo))[:16])
+
+
+# Env vars follow the naming style of SHIP_LOOP_RUNS_ROOT: a single override per
+# duration, read fresh on every call so a run's own environment can change the
+# default without a restart.
+RUN_TTL_ENV = "SHIP_LOOP_RUN_TTL_SECONDS"
+DEFAULT_RUN_TTL_SECONDS = 24 * 60 * 60
+STATE_RETENTION_ENV = "SHIP_LOOP_STATE_RETENTION_SECONDS"
+DEFAULT_STATE_RETENTION_SECONDS = 14 * 24 * 60 * 60
+# A dead owning process only accelerates reaping once the run has also been
+# quiet for this long. See touch_active_run for why a dead pid on its own is
+# not trustworthy evidence that a run has ended.
+DEAD_PID_GRACE_ENV = "SHIP_LOOP_DEAD_PID_GRACE_SECONDS"
+DEFAULT_DEAD_PID_GRACE_SECONDS = 30 * 60
+
+
+def _env_seconds(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    return value if value >= 0 else default
+
+
+def run_ttl_seconds() -> float:
+    return _env_seconds(RUN_TTL_ENV, DEFAULT_RUN_TTL_SECONDS)
+
+
+def state_retention_seconds() -> float:
+    return _env_seconds(STATE_RETENTION_ENV, DEFAULT_STATE_RETENTION_SECONDS)
+
+
+def dead_pid_grace_seconds() -> float:
+    return _env_seconds(DEAD_PID_GRACE_ENV, DEFAULT_DEAD_PID_GRACE_SECONDS)
+
+
+def active_records(repo: Path):
+    """Parse the active-runs pointer into [{"run_id", "ts", "pid"}, ...].
+
+    The current format is one record per line: run-id, a tab, a wall-clock
+    timestamp, a tab, and a PID (or "-" for unknown). RUN_ID_RE excludes tabs,
+    so the separator can never collide with a run id. A legacy line with no
+    tab is still a valid run id on its own; it is read with the pointer
+    file's own mtime as its timestamp and an unknown PID, so old state
+    written before this format keeps working rather than failing closed.
+    """
+    path = pointer_path(repo)
+    if not path.exists():
+        return []
+    mtime = path.stat().st_mtime
+    records = []
+    for ln in read_secure(path).decode("utf-8").splitlines():
+        ln = ln.strip()
+        if not ln:
+            continue
+        parts = ln.split("\t")
+        if len(parts) == 1:
+            records.append({"run_id": parts[0], "ts": mtime, "pid": None})
+            continue
+        if len(parts) != 3:
+            continue
+        run_id, ts_raw, pid_raw = parts
+        try:
+            ts = float(ts_raw)
+        except ValueError:
+            ts = mtime
+        pid = None
+        if pid_raw and pid_raw != "-":
+            try:
+                pid = int(pid_raw)
+            except ValueError:
+                pid = None
+        records.append({"run_id": run_id, "ts": ts, "pid": pid})
+    return records
+
+
+def set_active_records(repo: Path, records) -> None:
+    path = pointer_path(repo)
+    if not records:
+        if path.exists():
+            path.unlink()
+        return
+    lines = [
+        "%s\t%s\t%s" % (rec["run_id"], rec["ts"], rec["pid"] if rec["pid"] is not None else "-")
+        for rec in records
+    ]
+    write_secure(path, ("\n".join(lines) + "\n").encode("utf-8"))
+
+
+def safe_active_records(repo: Path, reset_log: list, allow_reset: bool = False):
+    """active_records, with release's explicit recovery for unreadable state.
+
+    read_secure refuses a pointer whose mode has become group- or
+    world-accessible, and every other command treats that as fail-closed --
+    correctly, since unreadable state must never be assumed empty. But that
+    left a repository uncommittable with no way out: release could not read
+    the pointer either, so the command whose purpose is to un-brick a
+    repository was the one thing that could not.
+
+    Resetting it is destructive and cannot be selective: the records are
+    unreadable, so every run registered in that file loses its registration,
+    not only the one being released. Doing that automatically turned one
+    problem into a silent one -- releasing a single run wiped a sibling's
+    registration and removed the shared hook, reported as a clean success. So
+    it takes an explicit flag, in the same spirit as every other destructive
+    step in this repository, and the refusal names it.
+    """
+    try:
+        return active_records(repo)
+    except TrustFailure:
+        path = pointer_path(repo)
+        if not allow_reset:
+            raise Operational(
+                "REFUSED",
+                "the active-runs pointer for %s is unreadable (%s), so which runs it "
+                "registers cannot be determined. Resetting it discards EVERY run "
+                "registered there, not just this one. If that is acceptable, re-run "
+                "with: plan-guard.py release --all --reset-pointer --repo %s"
+                % (repo, path, repo),
+                {"unreadable_pointer": str(path)},
+            )
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        reset_log.append(str(path))
+        return []
+
+
+def touch_active_run(repo: Path, run_id: str, create: bool = False) -> None:
+    """Refresh this run's timestamp and owning process group.
+
+    `create=True` registers the run if it is not already in the pointer; the
+    default only refreshes a record that already exists.
+
+    **The timestamp is the liveness signal. The pid is only an accelerator.**
+
+    No process identity available to us survives the way a reader might
+    expect. This invocation's own pid is gone before the next command runs.
+    The parent pid is a throwaway `$(...)` subshell whenever a caller
+    captures our output. The process *group* is stable across substitutions
+    within one driving script -- but an agent driver is a sequence of
+    independent shell invocations, each its own short-lived group, so a
+    group recorded by `lock` is already dead when the next command looks at
+    it. Measured: consecutive invocations reported pgids 19516 then 19580,
+    with the first already unreachable.
+
+    That mattered a great deal, because a record judged dead is removed, and
+    a repository with no active run is one the commit hook waves through in
+    silence. Tying liveness to any of these identities therefore disabled
+    enforcement moments after it was installed -- an uncertified commit with
+    no trailers was accepted -- which is far worse than a stale lock.
+
+    So: every command that operates on a run refreshes its timestamp, and a
+    run is reaped when it has gone *quiet*, not when some process has
+    exited. The recorded group id is kept because it is genuinely useful in
+    the one case it describes -- a wrapper driving the whole run from a
+    single long-lived script, where a crash kills the group -- and there it
+    reaps after a short grace period instead of waiting out the full TTL.
+    It can never reap a run that is still checking in.
+    """
+    with pointer_lock(repo):
+        _touch_active_run_locked(repo, run_id, create)
+
+
+def _touch_active_run_locked(repo: Path, run_id: str, create: bool) -> None:
+    records = active_records(repo)
+    now, pid = time.time(), os.getpgrp()
+    found = False
+    for rec in records:
+        if rec["run_id"] == run_id:
+            rec["ts"], rec["pid"] = now, pid
+            found = True
+    if not found:
+        if not create:
+            # A refresh must never resurrect a record. Otherwise any later
+            # command naming a released run -- `status`, `audit` -- would
+            # re-register it and silently re-gate every commit in the
+            # repository, which is the opposite of what release promised.
+            return
+        records.append({"run_id": run_id, "ts": now, "pid": pid})
+    set_active_records(repo, records)
+
+
+def _pid_alive(pid) -> bool:
+    if pid is None:
+        # Unknown PID is not itself evidence of death - only the TTL reaps
+        # a record whose owning process cannot be checked.
+        return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def reap_stale_runs(repo: Path, exempt_run_id=None, allow_pid_reap: bool = True):
+    """Drop pointer records that have gone quiet. Returns surviving run ids.
+
+    Two independent triggers, both requiring silence:
+
+      * the record has not been refreshed for longer than the TTL; or
+      * its owning process group is gone AND it has not been refreshed for
+        longer than the shorter dead-pid grace period.
+
+    A dead process group alone is deliberately NOT enough. An agent driver
+    runs each command in its own short-lived shell, so the recorded group is
+    routinely dead while the run is healthy, and reaping on that signal
+    removed the active run and left the commit hook silently passing
+    everything. The grace period is what makes the pid usable: it still
+    shortens recovery for a wrapper-driven run that really did crash,
+    without being able to fire while the run is checking in.
+
+    A record naming exempt_run_id is always kept -- that is the run this
+    invocation is operating on, so it is alive by construction.
+
+    `allow_pid_reap=False` disables the dead-pid accelerator entirely,
+    leaving only the TTL. The commit hook passes it, because that caller is
+    the one place where reaping can *only* ever turn enforcement off, and
+    under an agent driver the recorded process group is always dead -- which
+    reduced the accelerator to a plain timer there: go quiet for the grace
+    period and the next commit reaped the live run and was accepted with no
+    trailers. The accelerator still belongs to `lock` and `packet`, which run
+    in the driver's own hand, where reaping a genuinely abandoned run is the
+    point and a mistake is visible immediately.
+    """
+    with pointer_lock(repo):
+        candidates = [
+            rec["run_id"]
+            for rec in active_records(repo)
+            if _record_is_stale(rec, exempt_run_id, allow_pid_reap)
+        ]
+    # A run whose lock is held has a live command, so it is not stale however
+    # old its timestamp. Candidates are locked before the pointer is (run
+    # lock, then pointer lock), one at a time, and rechecked under both.
+    for run_id in sorted(set(candidates)):
+        with try_run_lock(run_id) as free:
+            if not free:
+                continue
+            with pointer_lock(repo):
+                records = active_records(repo)
+                kept = [
+                    rec
+                    for rec in records
+                    if rec["run_id"] != run_id
+                    or not _record_is_stale(rec, exempt_run_id, allow_pid_reap)
+                ]
+                if len(kept) != len(records):
+                    set_active_records(repo, kept)
+    with pointer_lock(repo):
+        seen, ids = set(), []
+        for rec in active_records(repo):
+            if rec["run_id"] not in seen:
+                seen.add(rec["run_id"])
+                ids.append(rec["run_id"])
+        return ids
+
+
+def _record_is_stale(rec, exempt_run_id, allow_pid_reap: bool) -> bool:
+    if rec["run_id"] == exempt_run_id:
+        return False
+    age = time.time() - rec["ts"]
+    if age > run_ttl_seconds():
+        return True
+    return allow_pid_reap and age > dead_pid_grace_seconds() and not _pid_alive(rec["pid"])
+
+
+def _all_pointer_files():
+    root = runs_root()
+    if not root.exists():
+        return []
+    return [
+        p
+        for p in root.iterdir()
+        if p.is_file() and p.name.startswith("active-") and not p.name.endswith(".lock")
+    ]
+
+
+def _scan_active_run_ids():
+    """(run ids across every pointer, paths of pointers that could not be read).
+
+    The unreadable paths are returned rather than swallowed because callers
+    that decide whether to REMOVE a hook must treat "a pointer I cannot read"
+    as "might hold a run that still needs this hook". Dropping those pointers
+    silently made a genuinely active run invisible to the survivor scan, and
+    its shared gate was deleted while the command reported success.
+    """
+    ids, unreadable = set(), []
+    for pointer in _all_pointer_files():
+        try:
+            for ln in read_secure(pointer).decode("utf-8").splitlines():
+                ln = ln.strip()
+                if ln:
+                    ids.add(ln.split("\t", 1)[0])
+        except TrustFailure:
+            unreadable.append(str(pointer))
+    return ids, unreadable
+
+
+def _all_active_run_ids():
+    """Run ids only. For callers that are not deciding whether to disarm."""
+    ids, _ = _scan_active_run_ids()
+    return ids
+
+
+def mark_run_collectable(run_id: str) -> None:
+    """Flag a released run's state directory as eligible for later pruning.
+
+    Only an existing directory is marked. secure_dir creates what it is given,
+    so marking unconditionally meant a typo'd run id left a brand-new state
+    directory behind, carrying a collectable marker for a run that never ran.
+    """
+    d = run_dir(run_id)
+    if not d.is_dir():
+        return
+    try:
+        d = secure_dir(d)
+    except TrustFailure:
+        return
+    write_secure(d / "collectable", ("%s\n" % time.time()).encode("utf-8"))
+
+
+def prune_collectable_state() -> None:
+    """Remove collectable run-state directories past the retention window.
+
+    Never prunes a run that is currently active for any repository, however
+    old its collectable marker is.
+    """
+    root = runs_root()
+    if not root.exists():
+        return
+    active = _all_active_run_ids()
+    retention = state_retention_seconds()
+    now = time.time()
+    for entry in root.iterdir():
+        if not entry.is_dir() or entry.name in active:
+            continue
+        marker = entry / "collectable"
+        if not marker.exists():
+            continue
+        try:
+            age = now - marker.stat().st_mtime
+        except OSError:
+            continue
+        if age >= retention:
+            shutil.rmtree(entry, ignore_errors=True)
+
+
+def assert_plan_lockable(parsed, plan_text: str, recovery: str) -> None:
+    """Refuse a plan that cannot carry an implementation run.
+
+    Shared by lock and relock on purpose. Applying these only at lock left
+    relock as a way in: a plan could be re-locked down to zero units, or down
+    to one declaring itself not ready to implement, which lock refuses
+    outright -- and every certification in the run survived that.
+    """
+    if not parsed["units"]:
+        raise Operational(
+            "REFUSED",
+            "plan has no unit sections; each unit needs a heading of the form "
+            "'### U<N>. <Title>' (example: '### U1. Parser'); fix the plan, then: "
+            "plan-guard.py %s" % recovery,
+        )
+    frontmatter = parse_frontmatter(plan_text)
+    if frontmatter is None:
+        return
+    if "artifact_readiness" not in frontmatter and "execution" not in frontmatter:
+        return
+    required = {"artifact_readiness": "implementation-ready", "execution": "code"}
+    for key, want in required.items():
+        got = frontmatter.get(key)
+        if got != want:
+            raise Operational(
+                "REFUSED",
+                "plan frontmatter requires artifact_readiness: implementation-ready and "
+                "execution: code before it can be locked for an implementation run; %s "
+                "is %s, not %r; fix the frontmatter, then: plan-guard.py %s"
+                % (key, "missing" if got is None else repr(got), want, recovery),
+            )
+
+
+def unit_record(info):
+    """The manifest's record of one planned unit.
+
+    Two digests, deliberately: body_digest covers the whole section, while
+    the stored body text lets relock see which lines moved, which is what
+    tells a Files widening apart from a change to what the unit must do.
+    """
+    return {
+        "title": info["title"],
+        "order": info["order"],
+        "dependencies": info["dependencies"],
+        "files": info["files"],
+        "body_digest": sha256_text(info["body"]),
+        # The body itself, not only its digest: telling a Files widening apart
+        # from a specification change needs to know WHICH lines moved, and a
+        # digest cannot answer that.
+        "body": info["body"],
+    }
+
+
+def _recorded_mode(repo: Path, rel: str, full: Path) -> str:
+    """The mode git would record for this path.
+
+    Decided the way git itself decides, by `core.fileMode`:
+
+      * true (the default): the exec bit on disk is authoritative, so read it
+        from the filesystem. Reading the index instead broke the ordinary
+        edit-then-review-then-stage order this suite itself uses -- a mode
+        change made to an already-tracked file is not in the index until it is
+        staged, so the baseline captured the stale pre-edit mode and a
+        legitimate, reviewed exec-bit change was reported as drift.
+      * false: git is telling us the filesystem cannot carry the bit, so the
+        recorded mode is the only meaningful one. Reading the filesystem there
+        made an unchanged file disagree with its own commit in both
+        directions, putting a clean audit out of reach for any unit that
+        declares a script.
+    """
+    setting = git(repo, "config", "--get", "core.fileMode", check=False).strip().lower()
+    if setting in ("false", "0", "off", "no"):
+        for line in git(repo, "ls-files", "-s", "--", rel, check=False).splitlines():
+            fields = line.split("\t", 1)[0].split()
+            # During an unresolved merge a path has stage 1/2/3 and no stage 0;
+            # only an unambiguous stage-0 entry describes the recorded mode.
+            if len(fields) == 3 and fields[2] == "0" and fields[0] in ("100644", "100755"):
+                return fields[0]
+    return "100755" if os.stat(full).st_mode & 0o100 else "100644"
+
+
+def _entry_worktree(repo: Path, rel: str):
+    """"<mode>:<blob id>" for a path in the worktree, or None if not a file.
+
+    Mode as well as content, because blob ids are content-only: flipping a
+    file to executable with identical bytes is a change the reviewer never saw
+    and it was passing unnoticed.
+
+    Blob ids rather than raw bytes because git applies clean filters when it
+    stores a file: under `* text=auto` the worktree holds CRLF while the blob
+    holds LF, so hashing the bytes on disk reported a change nobody made.
+    Asking git for the id it would store compares like with like.
+
+    A symlink is hashed as git stores it -- mode 120000 over the link text --
+    rather than by following it. Returning nothing for a symlink made any unit
+    declaring one drift forever, the same dead end the directory case had.
+    """
+    full = repo / rel
+    if full.is_symlink():
+        proc = subprocess.run(
+            ["git", "-C", str(repo), "hash-object", "--stdin"],
+            input=os.readlink(full).encode("utf-8", "surrogateescape"),
+            capture_output=True,
+        )
+        if proc.returncode != 0:
+            return None
+        return "120000:%s" % proc.stdout.decode().strip()
+    if not full.is_file():
+        # Missing, or a directory: nothing a blob comparison can say.
+        return None
+    proc = subprocess.run(
+        ["git", "-C", str(repo), "hash-object", "--path", rel, "--", str(full)],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None
+    return "%s:%s" % (_recorded_mode(repo, rel, full), proc.stdout.strip())
+
+
+def _entry_at_commit(repo: Path, sha: str, rel: str):
+    """"<mode>:<blob id>" for a path as committed at sha, or None.
+
+    One ls-tree rather than a type probe plus a rev-parse, and it yields the
+    recorded mode directly. A tree or a gitlink reads as None: neither is
+    something a blob comparison can speak about.
+    """
+    out = git(repo, "ls-tree", sha, "--", rel, check=False)
+    line = out.splitlines()[0] if out.splitlines() else ""
+    if not line or "\t" not in line:
+        return None
+    meta = line.split("\t", 1)[0].split()
+    if len(meta) != 3 or meta[1] != "blob":
+        return None
+    return "%s:%s" % (meta[0], meta[2])
+
+
+def assert_declared_paths_safe(unit: str, paths) -> None:
+    """Refuse a declared path that is absolute or climbs out of the repo."""
+    for rel in paths:
+        parts = Path(os.path.normpath(rel)).parts
+        # An empty component list means the path normalized to the repo root,
+        # which declares no file at all. Reachable from a plan: the Files
+        # parser strips only a trailing run of dots, so `a/../..` survives as
+        # `a/../`, which normalizes to `.`.
+        if os.path.isabs(rel) or ".." in parts or not parts:
+            raise Operational(
+                "REFUSED",
+                "%s declares a path outside the repository (%r); fix the plan's Files "
+                "list, then lock the plan again -- plan-guard.py lock for a new run, or "
+                "plan-guard.py relock --acknowledge \"<reason>\" for one already under way"
+                % (unit, rel),
+            )
+
+
+def snapshot_content_baseline(man, state, unit: str) -> None:
+    """Record what the reviewer actually saw, by content rather than by diff.
+
+    The previous check digested `git diff HEAD` at review time and compared it
+    with a commit-range diff at audit time. Those are different
+    representations: an untracked file contributes nothing to the first and a
+    whole addition to the second, so every unit that created files was
+    reported as content-drifted forever, while units that only modified
+    tracked files passed.
+
+    Scoped to the unit's DECLARED paths, not to everything dirty in the
+    worktree, which would drag in the uncommitted plan file and any unrelated
+    work in progress. A unit that declares nothing records None rather than an
+    empty mapping: no paths means nothing was recorded, which is the same
+    epistemic state as a missing baseline and must not read as a pass.
+    """
+    repo = Path(man["repo"])
+    declared = sorted(
+        set(state.get("files_declared") or man.get("units", {}).get(unit, {}).get("files", []))
+    )
+    assert_declared_paths_safe(unit, declared)
+    if not declared:
+        state["content_baseline"] = None
+        return
+    baseline = {rel: _entry_worktree(repo, rel) for rel in declared}
+    # All-absent is the same epistemic state as no record at all: a unit
+    # declaring only directories would otherwise read as checked-and-matching.
+    state["content_baseline"] = baseline if any(baseline.values()) else None
+
+
+def unit_declared(man, unit: str) -> list:
+    state = (man.get("unit_state") or {}).get(unit, {})
+    return list(state.get("files_declared") or man.get("units", {}).get(unit, {}).get("files", []))
+
+
+def read_repo_config(repo: Path) -> dict:
+    """Parse the repo's `KEY=VALUE` plan-guard config, same shape as ce.pin.
+
+    Absent is not an error: every key has a compiled-in default. A malformed
+    line is, because the alternative is honouring half a file the operator
+    believes is in force.
+    """
+    path = repo / CONFIG_REL
+    if not path.exists():
+        return {}
+    conf = {}
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise Operational("REFUSED", "%s is not readable text (%s)" % (path, exc))
+    for lineno, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        hit = CONFIG_LINE_RE.match(line)
+        if not hit:
+            raise Operational(
+                "REFUSED",
+                "%s:%d is not KEY=VALUE with an upper-case key: %r" % (path, lineno, raw),
+            )
+        value = hit.group(2).strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        conf[hit.group(1)] = value
+    return conf
+
+
+def positive_int_conf(repo: Path, key: str, default: int):
+    """A positive-integer cap from the repo config, as (value, source).
+
+    A typo does not silently fall back to the default: an operator who wrote
+    MAX_DRIFT_ATTEMPTS=fuor and got the built-in 2 would read the escalation
+    as the controller malfunctioning rather than as their own typo.
+    """
+    conf = read_repo_config(repo)
+    raw = conf.get(key)
+    if raw is None:
+        return default, "default"
+    if not re.match(r"^\d+$", raw) or int(raw) < 1:
+        raise Operational(
+            "REFUSED",
+            "%s in %s must be a positive integer, got %r" % (key, repo / CONFIG_REL, raw),
+        )
+    return int(raw), str(repo / CONFIG_REL)
+
+
+def review_round_cap(repo: Path):
+    """How many review rounds one unit gets before blocking findings stop the loop.
+
+    Same contract as attempt_cap: MAX_REVIEW_ROUNDS=abc must be a refusal, not
+    a silent fall back to the default that the operator would read as the
+    controller ignoring their file.
+    """
+    return positive_int_conf(repo, ROUND_CAP_KEY, DEFAULT_ROUND_CAP)
+
+
+def idle_alert_minutes(repo: Path):
+    return positive_int_conf(repo, IDLE_ALERT_KEY, DEFAULT_IDLE_ALERT_MINUTES)
+
+
+def auto_allow_globs(repo: Path) -> list:
+    """The AUTO_ALLOW_GENERATED globs from the repo config; empty when unset."""
+    raw = read_repo_config(repo).get(AUTO_ALLOW_GENERATED_KEY) or ""
+    return [g.strip() for g in raw.split(",") if g.strip()]
+
+
+def existed_at(repo: Path, ref, path: str) -> bool:
+    """Did `path` exist in the tree of `ref`? No ref means an empty history: nothing did."""
+    if not ref:
+        return False
+    proc = subprocess.run(
+        ["git", "-C", str(repo), "cat-file", "-e", "%s:%s" % (ref, path)],
+        capture_output=True,
+        text=True,
+    )
+    return proc.returncode == 0
+
+
+def boolean_conf(repo: Path, key: str, default: bool):
+    """An on/off switch from the repo config, as (value, source).
+
+    A misspelling refuses for the reason positive_int_conf does: a hard gate
+    the operator believes is on must not silently be off.
+    """
+    raw = read_repo_config(repo).get(key)
+    if raw is None:
+        return default, "default"
+    if raw.strip().lower() not in BOOLEAN_SPELLINGS:
+        raise Operational(
+            "REFUSED",
+            "%s in %s must be one of %s, got %r"
+            % (key, repo / CONFIG_REL, ", ".join(sorted(BOOLEAN_SPELLINGS)), raw),
+        )
+    return BOOLEAN_SPELLINGS[raw.strip().lower()], str(repo / CONFIG_REL)
+
+
+def fraction_conf(repo: Path, key: str, default: float):
+    """A decimal from 0 to 1 inclusive, as (value, source)."""
+    raw = read_repo_config(repo).get(key)
+    if raw is None:
+        return default, "default"
+    if not re.match(r"^\d+(\.\d+)?$", raw) or not 0 <= float(raw) <= 1:
+        raise Operational(
+            "REFUSED",
+            "%s in %s must be a decimal from 0 to 1, got %r" % (key, repo / CONFIG_REL, raw),
+        )
+    return float(raw), str(repo / CONFIG_REL)
+
+
+def percent_conf(repo: Path, key: str, default: int):
+    """A whole percentage from 1 to 100, as (value, source)."""
+    value, source = positive_int_conf(repo, key, default)
+    if value > 100:
+        raise Operational(
+            "REFUSED",
+            "%s in %s must be a whole percentage from 1 to 100, got %r" % (key, repo / CONFIG_REL, value),
+        )
+    return value, source
+
+
+def attempt_cap(repo: Path):
+    """How many drift verdicts one unit gets before the loop escalates."""
+    return positive_int_conf(repo, ATTEMPT_CAP_KEY, DEFAULT_ATTEMPT_CAP)
+
+def auto_allow_reason(repo: Path, base_ref, path: str, declared, generated_globs):
+    """Why `path` needs no declaration, or None when it does.
+
+    Two cases, both narrow on purpose. A configured generated file is allowed
+    whether new or modified, since nobody hand-edits it and declaring it adds
+    noise. A test or fixture is allowed only when it is NEW at `base_ref` and
+    sits beside declared code (the directory of a declared file, inside a
+    declared directory, or, for testdata-style trees, the directory above
+    that tree). A test that already existed at the base must still be
+    declared: an unreviewed edit to it is how a failing test gets weakened
+    until it passes.
+    """
+    path = path.replace("\\", "/").lstrip("/")
+    for glob in generated_globs:
+        if fnmatch.fnmatch(path, glob):
+            return "generated"
+    parts = path.split("/")
+    candidates = []
+    if any(fnmatch.fnmatch(parts[-1], pat) for pat in TEST_FILE_PATTERNS):
+        candidates.append("/".join(parts[:-1]))
+    for idx, seg in enumerate(parts[:-1]):
+        if seg in TEST_DIR_SEGMENTS:
+            candidates.append("/".join(parts[:idx]))
+            break
+    if not candidates:
+        return None
+    # A declared entry ending in "/" is a directory; any other entry is taken
+    # as a file, so its parent directory is the one that counts as "beside".
+    declared_file_dirs = {posixpath.dirname(d) for d in declared if not d.endswith("/")}
+    beside = any(
+        cand in declared_file_dirs or (cand and _covered_by_declared(cand, declared))
+        for cand in candidates
+    )
+    if not beside:
+        return None
+    if existed_at(repo, base_ref, path):
+        return None
+    return "new-test"
+
+
+def kill_threshold(repo: Path):
+    return percent_conf(repo, KILL_THRESHOLD_KEY, DEFAULT_KILL_THRESHOLD)
+
+
+def mutation_budget(repo: Path):
+    return positive_int_conf(repo, MUTATION_BUDGET_KEY, DEFAULT_MUTATION_BUDGET)
+
+
+def quality_cap(repo: Path):
+    """How many quality rounds of one kind a unit gets before blocking escalate."""
+    return positive_int_conf(repo, QUALITY_ROUNDS_KEY, DEFAULT_QUALITY_ROUNDS)
+
+
+def crap_threshold(repo: Path):
+    return positive_int_conf(repo, CRAP_KEY, DEFAULT_CRAP_THRESHOLD)
+
+
+def crap_fix_complexity(repo: Path):
+    return positive_int_conf(repo, CRAP_FIX_KEY, DEFAULT_CRAP_FIX_COMPLEXITY)
+
+
+def hard_gate(repo: Path):
+    return boolean_conf(repo, HARD_GATE_KEY, DEFAULT_HARD_GATE)
+
+
+def dry_threshold(repo: Path):
+    return fraction_conf(repo, DRY_KEY, DEFAULT_DRY_THRESHOLD)
+
+
+def max_parallel_units(repo: Path):
+    """How many units may be in flight at once."""
+    return positive_int_conf(repo, PARALLEL_KEY, DEFAULT_PARALLEL)
+
+
+def drift_count(man, unit: str) -> int:
+    """Drift verdicts recorded against a unit, by the two records that hold them.
+
+    Incremented by `verdict` itself, never by the caller, and deliberately
+    absent from CERTIFICATION_KEYS: a relock unmakes a certification because
+    the document it described moved, but it does not unmake the two rounds
+    that already failed. Clearing it would make "edit the plan, relock" the
+    reset button the cap exists to withhold.
+
+    The manifest is scratch state under /tmp, so on its own it is a counter
+    the counted party can zero. Each drift is therefore also a `drift` entry
+    in the hash-chained decision log, and the effective count is whichever
+    record is higher: a reset has to touch both records, and a partial edit
+    of the log breaks the chain that `log --verify` walks. Inflating either
+    only escalates the caller's own unit sooner.
+
+    What this does NOT buy, stated plainly because the chain invites the
+    stronger claim: the log has no anchor outside the run's own state, so a
+    caller who deletes it wholesale, or rewrites it consistently, defeats
+    both records and `log --verify` alike. Nor does the counter outlive a
+    release-and-relock under a new run id. The cap is a brake on a loop that
+    has stopped converging, not a control against a driver set on destroying
+    its own audit trail; what covers that is the git-side audit, which reads
+    commits rather than run state.
+    """
+    state = (man.get("unit_state") or {}).get(unit) or {}
+    try:
+        stored = max(0, int(state.get("drift_count") or 0))
+    except (TypeError, ValueError):
+        stored = 0
+    try:
+        logged = sum(
+            1
+            for entry in read_log(man["run_id"])
+            if entry.get("kind") == "drift" and entry.get("unit") == unit
+        )
+    except (TrustFailure, KeyError, OSError):
+        # An unreadable log is its own alarm, raised by `log --verify`. It
+        # must not be a way to make this return less than the manifest knows.
+        logged = 0
+    return max(stored, logged)
+
+
+def escalate(run_id: str, unit: str, count: int, cap: int, source: str, extra=None):
+    detail = {"unit": unit, "drift_count": count, "attempt_cap": cap, "cap_source": source}
+    detail.update(extra or {})
+    raise Operational(
+        "ESCALATE",
+        "%s has drifted %d time(s), at or past the cap of %d (%s); stop looping and "
+        "get a human. The exits are: land it uncertified and on the record with "
+        "plan-guard.py override --run-id %s --unit %s --reason \"<why>\", or raise %s "
+        "in %s if more rounds are genuinely warranted"
+        % (unit, count, cap, source, run_id, unit, ATTEMPT_CAP_KEY, CONFIG_REL),
+        detail,
+    )
+
+
+def record_bypass(state, reason: str, kind: str = "override") -> None:
+    """Append a bypass to a record a later verdict cannot rewrite.
+
+    Reporting overrides from `token_source` made the exception erasable: a
+    verdict run after the override-token commit reset that field to "verdict"
+    and re-snapshotted the baseline from the already-committed worktree, so
+    the audit came back clean with the override nowhere in it. An exception has
+    to be read, not discoverable only by whoever thinks to look in the log.
+
+    `kind` separates the two exceptions the audit reports under different
+    names -- a skipped conformance verdict and a skipped dependency -- so that
+    one record covers both and neither can be filed as the other.
+    """
+    if kind not in BYPASS_KINDS:
+        raise Operational("REFUSED", "unknown bypass kind %r; allowed: %s" % (kind, BYPASS_KINDS))
+    state.setdefault("bypasses", []).append({"kind": kind, "reason": reason, "at": now_ts()})
+
+
+def head_on_any_remote(repo: Path):
+    """Remote-tracking branches that already contain HEAD.
+
+    The no-push boundary is instruction-enforced, so this is the compensating
+    control: it cannot prevent a push, but it makes one visible afterwards.
+    """
+    head = current_head(repo)
+    if not head:
+        return []
+    out = git(repo, "branch", "-r", "--contains", head, check=False)
+    return sorted(line.strip() for line in out.splitlines() if line.strip())
+
+
+def manifest_path(run_id: str) -> Path:
+    return run_dir(run_id) / "manifest.json"
+
+
+def load_manifest(run_id: str, touch: bool = True):
+    """Load a run's manifest, and by default mark the run as still alive.
+
+    The heartbeat lives here rather than in each command so that no command
+    can be added later that operates on a run without proving it is active.
+    Any invocation naming a run is evidence its driver is still going, which
+    is the only liveness signal that survives a driver made of independent
+    shell invocations (see touch_active_run). Without it the timestamp was
+    written once at lock and never again, so a long run would eventually be
+    reaped out from under its own commit hook.
+
+    `touch=False` is for release, which is about to remove the record.
+    """
+    if not RUN_ID_RE.match(run_id or ""):
+        raise Operational("REFUSED", "invalid --run-id (allowed: A-Za-z0-9._- up to 128)")
+    path = manifest_path(run_id)
+    if not path.exists():
+        raise Operational(
+            "NOT_FOUND",
+            "no run '%s'; start one with: plan-guard.py lock --plan <path> --run-id %s"
+            % (run_id, run_id),
+        )
+    try:
+        man = json.loads(read_secure(path).decode("utf-8"))
+    except ValueError as exc:
+        raise TrustFailure("run manifest is not valid JSON (%s); state is unusable" % exc)
+    migrate_manifest(man)
+    if touch:
+        if man.get("repo"):
+            try:
+                touch_active_run(Path(man["repo"]), run_id)
+            except (OSError, TrustFailure):
+                # A heartbeat is best-effort: never fail a command because the
+                # pointer could not be refreshed.
+                pass
+    return man
+
+
+def save_manifest(man):
+    man["version"] = MANIFEST_VERSION
+    write_secure(manifest_path(man["run_id"]), (canonical(man) + "\n").encode("utf-8"))
+
+
+def fill_unit_defaults(state) -> None:
+    for key, default in UNIT_STATE_DEFAULTS:
+        if key not in state:
+            state[key] = default() if callable(default) else default
+
+
+def unit_state(man, unit: str):
+    state = man.setdefault("unit_state", {}).setdefault(unit, {})
+    fill_unit_defaults(state)
+    return state
+
+
+def migrate_manifest(man) -> None:
+    """Bring a manifest of an older version up to this one, in memory.
+
+    The file is rewritten at the next save. A unit that was in flight is
+    dropped back to pending, because the stored boolean said "somebody holds
+    this" and nobody holds anything across a controller upgrade; a unit with
+    a commit token keeps its certification, and its stage says so.
+    """
+    version = man.get("version", 1)
+    if not isinstance(version, int) or version > MANIFEST_VERSION:
+        raise TrustFailure(
+            "run manifest is version %r; this plan-guard reads up to version %d"
+            % (version, MANIFEST_VERSION)
+        )
+    states = man.get("unit_state") or {}
+    if version < MANIFEST_VERSION:
+        committed = None
+        for uid, state in states.items():
+            state.pop("in_flight", None)
+            if "stage" in state:
+                continue
+            if state.get("commit_token"):
+                if committed is None:
+                    try:
+                        committed = committed_units(man)
+                    except (Operational, OSError):
+                        committed = set()
+                _set_stage(state, "integrated" if uid in committed else "certified")
+            else:
+                _set_stage(state, "pending")
+        man["version"] = MANIFEST_VERSION
+    for state in states.values():
+        fill_unit_defaults(state)
+
+
+def _set_stage(state, stage: str) -> None:
+    """The only place a unit's stage is assigned."""
+    state["stage"] = stage
+    state["last_event_ts"] = now_ts()
+
+
+def unit_stage(state) -> str:
+    return (state or {}).get("stage") or "pending"
+
+
+def is_in_flight(state) -> bool:
+    """A briefed unit holds the checkout until it earns a commit token."""
+    state = state or {}
+    if unit_stage(state) not in IN_FLIGHT_STAGES:
+        return False
+    return not state.get("commit_token")
+
+
+def transition(man, unit: str, to: str, because: str, reset: bool = False) -> str:
+    """Move a unit to another stage, or refuse. Returns the stage it left.
+
+    `reset` is for the two moves the stage machine has no edge for because
+    the unit's work stops being current: a relock that expires the unit's
+    spec, and release-flight abandoning an in-flight unit. It only ever targets
+    `pending`.
+    """
+    if to not in STAGES:
+        raise Operational("REFUSED", "%s is not a stage; stages: %s" % (to, ", ".join(STAGES)))
+    state = unit_state(man, unit)
+    current = unit_stage(state)
+    legal = TRANSITIONS.get(current, ())
+    if reset:
+        if to != "pending":
+            raise Operational("REFUSED", "a stage reset only targets pending, not %s" % to)
+    elif to not in legal:
+        raise Operational(
+            "REFUSED",
+            "%s is in stage %s and cannot move to %s; legal next stages: %s"
+            % (unit, current, to, ", ".join(legal) or "none"),
+            {"unit": unit, "stage": current, "requested": to, "legal": list(legal)},
+        )
+    _set_stage(state, to)
+    append_log(
+        man["run_id"],
+        "note",
+        "stage %s -> %s" % (current, to),
+        unit=unit,
+        because=because,
+    )
+    return current
+
+
+def certify_stage(man, unit: str, because: str) -> None:
+    """A clean verdict or an override walks the unit to certified."""
+    path = CERTIFY_PATH.get(unit_stage(unit_state(man, unit)), ())
+    for stage in path:
+        transition(man, unit, stage, because)
+
+
+def sync_committed_stages(man) -> bool:
+    """Mark certified units whose commit is on HEAD as integrated."""
+    states = man.get("unit_state") or {}
+    pending = [
+        uid
+        for uid, state in states.items()
+        if unit_stage(state) == "certified" and state.get("commit_token")
+    ]
+    if not pending:
+        return False
+    committed = committed_units(man)
+    changed = False
+    for uid in sorted(pending):
+        if uid in committed:
+            transition(man, uid, "integrating", "commit found on HEAD")
+            transition(man, uid, "integrated", "commit found on HEAD")
+            changed = True
+    return changed
+
+
+def plan_abs(man) -> Path:
+    return Path(man["repo"]) / man["plan_rel"]
+
+
+def verify_plan_digest(man):
+    path = plan_abs(man)
+    if not path.exists():
+        raise Operational(
+            "BLOCKED",
+            "locked plan is missing from the worktree: %s; restore it, or re-point the run with: "
+            "plan-guard.py relock --run-id %s --acknowledge \"<reason>\"" % (path, man["run_id"]),
+        )
+    digest = sha256_bytes(path.read_bytes())
+    if digest != man["plan_digest"]:
+        raise Operational(
+            "BLOCKED",
+            "selected plan content no longer matches the locked digest; if the change is "
+            "intended, record it with: plan-guard.py relock --run-id %s --acknowledge \"<reason>\""
+            % man["run_id"],
+            {"locked_digest": man["plan_digest"], "worktree_digest": digest},
+        )
+    return digest
+
+
+def committed_units(man):
+    repo = Path(man["repo"])
+    return {
+        rec["unit"]
+        for rec in commit_records(repo, man.get("base_head"))
+        if rec["unit"]
+    }
+
+
+def has_clean_verdict(man, unit: str) -> bool:
+    state = man.get("unit_state", {}).get(unit, {})
+    verdict = state.get("verdict")
+    return bool(verdict and verdict.get("verdict") == "conforms")
+
+
+# ------------------------------------------------------------------------- log
+
+
+def log_path(run_id: str) -> Path:
+    return run_dir(run_id) / "log.jsonl"
+
+
+def read_log(run_id: str):
+    path = log_path(run_id)
+    if not path.exists():
+        return []
+    entries = []
+    for lineno, line in enumerate(read_secure(path).decode("utf-8").splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            entries.append(json.loads(line))
+        except ValueError:
+            raise TrustFailure(
+                "decision log line %d is not valid JSON; the log has been tampered with "
+                "or truncated" % lineno
+            )
+    return entries
+
+
+def append_log(run_id: str, kind: str, text: str, unit=None, because=None):
+    entries = read_log(run_id)
+    prev = entries[-1]["hash"] if entries else ZERO_HASH
+    entry = {
+        "seq": len(entries) + 1,
+        "ts": now_ts(),
+        "kind": kind,
+        "unit": unit,
+        "text": text,
+        "because": because,
+        "prev_hash": prev,
+    }
+    entry["hash"] = sha256_text(prev + canonical(entry))
+    path = log_path(run_id)
+    existing = read_secure(path) if path.exists() else b""
+    write_secure(path, existing + (canonical(entry) + "\n").encode("utf-8"))
+    return entry
+
+
+def verify_log(run_id: str):
+    prev = ZERO_HASH
+    entries = read_log(run_id)
+    for entry in entries:
+        body = {k: v for k, v in entry.items() if k != "hash"}
+        if entry.get("prev_hash") != prev:
+            raise TrustFailure(
+                "decision log broken at seq %s: prev_hash does not match the previous entry"
+                % entry.get("seq")
+            )
+        if sha256_text(prev + canonical(body)) != entry.get("hash"):
+            raise TrustFailure(
+                "decision log broken at seq %s: entry hash does not match its content"
+                % entry.get("seq")
+            )
+        prev = entry["hash"]
+    return entries
+
+
+# -------------------------------------------------------------- validation
+
+
+def validate_result(doc):
+    schema = read_json_file(ce_prerequisite(RESULT_SCHEMA_REL))
+    props = schema.get("properties", {})
+    errors = []
+    if not isinstance(doc, dict):
+        return ["root: must be a JSON object"]
+    for key in schema.get("required", []):
+        if key not in doc:
+            errors.append("%s: required" % key)
+    for key in doc:
+        if key not in props:
+            errors.append("%s: additional properties are not allowed" % key)
+    enum = props.get("terminal_status", {}).get("enum", [])
+    if "terminal_status" in doc and doc["terminal_status"] not in enum:
+        errors.append("terminal_status: must be one of %s" % "|".join(enum))
+    if "summary" in doc and (
+        not isinstance(doc["summary"], str) or not doc["summary"].strip()
+    ):
+        errors.append("summary: non-empty string required")
+    for key in ("changed_files", "evidence"):
+        if key in doc:
+            value = doc[key]
+            if not isinstance(value, list) or any(
+                not isinstance(item, str) or not item.strip() for item in value
+            ):
+                errors.append("%s: array of non-empty strings required" % key)
+            elif key == "changed_files" and len(set(value)) != len(value):
+                errors.append("changed_files: items must be unique")
+    expansion = doc.get("scope_expansion")
+    if expansion is not None:
+        if not isinstance(expansion, dict):
+            errors.append("scope_expansion: must be null or an object")
+        else:
+            for key in expansion:
+                if key not in ("requested_paths", "reason"):
+                    errors.append(
+                        "scope_expansion.%s: additional properties are not allowed" % key
+                    )
+            paths = expansion.get("requested_paths")
+            if (
+                not isinstance(paths, list)
+                or not paths
+                or any(not isinstance(p, str) or not p.strip() for p in paths)
+                or len(set(paths)) != len(paths)
+            ):
+                errors.append(
+                    "scope_expansion.requested_paths: non-empty unique array of strings required"
+                )
+            reason = expansion.get("reason")
+            if not isinstance(reason, str) or not reason.strip():
+                errors.append("scope_expansion.reason: non-empty string required")
+    return errors
+
+
+def validate_verdict(doc, unit: str, plan_digest: str):
+    if not isinstance(doc, dict):
+        return ["root: must be a JSON object"]
+    errors = []
+    allowed = {"unit", "plan_digest", "verdict", "extra_work", "missing_work", "notes"}
+    for key in doc:
+        if key not in allowed:
+            errors.append("%s: additional properties are not allowed" % key)
+    if doc.get("unit") != unit:
+        errors.append("unit: must be %s" % unit)
+    if doc.get("plan_digest") != plan_digest:
+        errors.append(
+            "plan_digest: must be the locked digest %s - the reviewer must read the "
+            "packet's plan, not a remembered one" % plan_digest
+        )
+    if doc.get("verdict") not in ("conforms", "drift"):
+        errors.append("verdict: must be 'conforms' or 'drift'")
+    for key in ("extra_work", "missing_work"):
+        if key not in doc:
+            errors.append(
+                "%s: required - both drift directions must be answered, even when empty" % key
+            )
+        elif not isinstance(doc[key], list) or any(
+            not isinstance(item, str) or not item.strip() for item in doc[key]
+        ):
+            errors.append("%s: array of non-empty strings required" % key)
+    if "notes" in doc and not isinstance(doc["notes"], str):
+        errors.append("notes: must be a string")
+    if not errors and doc["verdict"] == "conforms":
+        if doc["extra_work"] or doc["missing_work"]:
+            errors.append(
+                "verdict: contradicts its own findings - 'conforms' requires both "
+                "extra_work and missing_work to be empty"
+            )
+    return errors
+
+
+def mint_token(run_id, unit, plan_digest, packet_digest, payload_digest) -> str:
+    material = "\0".join([run_id, unit, plan_digest, packet_digest or "", payload_digest])
+    return sha256_text(material)[:32]
+
+
+# ---------------------------------------------------------------- commands
+
+
+def cmd_lock(args):
+    if not RUN_ID_RE.match(args.run_id):
+        raise Operational("REFUSED", "invalid --run-id (allowed: A-Za-z0-9._- up to 128)")
+    plan = Path(args.plan).expanduser()
+    if not plan.exists():
+        raise Operational("NOT_FOUND", "plan file does not exist: %s" % plan)
+    plan = plan.resolve()
+    repo = repo_toplevel(Path(args.repo).resolve() if args.repo else plan.parent)
+    try:
+        plan_rel = str(plan.relative_to(repo))
+    except ValueError:
+        raise Operational(
+            "REFUSED",
+            "plan %s is outside the repository %s; move the plan into the repo so the "
+            "digest can be checkpointed" % (plan, repo),
+        )
+
+    digest = sha256_bytes(plan.read_bytes())
+    plan_text = plan.read_text(encoding="utf-8")
+    parsed = parse_plan(plan_text)
+    assert_plan_lockable(parsed, plan_text, "lock --run-id %s --plan %s" % (args.run_id, args.plan))
+    # Before any packet can brief a worker on it. Validating only at verdict
+    # meant the escaping path was handed out as a spec first and refused after
+    # the work was done.
+    for uid, info in parsed["units"].items():
+        assert_declared_paths_safe(uid, info["files"])
+
+    secure_dir(run_dir(args.run_id))
+    for sub in ("packets", "results", "verdicts"):
+        secure_dir(run_dir(args.run_id) / sub)
+
+    resumed = False
+    if manifest_path(args.run_id).exists():
+        existing = load_manifest(args.run_id)
+        if existing.get("plan_rel") != plan_rel:
+            raise Operational(
+                "REFUSED",
+                "run '%s' is locked to a different plan (%s); use a new --run-id"
+                % (args.run_id, existing.get("plan_rel")),
+            )
+        if existing.get("plan_digest") != digest:
+            raise Operational(
+                "REFUSED",
+                "run '%s' is locked to different plan content; if the plan legitimately "
+                "changed, record it with: plan-guard.py relock --run-id %s --acknowledge "
+                "\"<reason>\"" % (args.run_id, args.run_id),
+                {"locked_digest": existing.get("plan_digest"), "worktree_digest": digest},
+            )
+        man = existing
+        resumed = True
+    else:
+        man = {
+            "version": MANIFEST_VERSION,
+            "run_id": args.run_id,
+            "repo": str(repo),
+            "plan_rel": plan_rel,
+            "created_ts": now_ts(),
+            "base_head": current_head(repo),
+            "unit_state": {},
+        }
+
+    man["plan_digest"] = digest
+    man["units"] = {
+        uid: unit_record(info) for uid, info in parsed["units"].items()
+    }
+    man["duplicate_units"] = parsed["duplicates"]
+    save_manifest(man)
+
+    reap_stale_runs(repo, exempt_run_id=args.run_id)
+    # Also prune here, not only in release: a run released once with no later
+    # release in this state root would otherwise keep its state forever, and
+    # lock is the command guaranteed to run at the start of every new run.
+    prune_collectable_state()
+    touch_active_run(repo, args.run_id, create=True)
+
+    body = {
+        "run_id": args.run_id,
+        "repo": str(repo),
+        "plan_rel": plan_rel,
+        "plan_digest": digest,
+        "base_head": man["base_head"],
+        "units": [
+            {
+                "unit": uid,
+                "title": man["units"][uid]["title"],
+                "dependencies": man["units"][uid]["dependencies"],
+                "files": man["units"][uid]["files"],
+            }
+            for uid in sorted(man["units"], key=lambda u: man["units"][u]["order"])
+        ],
+    }
+    if parsed["duplicates"]:
+        body["duplicate_units"] = parsed["duplicates"]
+    return ("RESUMED" if resumed else "LOCKED"), body
+
+
+SHARED_SURFACES = {
+    "package.json",
+    "pnpm-lock.yaml",
+    "package-lock.json",
+    "yarn.lock",
+    "bun.lock",
+    "cargo.lock",
+    "go.sum",
+    "makefile",
+}
+
+
+def leaf_name(path: str) -> str:
+    return path.replace("\\", "/").rstrip("/").split("/")[-1].lower()
+
+
+def is_shared_surface(path: str) -> bool:
+    name = leaf_name(path)
+    if name in SHARED_SURFACES:
+        return True
+    return name.startswith("vite.config.") or name.startswith("webpack.config.")
+
+
+def units_in_flight(man, except_unit: str) -> list:
+    return sorted(
+        uid
+        for uid, state in (man.get("unit_state") or {}).items()
+        if uid != except_unit and is_in_flight(state)
+    )
+
+
+def wave_collisions(files, man, open_units: list) -> list:
+    """Shared-checkout wave: disjoint declared files, no install or build surface."""
+    incoming = [f.replace("\\", "/") for f in files]
+    reasons = []
+    for path in incoming:
+        if is_shared_surface(path):
+            reasons.append("%s is a shared surface" % path)
+    for uid in open_units:
+        declared = (man.get("unit_state") or {}).get(uid, {}).get("files_declared") or []
+        other = [f.replace("\\", "/") for f in declared]
+        overlap = sorted(set(incoming) & set(other))
+        if overlap:
+            reasons.append("%s also declares %s" % (uid, ", ".join(overlap)))
+        for path in other:
+            if is_shared_surface(path):
+                reasons.append("%s declares shared surface %s" % (uid, path))
+    return reasons
+
+
+def cmd_packet(args):
+    man = load_manifest(args.run_id)
+    reap_stale_runs(Path(man["repo"]), exempt_run_id=args.run_id)
+    verify_plan_digest(man)
+    parsed = parse_plan(plan_abs(man).read_text(encoding="utf-8"))
+
+    if args.unit in parsed["duplicates"]:
+        raise Operational(
+            "AMBIGUOUS",
+            "%s heads more than one section in the plan; give each unit a unique U-ID, "
+            "then: plan-guard.py relock --run-id %s --acknowledge \"deduplicated %s\""
+            % (args.unit, args.run_id, args.unit),
+        )
+    if args.unit not in parsed["units"]:
+        raise Operational(
+            "NOT_FOUND",
+            "%s is not a unit in %s; known units: %s"
+            % (args.unit, man["plan_rel"], ", ".join(sorted(parsed["units"])) or "none"),
+        )
+
+    unit = parsed["units"][args.unit]
+    prior = man.get("unit_state", {}).get(args.unit, {})
+
+    # Before the dependency gate: an escalated unit is a harder stop than an
+    # out-of-order one, and both answers would otherwise depend on which the
+    # caller happened to trip first.
+    count = drift_count(man, args.unit)
+    cap, cap_source = attempt_cap(Path(man["repo"]))
+    if count >= cap:
+        escalate(args.run_id, args.unit, count, cap, cap_source)
+    floor = count + 1
+    if args.attempt < floor:
+        raise Operational(
+            "REFUSED",
+            "%s is on attempt %d: %d drift verdict(s) are on record, and the counter is "
+            "the controller's, not the caller's. Re-run with --attempt %d"
+            % (args.unit, floor, count, floor),
+            {"unit": args.unit, "requested_attempt": args.attempt, "next_attempt": floor},
+        )
+
+    done = committed_units(man)
+    if sync_committed_stages(man):
+        save_manifest(man)
+    allowed = set((prior.get("dependency_override") or {}).get("allowed") or [])
+    unmet = [
+        dep
+        for dep in unit["dependencies"]
+        if dep != args.unit and dep not in done and not has_clean_verdict(man, dep)
+    ]
+    # Scoped to the dependencies that were unmet when the allowance was
+    # granted. A relock that adds a NEW dependency to this unit is not
+    # something the earlier decision could have been about, so it blocks
+    # again rather than riding through on a blanket exemption.
+    blocking = [dep for dep in unmet if dep not in allowed]
+    if blocking:
+        raise Operational(
+            "BLOCKED",
+            "%s depends on %s, which are neither certified nor committed; ship them "
+            "first, or -- if the order is deliberately wrong -- unblock this unit only, "
+            "on the record, with: plan-guard.py allow-dependency --run-id %s --unit %s "
+            "--reason \"<why out of order>\""
+            % (args.unit, ", ".join(blocking), args.run_id, args.unit),
+            {"unmet_dependencies": blocking, "allowed_dependencies": sorted(allowed)},
+        )
+
+    missing = [name for name in PACKET_SECTIONS if name not in parsed["sections"]]
+    parts = [
+        "<!-- plan-guard packet: do not edit; regenerate with plan-guard.py packet -->",
+        "# Packet %s - %s" % (args.unit, unit["title"]),
+        "",
+        "- run: `%s`" % args.run_id,
+        "- plan: `%s`" % man["plan_rel"],
+        "- plan_digest: `%s`" % man["plan_digest"],
+        "- unit: `%s`" % args.unit,
+        "- declared files: %s"
+        % (", ".join("`%s`" % f for f in unit["files"]) if unit["files"] else "(none named)"),
+        "",
+        "This packet is the spec for this unit. It is copied verbatim from the plan; do "
+        "not work from a paraphrase or from memory of the plan.",
+        "",
+    ]
+    if "Goal Capsule" in parsed["sections"]:
+        parts += [parsed["sections"]["Goal Capsule"], ""]
+    parts += ["## Unit %s" % args.unit, "", unit["body"], ""]
+    for name in ("Verification Contract", "Definition of Done", "Scope Boundaries"):
+        if name in parsed["sections"]:
+            parts += [parsed["sections"][name], ""]
+    packet_text = "\n".join(parts).rstrip() + "\n"
+
+    attempt = args.attempt
+    state = unit_state(man, args.unit)
+    open_units = units_in_flight(man, except_unit=args.unit)
+    if open_units and not args.wave:
+        raise Operational(
+            "IN_FLIGHT",
+            "%s is still in flight (%s); do not brief another unit in this checkout. "
+            "Wait until it has a commit token, or — only if packet accepts the pair — "
+            "re-run with --wave. To abandon the open unit: plan-guard.py release-flight "
+            "--run-id %s --unit %s"
+            % (open_units[0], ", ".join(open_units), args.run_id, open_units[0]),
+            {"unit": args.unit, "in_flight": open_units},
+        )
+    if open_units and args.wave:
+        collisions = wave_collisions(unit["files"], man, open_units)
+        if collisions:
+            raise Operational(
+                "REFUSED",
+                "--wave refused: %s. A shared checkout wave needs disjoint declared "
+                "files and no package manifest, lockfile, or build config on either side."
+                % "; ".join(collisions),
+                {"unit": args.unit, "in_flight": open_units, "collisions": collisions},
+            )
+        width, width_source = max_parallel_units(Path(man["repo"]))
+        if len(open_units) + 1 > width:
+            raise Operational(
+                "REFUSED",
+                "--wave refused: %d unit(s) are in flight (%s) and the width is %d "
+                "(%s=%d from %s); wait for one to finish, or raise the width in %s "
+                "only if the verification contract is safe to run concurrently"
+                % (
+                    len(open_units),
+                    ", ".join(open_units),
+                    width,
+                    PARALLEL_KEY,
+                    width,
+                    width_source,
+                    CONFIG_REL,
+                ),
+                {"unit": args.unit, "in_flight": open_units, "width": width},
+            )
+
+    packet_file = run_dir(args.run_id) / "packets" / ("%s-attempt-%d.md" % (args.unit, attempt))
+    write_secure(packet_file, packet_text.encode("utf-8"))
+    packet_digest = sha256_text(packet_text)
+    state.update(
+        {
+            "attempt": attempt,
+            "packet_path": str(packet_file),
+            "packet_digest": packet_digest,
+            "files_declared": unit["files"],
+            "dependencies": unit["dependencies"],
+            "title": unit["title"],
+        }
+    )
+    if unit_stage(state) == "pending":
+        transition(man, args.unit, "building", "packet attempt %d" % attempt)
+    # The declared files are claimed, but never refused: the plan may sequence
+    # two units over one file. One already held by another open unit is
+    # reported, and this unit's claim waits behind that one.
+    repo = Path(man["repo"])
+    open_units = open_claim_units(man)
+    claims = active_claims(man)
+    shared = []
+    for declared in unit["files"]:
+        path = claim_path(declared, repo)
+        for claim in claim_blockers(args.unit, path, open_units, claims):
+            shared.append({"file": path, "unit": claim["unit"], "claimed_at": claim["at"]})
+        add_claim(man, args.unit, path, "declared")
+    touch_activity(state)
+    save_manifest(man)
+
+    body = {
+        "unit": args.unit,
+        "attempt": attempt,
+        "packet_path": str(packet_file),
+        "packet_digest": packet_digest,
+        "files_declared": unit["files"],
+        "dependencies": unit["dependencies"],
+        "missing_sections": missing,
+        "shared_declared": shared,
+    }
+    return "PREPARED", body
+
+
+# What relock expires. Deliberately NOT "bypasses": a certification is a claim
+# about a document, so it dies when the document moves, but a bypass is an
+# event that happened and a later spec edit does not unmake it. Clearing it
+# reopened the laundering route -- override, commit, reword the unit, relock,
+# self-issue a verdict, and the audit came back clean.
+CERTIFICATION_KEYS = (
+    "verdict",
+    "commit_token",
+    "token_source",
+    "content_baseline",
+    "certified_blobs",
+    "certified_sha",
+)
+
+
+def relock_unit_disposition(previous, record):
+    """(disposition, reason) for one unit across a relock.
+
+    A certification says "this work matches that spec". Once the spec moves,
+    the claim is about a document that no longer exists, so the certification
+    has to go -- otherwise a plan can be edited after the fact to make
+    whatever was built conform.
+
+    Three outcomes:
+      unchanged   the section is byte-identical.
+      widened     only the Files declaration changed, and only by addition.
+                  That is a declaration catching up with reality, not a
+                  change to what the unit must do, so certification survives.
+      invalidated anything else -- including a Files list that lost a path,
+                  and including a unit whose recorded digests are missing,
+                  which cannot be compared and therefore fails closed.
+    """
+    if not previous:
+        return "new", "unit was not in the previous lock"
+    stored_body = previous.get("body_digest")
+    stored_text = previous.get("body")
+    if not stored_body or stored_text is None:
+        return (
+            "invalidated",
+            "this run's manifest predates the per-unit records relock compares "
+            "against, so an unchanged spec cannot be proven; failing closed",
+        )
+    if stored_body == record["body_digest"]:
+        return "unchanged", ""
+    widening, changed = files_only_widening(stored_text, record["body"])
+    if widening:
+        was, now = set(previous.get("files") or []), set(record["files"])
+        removed = sorted(was - now)
+        if removed:
+            return (
+                "invalidated",
+                "the Files declaration dropped %s; only additions are a widening"
+                % ", ".join(removed),
+            )
+        added = sorted(now - was)
+        if not added:
+            # The body changed, the spec did not, and the declared path set is
+            # identical -- so the edit was inside the Files field but added
+            # nothing: whitespace, reordering, backticks, prose. The exemption covers
+            # APPENDING and nothing else, so this fails closed.
+            return (
+                "invalidated",
+                "the Files field changed without declaring any new path, so the "
+                "append exemption does not apply",
+            )
+        return (
+            "widened",
+            "Files declaration gained %s; the specification itself is unchanged"
+            % ", ".join(added),
+        )
+    return "invalidated", "the unit's specification changed"
+
+
+def cmd_relock(args):
+    man = load_manifest(args.run_id)
+    path = plan_abs(man)
+    if not path.exists():
+        raise Operational("NOT_FOUND", "locked plan is missing: %s" % path)
+    old = man["plan_digest"]
+    plan_text = path.read_text(encoding="utf-8")
+    new = sha256_bytes(path.read_bytes())
+    parsed = parse_plan(plan_text)
+    # The same gates lock applies. Without them relock was a way to re-lock a
+    # plan down to zero units, or to one declaring itself not ready to
+    # implement, while every certification in the run survived.
+    assert_plan_lockable(
+        parsed, plan_text, "relock --run-id %s --acknowledge \"<reason>\"" % args.run_id
+    )
+    # Same check lock applies. Validating only at lock left relock as a way in:
+    # a clean lock followed by a relock that adds an escaping path had the
+    # packet brief a worker on it before verdict refused.
+    for uid, info in parsed["units"].items():
+        assert_declared_paths_safe(uid, info["files"])
+    previous_units = man.get("units") or {}
+
+    def expire(uid, reason, bucket):
+        """Drop everything that made this unit's work look current."""
+        state = unit_state(man, uid)
+        held = [key for key in CERTIFICATION_KEYS if state.get(key)]
+        briefed = bool(state.get("packet_digest") or state.get("files_declared"))
+        for key in CERTIFICATION_KEYS:
+            state.pop(key, None)
+        # The packet and its file snapshot described the old spec too. Leaving
+        # them made audit keep enforcing a stale declared-file list and let an
+        # implementer keep working from a brief that no longer matches.
+        state.pop("packet_digest", None)
+        state.pop("files_declared", None)
+        if held or briefed:
+            bucket.append(uid)
+            reasons[uid] = reason
+        if unit_stage(state) not in TERMINAL_STAGES:
+            transition(man, uid, "pending", "plan relock: " + reason, reset=True)
+
+    invalidated, respecified, widened, removed, reasons = [], [], [], [], {}
+    units = {}
+    for uid, info in parsed["units"].items():
+        record = unit_record(info)
+        disposition, reason = relock_unit_disposition(previous_units.get(uid), record)
+        if disposition == "invalidated":
+            # Certified work and merely-briefed work are reported separately:
+            # a cleared certification is the headline, but a unit whose spec
+            # moved while an implementer held its packet must not be silent.
+            state = unit_state(man, uid)
+            if any(state.get(key) for key in CERTIFICATION_KEYS):
+                expire(uid, reason, invalidated)
+            else:
+                expire(uid, reason, respecified)
+        elif disposition == "widened":
+            widened.append(uid)
+            reasons[uid] = reason
+            # Make the exemption actually take effect. audit prefers the
+            # snapshot taken when the packet was issued, so without this the
+            # newly declared path is still reported as unexpected and the
+            # re-review trap the exemption exists to avoid simply moves.
+            state = unit_state(man, uid)
+            if state.get("files_declared") is not None:
+                state["files_declared"] = record["files"]
+        units[uid] = record
+
+    # A unit deleted from the plan is the most complete form of "the spec
+    # changed", and it is the one case iterating the new plan cannot see. Its
+    # certification used to survive, and hook-check reads the token from
+    # unit_state without checking the unit still exists -- so the commit landed.
+    for uid in sorted(set(man.get("unit_state") or {}) - set(parsed["units"])):
+        expire(uid, "the unit was removed from the plan", removed)
+
+    man["plan_digest"] = new
+    man["units"] = units
+    man["duplicate_units"] = parsed["duplicates"]
+    save_manifest(man)
+
+    detail = "plan re-locked: %s -> %s" % (old[:12], new[:12])
+    if invalidated:
+        detail += "; certification cleared for %s" % ", ".join(sorted(invalidated))
+    if removed:
+        detail += "; removed from the plan: %s" % ", ".join(sorted(removed))
+    if respecified:
+        detail += "; brief invalidated for %s" % ", ".join(sorted(respecified))
+    if widened:
+        detail += "; Files widened for %s" % ", ".join(sorted(widened))
+    append_log(args.run_id, "relock", detail, because=args.acknowledge)
+    labels = [
+        (invalidated, "certification cleared"),
+        (removed, "removed from the plan; certification cleared"),
+        (respecified, "brief invalidated before any verdict"),
+        (widened, "Files widened"),
+    ]
+    for bucket, label in labels:
+        for uid in sorted(bucket):
+            append_log(
+                args.run_id, "relock", "%s: %s" % (uid, label), unit=uid, because=reasons[uid]
+            )
+
+    return "RELOCKED", {
+        "run_id": args.run_id,
+        "old_digest": old,
+        "new_digest": new,
+        "reason": args.acknowledge,
+        "units": sorted(man["units"], key=lambda u: man["units"][u]["order"]),
+        "invalidated_units": sorted(invalidated),
+        "removed_units": sorted(removed),
+        "respecified_units": sorted(respecified),
+        "widened_units": sorted(widened),
+    }
+
+
+def cmd_result(args):
+    man = load_manifest(args.run_id)
+    doc = read_json_file(Path(args.file))
+    errors = validate_result(doc)
+    if errors:
+        raise Operational(
+            "REFUSED",
+            "implementation result does not satisfy %s; fix the worker's return and "
+            "re-run: plan-guard.py result --run-id %s --unit %s --file %s"
+            % (RESULT_SCHEMA_PATH.name, args.run_id, args.unit, args.file),
+            {"errors": errors},
+        )
+    if doc["terminal_status"] == "completed" and not doc["evidence"]:
+        raise Operational(
+            "REFUSED",
+            "terminal_status 'completed' requires at least one evidence entry - report "
+            "'blocked' with what could not be verified rather than fabricating evidence",
+        )
+
+    repo = Path(man["repo"])
+    reported = []
+    for raw in doc["changed_files"]:
+        path = claim_path(raw, repo)
+        if path not in reported:
+            reported.append(path)
+    conflicts = claim_conflicts(man, args.unit, reported)
+    if conflicts:
+        raise_claim_conflict(args.run_id, args.unit, conflicts, "result refused")
+
+    state = unit_state(man, args.unit)
+    state["result"] = doc
+    for path in reported:
+        add_claim(man, args.unit, path, "result")
+    touch_activity(state)
+
+    # A new test or fixture beside declared code, or a regenerated generated
+    # file, is not an expansion of what the unit was asked to do. Only the
+    # remainder is a decision for the orchestrator.
+    expanding = bool(doc.get("scope_expansion") or doc["terminal_status"] == "scope_expansion")
+    expansion = doc.get("scope_expansion") or {}
+    requested = list(expansion.get("requested_paths", []))
+    auto_allowed, remaining = {}, requested
+    if expanding and requested:
+        repo = Path(man["repo"])
+        declared = state.get("files_declared") or man.get("units", {}).get(args.unit, {}).get(
+            "files", []
+        )
+        globs = auto_allow_globs(repo)
+        remaining = []
+        for path in requested:
+            reason = auto_allow_reason(repo, man.get("base_head"), path, declared, globs)
+            if reason:
+                auto_allowed[path] = reason
+            else:
+                remaining.append(path)
+        if auto_allowed:
+            state.setdefault("auto_allowed", {}).update(auto_allowed)
+    save_manifest(man)
+    result_file = run_dir(args.run_id) / "results" / ("%s.json" % args.unit)
+    write_secure(result_file, (canonical(doc) + "\n").encode("utf-8"))
+
+    if auto_allowed:
+        append_log(
+            args.run_id,
+            "note",
+            "auto-allowed %d path(s) for %s without declaration: %s"
+            % (
+                len(auto_allowed),
+                args.unit,
+                ", ".join("%s (%s)" % (p, r) for p, r in sorted(auto_allowed.items())),
+            ),
+            unit=args.unit,
+            because="new test or fixture beside declared code, or configured generated file",
+        )
+
+    if expanding and (remaining or not auto_allowed):
+        append_log(
+            args.run_id,
+            "scope_expansion",
+            "worker requested paths outside %s: %s" % (args.unit, ", ".join(remaining)),
+            unit=args.unit,
+            because=expansion.get("reason"),
+        )
+        detail = {
+            "unit": args.unit,
+            "requested_paths": remaining,
+            "reason": expansion.get("reason"),
+        }
+        if auto_allowed:
+            detail["auto_allowed"] = auto_allowed
+        raise Operational(
+            "SCOPE_EXPANSION",
+            "%s requested work outside its declared files; authorize it deliberately "
+            "(log the decision and move the work to the plan's Deferred section) or "
+            "re-brief the unit without it - it is never auto-accepted%s"
+            % (
+                args.unit,
+                "; these were auto-allowed and are not part of the request: %s"
+                % ", ".join(sorted(auto_allowed))
+                if auto_allowed
+                else "",
+            ),
+            detail,
+        )
+
+    body = {
+        "unit": args.unit,
+        "terminal_status": doc["terminal_status"],
+        "changed_files": doc["changed_files"],
+        "evidence_count": len(doc["evidence"]),
+    }
+    if auto_allowed:
+        body["auto_allowed"] = auto_allowed
+        if doc["terminal_status"] == "scope_expansion":
+            body["hint"] = (
+                "the worker stopped at scope_expansion but every path it asked for is "
+                "auto-allowed; re-brief it to continue with those paths"
+            )
+    return "RESULT_RECORDED", body
+
+
+def fingerprint_text(text: str, path: str = "") -> str:
+    """Line numbers and wording noise excluded: a finding that moved is the same finding."""
+    title = re.sub(r"[^a-z0-9]+", " ", str(text).lower()).strip()
+    where = str(path or "").replace("\\", "/").strip().lower()
+    return "%s::%s" % (where, title)
+
+
+def validate_findings(doc, unit: str) -> list:
+    errors = []
+    if not isinstance(doc, dict):
+        return ["findings file must be a JSON object"]
+    if doc.get("unit") != unit:
+        errors.append("unit must be %r" % unit)
+    items = doc.get("findings")
+    if not isinstance(items, list):
+        errors.append("findings must be a list (empty when the review is clean)")
+        return errors
+    for i, item in enumerate(items):
+        if not isinstance(item, dict) or not isinstance(item.get("title"), str) or not item["title"].strip():
+            errors.append("findings[%d] needs a non-empty title" % i)
+            continue
+        if "file" in item and item["file"] is not None and not isinstance(item["file"], str):
+            errors.append("findings[%d].file must be a string" % i)
+        if "severity" in item and item["severity"] not in SEVERITIES:
+            errors.append("findings[%d].severity must be one of %s" % (i, "|".join(SEVERITIES)))
+        if "reachable" in item and not isinstance(item["reachable"], bool):
+            errors.append("findings[%d].reachable must be true or false" % i)
+        if "origin" in item and item["origin"] not in FINDING_ORIGINS:
+            errors.append("findings[%d].origin must be one of %s" % (i, "|".join(FINDING_ORIGINS)))
+        if "flow" in item and (not isinstance(item["flow"], str) or not item["flow"].strip()):
+            errors.append("findings[%d].flow must be a non-empty string" % i)
+        if "neighbor" in item and not isinstance(item["neighbor"], bool):
+            errors.append("findings[%d].neighbor must be true or false" % i)
+    return errors
+
+
+def finding_is_blocking(item) -> bool:
+    """Does this finding stand between a unit and its verdict?
+
+    The gate used to be "a round with zero findings of any severity", which a
+    fresh reviewer never produces: there is always another low-severity edge
+    case. Critical and high block. Medium blocks unless the reviewer says it
+    cannot happen in a real install (reachable: false). Low never blocks.
+    A finding with no severity blocks, because "unknown" read as "harmless"
+    would let a reviewer that skipped the field open the gate.
+    """
+    severity = item.get("severity")
+    if severity is None or severity in ("critical", "high"):
+        return True
+    if severity == "medium":
+        return item.get("reachable", True) is not False
+    return False
+
+
+def round_blocking(rnd) -> list:
+    """Blocking fingerprints of a recorded round.
+
+    Rounds written before the severity gate carry only `fingerprints`. Their
+    severity is unknown, and unknown is blocking, so every one of them counts.
+    """
+    if "blocking" in rnd:
+        return list(rnd.get("blocking") or [])
+    return list(rnd.get("fingerprints") or [])
+
+
+STATE_TABLE_ADVICE = (
+    "The review loop is not converging; stop patching. Write a state table for the "
+    "affected behaviour (every input and state, and what must happen in each), fix "
+    "against that table once"
+)
+
+# ---------------------------------------------------------------- review loop
+#
+# A unit's review loop climbs one ladder: open -> design-review-required ->
+# escalation-required -> stopped. Every review, repair, takeover and verify
+# agent is registered with `spawn` before it runs, so rounds the driver forgot
+# to record, or recorded under another name, are still counted.
+
+LOOP_OPEN = "open"
+LOOP_DESIGN = "design-review-required"
+LOOP_ESCALATE = "escalation-required"
+LOOP_STOPPED = "stopped"
+LOOP_HALTED = (LOOP_DESIGN, LOOP_ESCALATE, LOOP_STOPPED)
+SPAWN_ROLES = ("review", "repair", "takeover", "verify")
+ROUND_ROLES = ("review", "verify")
+MEDIUM_OR_WORSE = ("critical", "high", "medium")
+
+
+def finding_is_medium_or_worse(item) -> bool:
+    """A loop signal, not the blocking rule: reachability does not matter here.
+    A finding with no severity counts, for the same reason it blocks."""
+    severity = item.get("severity")
+    return severity is None or severity in MEDIUM_OR_WORSE
+
+
+def loop_state(state) -> str:
+    return (state or {}).get("loop_state") or LOOP_OPEN
+
+
+def set_loop_state(state, new: str, round_no, because: str) -> None:
+    """The only place a unit's loop state is assigned; every move is kept."""
+    state["loop_state"] = new
+    state.setdefault("loop_history", []).append(
+        {"state": new, "round": round_no, "because": because, "at": now_ts()}
+    )
+
+
+def touch_activity(state) -> None:
+    """Record that something happened to the unit (spawn, findings, result,
+    verdict, claim), for `status --order`. Kept apart from last_event_ts,
+    which only a stage change sets."""
+    state["activity_ts"] = now_ts()
+
+
+def spawn_counts(state) -> dict:
+    counts = {role: 0 for role in SPAWN_ROLES}
+    for entry in state.get("spawns") or []:
+        if entry.get("role") in counts:
+            counts[entry["role"]] += 1
+    return counts
+
+
+def spawned_rounds(state) -> int:
+    """Review rounds as the spawn registry shows them.
+
+    Round 1 runs several lenses at once, each spawned as a review, so one
+    spawn is not one round. A review or verify spawn starts a new round when
+    it is the first, when the spawn before it was not a review or verify (a
+    repair, a takeover), or when a findings round was recorded since that
+    spawn (the driver fixed the round itself, with no repair agent).
+    """
+    marks = {r.get("spawn_mark") for r in state.get("review_rounds") or []}
+    rounds, previous_role = 0, None
+    for index, entry in enumerate(state.get("spawns") or []):
+        role = entry.get("role")
+        if role in ROUND_ROLES and (previous_role not in ROUND_ROLES or index in marks):
+            rounds += 1
+        previous_role = role
+    return rounds
+
+
+def counted_rounds(state) -> int:
+    """Review rounds as the controller counts them: the recorded rounds, or the
+    rounds of review and verify agents spawned, whichever is more."""
+    rounds = state.get("review_rounds") or []
+    last = rounds[-1].get("round", len(rounds)) if rounds else 0
+    return max(len(rounds), last, spawned_rounds(state))
+
+
+def design_review_round(state):
+    """The round after which a design review was recorded, or None.
+
+    A state saved before the ladder carries `design_pass` instead; its round
+    is treated as a design review done, which is what the old controller
+    assumed when it routed the next blocking round to a takeover.
+    """
+    done = state.get("design_review_done_at_round")
+    if done is not None:
+        return done
+    old = state.get("design_pass")
+    if old:
+        return old.get("required_at_round") or 0
+    return None
+
+
+def last_blocking_mark(state) -> int:
+    """How many spawns were registered when the last blocking round was recorded."""
+    for rnd in reversed(state.get("review_rounds") or []):
+        if round_blocking(rnd):
+            return rnd.get("spawn_mark", 0)
+    return 0
+
+
+def takeover_since_blocking(state) -> bool:
+    spawns = state.get("spawns") or []
+    return any(s.get("role") == "takeover" for s in spawns[last_blocking_mark(state):])
+
+
+def verified_takeover(state) -> bool:
+    """A takeover and then a verify agent, both after the last blocking round."""
+    seen_takeover = False
+    for entry in (state.get("spawns") or [])[last_blocking_mark(state):]:
+        if entry.get("role") == "takeover":
+            seen_takeover = True
+        elif entry.get("role") == "verify" and seen_takeover:
+            return True
+    return False
+
+
+def next_takeover_step(state) -> int:
+    return spawn_counts(state)["takeover"] + 1
+
+
+def resolve_exceptional_command(step: int) -> str:
+    return (
+        "python3 <skills-root>/ship-models/scripts/ship-models.py resolve --harness claude "
+        "--role exceptional --step %d" % step
+    )
+
+
+def loop_recovery(run_id: str, unit: str, state) -> str:
+    """What unblocks a halted loop, as commands."""
+    loop = loop_state(state)
+    if loop == LOOP_DESIGN:
+        return (
+            "%s, then record it: plan-guard.py design-review --run-id %s --unit %s --file "
+            "<state table path> --reason \"<text>\"; then spawn one review: plan-guard.py "
+            "spawn --run-id %s --unit %s --role review"
+            % (STATE_TABLE_ADVICE, run_id, unit, run_id, unit)
+        )
+    if loop == LOOP_ESCALATE:
+        step = next_takeover_step(state)
+        if takeover_since_blocking(state):
+            return (
+                "the takeover is registered; spawn its verify review: plan-guard.py spawn "
+                "--run-id %s --unit %s --role verify, then record its findings: "
+                "plan-guard.py findings --run-id %s --unit %s --file <json>"
+                % (run_id, unit, run_id, unit)
+            )
+        return (
+            "resolve the exceptional role at step %d: %s; then spawn the takeover: "
+            "plan-guard.py spawn --run-id %s --unit %s --role takeover --step %d; then its "
+            "verify review: plan-guard.py spawn --run-id %s --unit %s --role verify"
+            % (step, resolve_exceptional_command(step), run_id, unit, step, run_id, unit)
+        )
+    return (
+        "the unit has stopped; tell the user in two lines what breaks and what is "
+        "proposed. The only exit is: plan-guard.py override --run-id %s --unit %s "
+        "--reason \"<why>\"" % (run_id, unit)
+    )
+
+
+def require_briefed(man, unit: str, what: str) -> None:
+    if unit not in (man.get("unit_state") or {}):
+        raise Operational(
+            "NOT_FOUND",
+            "%s has no packet in this run; brief it before %s." % (unit, what),
+            {"unit": unit},
+        )
+
+
+def cmd_spawn(args):
+    """Register one review, repair, takeover or verify agent before it runs."""
+    man = load_manifest(args.run_id)
+    require_briefed(man, args.unit, "registering an agent for it")
+    state = unit_state(man, args.unit)
+    loop, role = loop_state(state), args.role
+    recovery = loop_recovery(args.run_id, args.unit, state)
+    if role == "review" and loop in LOOP_HALTED:
+        raise Operational(
+            "LOOP_STOPPED",
+            "%s is %s, so no review is spawned now; %s" % (args.unit, loop, recovery),
+            {"unit": args.unit, "loop_state": loop, "role": role},
+        )
+    if role == "repair" and loop == LOOP_STOPPED:
+        raise Operational(
+            "LOOP_STOPPED",
+            "%s has stopped, so no repair is spawned; %s" % (args.unit, recovery),
+            {"unit": args.unit, "loop_state": loop, "role": role},
+        )
+    if role == "takeover" and args.step is None:
+        step = next_takeover_step(state)
+        raise Operational(
+            "REFUSED",
+            "a takeover needs the step its model was resolved at; resolve it with %s, then "
+            "re-run: plan-guard.py spawn --run-id %s --unit %s --role takeover --step %d"
+            % (resolve_exceptional_command(step), args.run_id, args.unit, step),
+            {"unit": args.unit, "role": role, "next_step": step},
+        )
+    if role == "takeover" and loop != LOOP_ESCALATE:
+        raise Operational(
+            "REFUSED",
+            "%s is %s, not %s; a takeover follows only a blocking round after the design "
+            "review. %s"
+            % (
+                args.unit,
+                loop,
+                LOOP_ESCALATE,
+                "Its recovery: " + recovery if loop in LOOP_HALTED else
+                "Spawn a review instead: plan-guard.py spawn --run-id %s --unit %s --role review"
+                % (args.run_id, args.unit),
+            ),
+            {"unit": args.unit, "loop_state": loop, "role": role},
+        )
+    if role == "verify" and not takeover_since_blocking(state):
+        raise Operational(
+            "REFUSED",
+            "no takeover is registered for %s since its last blocking round, so there is "
+            "nothing to verify; %s"
+            % (
+                args.unit,
+                recovery if loop in LOOP_HALTED else
+                "spawn a review instead: plan-guard.py spawn --run-id %s --unit %s --role review"
+                % (args.run_id, args.unit),
+            ),
+            {"unit": args.unit, "loop_state": loop, "role": role},
+        )
+    if args.step is not None and args.step < 1:
+        raise Operational("REFUSED", "--step must be 1 or more, got %d" % args.step)
+    cap, cap_source = review_round_cap(Path(man["repo"]))
+    entry = {
+        "role": role,
+        "agent": args.agent,
+        "step": args.step,
+        "note": args.note,
+        "at": now_ts(),
+    }
+    state.setdefault("spawns", []).append(entry)
+    touch_activity(state)
+    save_manifest(man)
+    counts = spawn_counts(state)
+    rounds = counted_rounds(state)
+    return "SPAWNED", {
+        "unit": args.unit,
+        "role": role,
+        "agent": args.agent,
+        "step": args.step,
+        "reviews": counts["review"],
+        "verifies": counts["verify"],
+        "repairs": counts["repair"],
+        "takeovers": counts["takeover"],
+        "rounds": rounds,
+        "round_cap": cap,
+        "cap_source": cap_source,
+        "reviews_left": max(0, cap - rounds),
+        "loop_state": loop,
+    }
+
+
+def cmd_design_review(args):
+    """Record the design review a LOOP_STOP asked for; the loop reopens."""
+    man = load_manifest(args.run_id)
+    require_briefed(man, args.unit, "recording a design review")
+    state = unit_state(man, args.unit)
+    loop = loop_state(state)
+    if loop != LOOP_DESIGN:
+        raise Operational(
+            "REFUSED",
+            "%s is %s; a design review is recorded only when a review round stopped the "
+            "loop with route design-review" % (args.unit, loop),
+            {"unit": args.unit, "loop_state": loop},
+        )
+    reason = (args.reason or "").strip()
+    if not reason:
+        raise Operational("REFUSED", "--reason must say what the state table settled")
+    table = Path(args.file)
+    try:
+        data = table.read_bytes()
+    except OSError as exc:
+        raise Operational(
+            "REFUSED",
+            "the state table %s is not readable (%s); write it, then re-run: plan-guard.py "
+            "design-review --run-id %s --unit %s --file <path> --reason \"<text>\""
+            % (table, exc, args.run_id, args.unit),
+        )
+    if not data.strip():
+        raise Operational("REFUSED", "the state table %s is empty" % table)
+    rounds = state.get("review_rounds") or []
+    round_no = rounds[-1].get("round", len(rounds)) if rounds else 0
+    state.setdefault("design_reviews", []).append(
+        {
+            "file": str(table.resolve()),
+            "digest": sha256_bytes(data),
+            "reason": reason,
+            "round": round_no,
+            "at": now_ts(),
+        }
+    )
+    state["design_review_done_at_round"] = round_no
+    set_loop_state(state, LOOP_OPEN, round_no, "design review recorded")
+    touch_activity(state)
+    save_manifest(man)
+    append_log(
+        args.run_id,
+        "decision",
+        "design review for %s after round %d, state table %s" % (args.unit, round_no, table),
+        unit=args.unit,
+        because=reason,
+    )
+    return "DESIGN_REVIEW_RECORDED", {
+        "unit": args.unit,
+        "round": round_no,
+        "loop_state": LOOP_OPEN,
+        "next": (
+            "spawn one review that checks the state table: plan-guard.py spawn --run-id %s "
+            "--unit %s --role review" % (args.run_id, args.unit)
+        ),
+    }
+
+
+def round_signals(rounds, round_no, cap, blocking_fps, fix_mow, flows, neighbor_fps, streak):
+    """The loop signals of a round about to be recorded, in a stable order."""
+    previous = rounds[-1] if rounds else {}
+    signals = []
+    if blocking_fps and round_no >= cap:
+        signals.append("cap")
+    previous_fix = previous.get("fix_mow", previous.get("fix_origin_blocking", 0)) if previous else 0
+    if round_no >= 3 and fix_mow > 0 and fix_mow >= previous_fix:
+        signals.append("fix-not-falling")
+    earlier = set()
+    for rnd in rounds[:-1]:
+        earlier |= set(round_blocking(rnd))
+    returned = sorted((set(blocking_fps) & earlier) - set(round_blocking(previous)))
+    if returned:
+        signals.append("returned")
+    same_flows = sorted(set(flows) & set(previous.get("flows") or []))
+    if same_flows:
+        signals.append("same-flow")
+    if neighbor_fps:
+        signals.append("neighbor")
+    # A blocking finding in three rounds in a row: a new builder repeated it too.
+    if streak >= 2:
+        signals.append("repeating")
+    return signals, returned, same_flows
+
+
+def cmd_findings(args):
+    """Record one review round, gate it on severity, and say where the loop goes next.
+
+    The round number is the larger of the recorded rounds plus one and the
+    review/verify agents registered with `spawn`, so a round the driver did not
+    record still counts. After each round the loop signals are computed: cap,
+    fix-not-falling, returned, same-flow, neighbor (and repeating, for a
+    blocking finding three rounds in a row). A blocking round climbs the
+    ladder: with a signal, LOOP_STOP route design-review; after a design
+    review, LOOP_STOP route escalate (resolve the exceptional role, spawn a
+    takeover, then a verify review); a blocking verify round, LOOP_STOP route
+    stop. Without a signal, a blocking finding repeated from the round before
+    is REPEATING, route new-builder.
+    """
+    man = load_manifest(args.run_id)
+    require_briefed(man, args.unit, "recording review findings")
+    doc = read_json_file(Path(args.file))
+    errors = validate_findings(doc, args.unit)
+    if errors:
+        raise Operational(
+            "REFUSED",
+            "review findings rejected; fix the file and re-run: plan-guard.py findings "
+            "--run-id %s --unit %s --file %s" % (args.run_id, args.unit, args.file),
+            {"errors": errors},
+        )
+
+    state = unit_state(man, args.unit)
+    reviewed_sha = args.sha
+
+    # One entry per fingerprint: the same finding named twice is one finding,
+    # and it blocks if any of its mentions does.
+    entries = {}
+    for item in doc["findings"]:
+        fp = fingerprint_text(item["title"], item.get("file"))
+        blocking = finding_is_blocking(item)
+        entry = entries.get(fp)
+        if entry is None:
+            entry = entries[fp] = {
+                "title": item["title"],
+                "severity": item.get("severity"),
+                "blocking": False,
+                "fix": False,
+                "fix_mow": False,
+                "neighbor": False,
+                "flows": set(),
+            }
+        if blocking and not entry["blocking"]:
+            entry["title"], entry["severity"] = item["title"], item.get("severity")
+        if blocking:
+            entry["blocking"] = True
+            if item.get("origin") == "fix":
+                entry["fix"] = True
+            if item.get("neighbor") is True:
+                entry["neighbor"] = True
+        if finding_is_medium_or_worse(item):
+            if item.get("origin") == "fix":
+                entry["fix_mow"] = True
+            if item.get("flow"):
+                entry["flows"].add(item["flow"].strip())
+    current = sorted(entries)
+    blocking_fps = [fp for fp in current if entries[fp]["blocking"]]
+    nonblocking = [
+        {"fingerprint": fp, "title": entries[fp]["title"], "severity": entries[fp]["severity"]}
+        for fp in current
+        if not entries[fp]["blocking"]
+    ]
+    fix_origin_blocking = sum(1 for fp in blocking_fps if entries[fp]["fix"])
+    fix_mow = sum(1 for fp in current if entries[fp]["fix_mow"])
+    flows = sorted(set().union(*[entries[fp]["flows"] for fp in current])) if current else []
+    neighbor_fps = [fp for fp in blocking_fps if entries[fp]["neighbor"]]
+    hints = []
+    if any(item.get("severity") is None for item in doc["findings"]):
+        hints.append(
+            "at least one finding carried no severity, so it was treated as blocking; add "
+            "severity (critical|high|medium|low) to every finding"
+        )
+    blocking_titles = [entries[fp]["title"] for fp in blocking_fps]
+
+    # Read before anything is recorded: a typo in the config refuses the call
+    # and leaves no half-recorded round behind.
+    repo = Path(man["repo"])
+    cap, cap_source = review_round_cap(repo) if blocking_fps else (None, None)
+
+    rounds = state.setdefault("review_rounds", [])
+    previous = rounds[-1] if rounds else {}
+    repeated = sorted(set(round_blocking(previous)) & set(blocking_fps))
+    streak = (previous.get("repeat_streak", 0) + 1) if repeated else 0
+    spawns = state.get("spawns") or []
+    round_no = max(
+        len(rounds) + 1,
+        previous.get("round", 0) + 1 if previous else 1,
+        spawned_rounds(state),
+    )
+    registered = any(
+        s.get("role") in ROUND_ROLES for s in spawns[previous.get("spawn_mark", 0):]
+    )
+    signals, returned, same_flows = (
+        round_signals(rounds, round_no, cap, blocking_fps, fix_mow, flows, neighbor_fps, streak)
+        if blocking_fps
+        else ([], [], [])
+    )
+    loop = loop_state(state)
+    takeover_verified = verified_takeover(state)
+    rounds.append(
+        {
+            "round": round_no,
+            "fingerprints": current,
+            "repeated": repeated,
+            "repeat_streak": streak,
+            "blocking": blocking_fps,
+            "nonblocking": nonblocking,
+            "fix_origin_blocking": fix_origin_blocking,
+            "fix_mow": fix_mow,
+            "flows": flows,
+            "signals": signals,
+            "spawn_mark": len(spawns),
+            "unregistered": not registered,
+            "reviewed_sha": reviewed_sha,
+        }
+    )
+    if reviewed_sha:
+        state["reviewed_shas"].append(reviewed_sha)
+    touch_activity(state)
+
+    route = None
+    if blocking_fps:
+        if loop == LOOP_STOPPED:
+            route = "stop"
+        elif loop == LOOP_ESCALATE and takeover_verified:
+            route = "stop"
+            set_loop_state(state, LOOP_STOPPED, round_no, "verify round after the takeover is blocking")
+        elif loop == LOOP_ESCALATE:
+            route = "escalate"
+        elif loop == LOOP_DESIGN:
+            route = "design-review"
+        elif design_review_round(state) is not None:
+            route = "escalate"
+            set_loop_state(state, LOOP_ESCALATE, round_no, "blocking round after the design review")
+        elif signals:
+            route = "design-review"
+            set_loop_state(state, LOOP_DESIGN, round_no, "signals: %s" % ", ".join(signals))
+    elif loop == LOOP_ESCALATE and takeover_verified:
+        set_loop_state(state, LOOP_OPEN, round_no, "verify round after the takeover is not blocking")
+    save_manifest(man)
+
+    hint = "; ".join(hints) if hints else None
+    base = {"unit": args.unit, "round": round_no}
+    if not registered:
+        base["unregistered"] = True
+        base["spawn_hint"] = (
+            "no review or verify agent was registered for this round; it is counted all the "
+            "same. Register each one before it runs: plan-guard.py spawn --run-id %s --unit %s "
+            "--role review" % (args.run_id, args.unit)
+        )
+    if not current:
+        return "FINDINGS_CLEAR", dict(base, hint=hint) if hint else base
+    if not blocking_fps:
+        body = dict(
+            base,
+            nonblocking=[n["title"] for n in nonblocking],
+            next=(
+                "fix these in one batch and verify with build and the affected tests; no "
+                "re-review is required. Anything you decline to fix is logged as accepted "
+                "at verdict."
+            ),
+        )
+        if hint:
+            body["hint"] = hint
+        return "FINDINGS_NONBLOCKING", body
+
+    detail = dict(base, blocking=blocking_titles, blocking_count=len(blocking_fps))
+    if hint:
+        detail["hint"] = hint
+    if route:
+        raise_loop_stop(args, state, route, round_no, cap, cap_source, signals, detail,
+                        [entries[fp]["title"] for fp in repeated],
+                        [entries[fp]["title"] for fp in returned], same_flows)
+
+    if repeated:
+        append_log(
+            args.run_id,
+            "note",
+            "review round %d on %s repeats %d blocking finding(s) from the round before"
+            % (round_no, args.unit, len(repeated)),
+            unit=args.unit,
+            because="repeat streak %d; route new-builder" % streak,
+        )
+        detail.update(
+            {
+                "repeated": [entries[fp]["title"] for fp in repeated],
+                "repeat_streak": streak,
+                "route": "new-builder",
+            }
+        )
+        raise Operational(
+            "REPEATING",
+            "review round %d on %s repeats %d blocking finding(s) from the round before: "
+            "%s. That is repetition, not iteration — do not resume this unit's builder; "
+            "spawn a new builder with the finding and the cause you traced."
+            % (round_no, args.unit, len(repeated), "; ".join(entries[fp]["title"] for fp in repeated)),
+            detail,
+        )
+
+    body = dict(base, count=len(current), blocking_count=len(blocking_fps))
+    if hint:
+        body["hint"] = hint
+    return "FINDINGS_RECORDED", body
+
+
+def raise_loop_stop(args, state, route, round_no, cap, cap_source, signals, detail,
+                    repeated, returned, same_flows):
+    """Log the stop and raise LOOP_STOP with the route's instructions."""
+    titles = "; ".join(detail["blocking"])
+    detail.update({"route": route, "signals": signals, "round_cap": cap, "cap_source": cap_source,
+                   "loop_state": loop_state(state)})
+    if repeated:
+        detail["repeated"] = repeated
+    if returned:
+        detail["returned"] = returned
+    if same_flows:
+        detail["same_flow"] = same_flows
+    recovery = loop_recovery(args.run_id, args.unit, state)
+    if route == "design-review":
+        message = (
+            "review round %d on %s has %d blocking finding(s) (%s) and the loop signals "
+            "fired: %s. %s"
+            % (round_no, args.unit, len(detail["blocking"]), titles, ", ".join(signals) or "none new", recovery)
+        )
+    elif route == "escalate":
+        step = next_takeover_step(state)
+        detail.update({"step": step, "resolve": resolve_exceptional_command(step)})
+        message = (
+            "review round %d on %s still has %d blocking finding(s) after the design review "
+            "(%s). %s" % (round_no, args.unit, len(detail["blocking"]), titles, recovery)
+        )
+    else:
+        detail["ask"] = "two lines for the user: what breaks, and what is proposed"
+        message = (
+            "review round %d on %s has %d blocking finding(s) after the takeover (%s). %s"
+            % (round_no, args.unit, len(detail["blocking"]), titles, recovery)
+        )
+    append_log(
+        args.run_id,
+        "note",
+        "review round %d on %s: LOOP_STOP; route %s" % (round_no, args.unit, route),
+        unit=args.unit,
+        because="signals: %s" % (", ".join(signals) or "none"),
+    )
+    raise Operational("LOOP_STOP", message, detail)
+
+
+# ----------------------------------------------------------------- file claims
+#
+# A claim says "this unit is changing this file". It is held while the unit is
+# open: briefed (it has a packet) and not yet committed with its Plan-Unit
+# trailer. Claims are kept in the order they were made, and released claims
+# stay on record with the time and reason, so the audit can ask who held a
+# file when a commit landed.
+
+
+def claim_path(raw, repo: Path) -> str:
+    """A repo-relative, normalized path, or a refusal."""
+    text = str(raw or "").strip().replace("\\", "/")
+    if text and os.path.isabs(text):
+        text = os.path.relpath(os.path.normpath(text), str(repo)).replace("\\", "/")
+    norm = posixpath.normpath(text) if text else ""
+    if norm in ("", ".", "..") or norm.startswith("../") or norm.startswith("/"):
+        raise Operational(
+            "REFUSED",
+            "%r is not a path inside the repository %s; name files relative to it" % (raw, repo),
+        )
+    return norm
+
+
+def open_claim_units(man) -> set:
+    committed = committed_units(man)
+    return {
+        uid
+        for uid, state in (man.get("unit_state") or {}).items()
+        if state.get("packet_digest") and uid not in committed
+    }
+
+
+def active_claims(man) -> list:
+    return [c for c in man.get("claims") or [] if not c.get("released_at")]
+
+
+def claim_blockers(unit: str, path: str, open_units, claims) -> list:
+    """Claims on an overlapping path, by other open units, made before this
+    unit's own first claim on it. A later claim on a shared declared file
+    waits behind the earlier one; it never blocks it."""
+    out = []
+    for claim in claims:
+        if not files_overlap(claim["path"], path):
+            continue
+        if claim["unit"] == unit:
+            break
+        if claim["unit"] in open_units:
+            out.append(claim)
+    return out
+
+
+def add_claim(man, unit: str, path: str, kind: str) -> bool:
+    for claim in active_claims(man):
+        if claim["unit"] == unit and claim["path"] == path:
+            return False
+    man.setdefault("claims", []).append({"path": path, "unit": unit, "kind": kind, "at": now_ts()})
+    return True
+
+
+def claim_conflicts(man, unit: str, paths) -> list:
+    open_units = open_claim_units(man)
+    claims = active_claims(man)
+    conflicts = []
+    for path in paths:
+        for claim in claim_blockers(unit, path, open_units, claims):
+            conflicts.append(
+                {"file": path, "unit": claim["unit"], "claimed": claim["path"], "claimed_at": claim["at"]}
+            )
+    return conflicts
+
+
+def raise_claim_conflict(run_id: str, unit: str, conflicts, where: str) -> None:
+    first = conflicts[0]
+    raise Operational(
+        "CLAIM_CONFLICT",
+        "%s: %s is claimed by %s, which is still open (claimed %s); %s cannot take it. "
+        "Let %s commit first, or have that claim released on the record: plan-guard.py "
+        "claim --run-id %s --release --unit %s --file %s --reason \"<why>\""
+        % (
+            where,
+            first["file"],
+            first["unit"],
+            first["claimed_at"],
+            unit,
+            first["unit"],
+            run_id,
+            first["unit"],
+            first["claimed"],
+        ),
+        {"unit": unit, "conflicts": conflicts},
+    )
+
+
+def cmd_claim(args):
+    """Claim files for an open unit, or release one of its claims with a reason."""
+    man = load_manifest(args.run_id)
+    require_briefed(man, args.unit, "claiming files for it")
+    repo = Path(man["repo"])
+    paths = []
+    for raw in args.file:
+        path = claim_path(raw, repo)
+        if path not in paths:
+            paths.append(path)
+    state = unit_state(man, args.unit)
+    if args.release:
+        reason = (args.reason or "").strip()
+        if not reason:
+            raise Operational("REFUSED", "claim --release needs --reason, which is logged")
+        released, missing = [], []
+        for path in paths:
+            hits = [c for c in active_claims(man) if c["unit"] == args.unit and c["path"] == path]
+            for claim in hits:
+                claim["released_at"] = now_ts()
+                claim["release_reason"] = reason
+            (released if hits else missing).append(path)
+        if not released:
+            raise Operational(
+                "NOT_FOUND",
+                "%s holds no claim on %s; list its claims with: plan-guard.py claims --run-id "
+                "%s --unit %s" % (args.unit, ", ".join(missing), args.run_id, args.unit),
+                {"unit": args.unit, "missing": missing},
+            )
+        touch_activity(state)
+        save_manifest(man)
+        append_log(
+            args.run_id,
+            "decision",
+            "released the claim of %s on %s" % (args.unit, ", ".join(released)),
+            unit=args.unit,
+            because=reason,
+        )
+        return "CLAIM_RELEASED", {"unit": args.unit, "released": released, "missing": missing}
+    conflicts = claim_conflicts(man, args.unit, paths)
+    if conflicts:
+        raise_claim_conflict(args.run_id, args.unit, conflicts, "claim refused")
+    added = [path for path in paths if add_claim(man, args.unit, path, "explicit")]
+    touch_activity(state)
+    save_manifest(man)
+    if added:
+        append_log(
+            args.run_id,
+            "note",
+            "%s claimed %s" % (args.unit, ", ".join(added)),
+            unit=args.unit,
+            because=args.reason,
+        )
+    return "CLAIMED", {"unit": args.unit, "files": paths, "added": added}
+
+
+def cmd_claims(args):
+    man = load_manifest(args.run_id)
+    open_units = open_claim_units(man)
+    rows = [
+        dict(claim, open=claim["unit"] in open_units)
+        for claim in active_claims(man)
+        if not args.unit or claim["unit"] == args.unit
+    ]
+    return "CLAIMS", {"run_id": args.run_id, "unit": args.unit, "claims": rows}
+
+
+def staged_paths(repo: Path) -> list:
+    out = git(repo, "diff", "--cached", "--name-only", "--no-renames", "-z", "HEAD", check=False)
+    return sorted(p for p in out.split("\0") if p)
+
+
+def own_claimed(man, unit: str) -> list:
+    return [c["path"] for c in active_claims(man) if c["unit"] == unit]
+
+
+def staged_claim_refusal(man, unit: str, repo: Path, run_id: str) -> bool:
+    """The commit takes exactly the unit's files: nothing claimed by another
+    open unit, and nothing neither declared nor claimed."""
+    staged = staged_paths(repo)
+    if not staged:
+        return False
+    open_units = open_claim_units(man)
+    claims = active_claims(man)
+    for path in staged:
+        blockers = claim_blockers(unit, path, open_units, claims)
+        if blockers:
+            sys.stderr.write(
+                "plan-guard: %s is staged for %s but claimed by %s, which is still open "
+                "(claimed %s). Unstage it, let %s commit first, or have that claim released "
+                "on the record: plan-guard.py claim --run-id %s --release --unit %s --file %s "
+                "--reason \"<why>\"\n"
+                % (path, unit, blockers[0]["unit"], blockers[0]["at"], blockers[0]["unit"],
+                   run_id, blockers[0]["unit"], blockers[0]["path"])
+            )
+            return True
+    state = (man.get("unit_state") or {}).get(unit) or {}
+    covered = unit_declared(man, unit) + own_claimed(man, unit) + sorted(state.get("auto_allowed") or {})
+    outside = [p for p in staged if not _covered_by_declared(p, covered)]
+    if outside:
+        sys.stderr.write(
+            "plan-guard: %s is staged but neither declared for %s nor claimed by it; a "
+            "commit takes exactly its unit's files. Unstage it, or claim it on the record: "
+            "plan-guard.py claim --run-id %s --unit %s --file %s\n"
+            % (", ".join(outside[:5]), unit, run_id, unit, outside[0])
+        )
+        return True
+    return False
+
+
+def commit_epoch(repo: Path, sha: str) -> float:
+    out = git(repo, "show", "-s", "--format=%ct", sha, check=False).strip()
+    return float(out) if out.isdigit() else 0.0
+
+
+def claimed_by_other(man, repo: Path, per_unit) -> dict:
+    """Committed files that another open unit held a claim on when the commit landed."""
+    claims = man.get("claims") or []
+    if not claims:
+        return {}
+    times = {u: [commit_epoch(repo, rec["sha"]) for rec in recs] for u, recs in per_unit.items()}
+    first = {u: min(ts) for u, ts in times.items() if ts}
+    found = {}
+    for unit, recs in per_unit.items():
+        for rec, when in zip(recs, times[unit]):
+            live = [
+                c
+                for c in claims
+                if ts_epoch(c["at"]) <= when
+                and (not c.get("released_at") or ts_epoch(c["released_at"]) > when)
+            ]
+            holders = {c["unit"] for c in live if first.get(c["unit"], float("inf")) > when}
+            for path in commit_files(repo, rec["sha"]):
+                for claim in claim_blockers(unit, path, holders, live):
+                    found.setdefault(unit, []).append(
+                        {
+                            "file": path,
+                            "claimed_by": claim["unit"],
+                            "claimed_at": claim["at"],
+                            "sha": rec["sha"][:12],
+                        }
+                    )
+                    break
+    return found
+
+
+# ----------------------------------------------------------------- work order
+
+
+def unit_fan_out(man) -> dict:
+    """How many units depend on each unit, directly and transitively."""
+    units = man.get("units", {})
+    dependents = {uid: set() for uid in units}
+    for uid, info in units.items():
+        for dep in info.get("dependencies") or []:
+            if dep in dependents and dep != uid:
+                dependents[dep].add(uid)
+    fan = {}
+    for uid in units:
+        seen, stack = set(), list(dependents[uid])
+        while stack:
+            other = stack.pop()
+            if other in seen or other == uid:
+                continue
+            seen.add(other)
+            stack.extend(dependents.get(other, ()))
+        fan[uid] = len(seen)
+    return fan
+
+
+def unit_work_state(state, committed: bool) -> str:
+    if committed:
+        return "committed"
+    if state.get("commit_token") or unit_stage(state) == "certified":
+        return "certified"
+    if loop_state(state) != LOOP_OPEN:
+        return "looping:%s" % loop_state(state)
+    if unit_stage(state) != "pending":
+        return "in-flight"
+    return "pending"
+
+
+def last_event_epoch(state):
+    times = [ts_epoch(state.get(key)) for key in ("activity_ts", "last_event_ts") if state.get(key)]
+    times = [t for t in times if t > 0]
+    return max(times) if times else None
+
+
+def status_order(man) -> dict:
+    repo = Path(man["repo"])
+    states = man.get("unit_state") or {}
+    committed = committed_units(man)
+    done = committed
+    fan = unit_fan_out(man)
+    units = man.get("units", {})
+    pending = [u for u in units if u not in committed]
+    pending.sort(key=lambda u: (-fan.get(u, 0), units.get(u, {}).get("order", 0)))
+    minutes, minutes_source = idle_alert_minutes(repo)
+    now = clock_epoch()
+    rows, alerts = [], []
+    for uid in pending:
+        state = states.get(uid) or {}
+        allowed = set((state.get("dependency_override") or {}).get("allowed") or [])
+        waits = [
+            dep
+            for dep in units.get(uid, {}).get("dependencies") or []
+            if dep != uid and dep not in done and not has_clean_verdict(man, dep) and dep not in allowed
+        ]
+        last = last_event_epoch(state)
+        counts = spawn_counts(state)
+        rows.append(
+            {
+                "unit": uid,
+                "title": units.get(uid, {}).get("title"),
+                "fan_out": fan.get(uid, 0),
+                "state": unit_work_state(state, False),
+                "waits_on": waits,
+                "since": epoch_iso(last) if last else None,
+                "reviews": counts["review"],
+                "verifies": counts["verify"],
+                "repairs": counts["repair"],
+                "takeovers": counts["takeover"],
+                "rounds": counted_rounds(state),
+            }
+        )
+        if len(rows) <= 3 and not waits:
+            # A unit nothing has happened to yet has been idle since the run began.
+            reference = last if last else ts_epoch(man.get("created_ts"))
+            if reference and now - reference > minutes * 60:
+                alerts.append(
+                    {
+                        "unit": uid,
+                        "since": epoch_iso(reference),
+                        "idle_minutes": int((now - reference) // 60),
+                    }
+                )
+    return {
+        "run_id": man["run_id"],
+        "now": epoch_iso(now),
+        "idle_alert_minutes": minutes,
+        "idle_alert_source": minutes_source,
+        "order": rows,
+        "alerts": alerts,
+    }
+
+
+def cmd_verdict(args):
+    man = load_manifest(args.run_id)
+
+    # Checked before the file is even read, and for any verdict rather than
+    # only a drifting one. "verdict returns an escalation word instead of
+    # looping" has to include the conforming verdict: the reviewer that
+    # drifted twice self-certifying on the third pass, with no packet it was
+    # allowed to fetch, is the exact outcome the cap exists to interrupt.
+    count = drift_count(man, args.unit)
+    cap, cap_source = attempt_cap(Path(man["repo"]))
+    if count >= cap:
+        escalate(args.run_id, args.unit, count, cap, cap_source)
+
+    # A review loop that stopped is not certified around: the design review,
+    # the takeover and its verify review come first, and a stopped unit
+    # leaves only by override.
+    loop_view = (man.get("unit_state") or {}).get(args.unit) or {}
+    if loop_state(loop_view) in LOOP_HALTED:
+        raise Operational(
+            "LOOP_STOPPED",
+            "%s is %s, so no verdict is accepted; %s"
+            % (args.unit, loop_state(loop_view), loop_recovery(args.run_id, args.unit, loop_view)),
+            {"unit": args.unit, "loop_state": loop_state(loop_view)},
+        )
+
+    doc = read_json_file(Path(args.file))
+    errors = validate_verdict(doc, args.unit, man["plan_digest"])
+    if errors:
+        raise Operational(
+            "REFUSED",
+            "conformance verdict rejected; fix the reviewer's return and re-run: "
+            "plan-guard.py verdict --run-id %s --unit %s --file %s"
+            % (args.run_id, args.unit, args.file),
+            {"errors": errors},
+        )
+
+    # A conforming verdict is the last gate before a commit token, so it is
+    # where the severity gate is enforced rather than merely advised. Checked
+    # before any state is touched, and not for a drift verdict, which refuses
+    # the commit on its own account.
+    nonblocking_titles = []
+    if doc["verdict"] == "conforms":
+        prior_rounds = (man.get("unit_state", {}).get(args.unit) or {}).get("review_rounds") or []
+        if not prior_rounds:
+            raise Operational(
+                "REFUSED",
+                "no review round recorded for %s; record the reviewer's findings first: "
+                "plan-guard.py findings --run-id %s --unit %s --file <json>"
+                % (args.unit, args.run_id, args.unit),
+                {"unit": args.unit},
+            )
+        last_round = prior_rounds[-1]
+        open_blocking = round_blocking(last_round)
+        if open_blocking:
+            raise Operational(
+                "REFUSED",
+                "review round %s on %s still has %d blocking finding(s): %s. Fix them and "
+                "record a new review round before the verdict: plan-guard.py findings "
+                "--run-id %s --unit %s --file <json>"
+                % (
+                    last_round.get("round", len(prior_rounds)),
+                    args.unit,
+                    len(open_blocking),
+                    "; ".join(open_blocking),
+                    args.run_id,
+                    args.unit,
+                ),
+                {"unit": args.unit, "blocking": open_blocking},
+            )
+        nonblocking_titles = [
+            n.get("title") for n in (last_round.get("nonblocking") or []) if isinstance(n, dict)
+        ]
+
+    state = unit_state(man, args.unit)
+    state["verdict"] = doc
+    snapshot_content_baseline(man, state, args.unit)
+
+    if doc["verdict"] == "drift":
+        # The counter is incremented here, by the thing that observes the
+        # drift, so that the loop cannot be restarted by asking for a lower
+        # attempt number. It persists whether this round escalates or not.
+        count += 1
+        state["drift_count"] = count
+        drift_fps = sorted(
+            {fingerprint_text("extra: " + str(x)) for x in doc["extra_work"]}
+            | {fingerprint_text("missing: " + str(x)) for x in doc["missing_work"]}
+        )
+        prior_fps = state.get("last_drift_fingerprints") or []
+        repeating = bool(drift_fps) and bool(set(prior_fps) & set(drift_fps))
+        state["last_drift_fingerprints"] = drift_fps
+        touch_activity(state)
+        save_manifest(man)
+        append_log(
+            args.run_id,
+            "drift",
+            "conformance verdict: drift on %s (drift %d of %d)" % (args.unit, count, cap),
+            unit=args.unit,
+            because="extra=%d missing=%d" % (len(doc["extra_work"]), len(doc["missing_work"])),
+        )
+        if count >= cap:
+            escalate(
+                args.run_id,
+                args.unit,
+                count,
+                cap,
+                cap_source,
+                {"extra_work": doc["extra_work"], "missing_work": doc["missing_work"]},
+            )
+        raise Operational(
+            "VERDICT_DRIFT",
+            "%s does not conform to its plan section; treat it like a Critical finding - "
+            "root-fix and re-review, do not commit. Drift %d of %d before this unit "
+            "escalates%s"
+            % (
+                args.unit,
+                count,
+                cap,
+                "; it repeats the previous drift, so a new builder did not fix it - "
+                "resolve the exceptional role or take the unit over"
+                if repeating
+                else "",
+            ),
+            {
+                "unit": args.unit,
+                "extra_work": doc["extra_work"],
+                "missing_work": doc["missing_work"],
+                "drift_count": count,
+                "attempt_cap": cap,
+                "repeating": repeating,
+            },
+        )
+
+    quality_gate(man, state, args.unit)
+    payload = sha256_text(canonical(doc))
+    token = mint_token(
+        args.run_id,
+        args.unit,
+        man["plan_digest"],
+        state.get("packet_digest"),
+        payload,
+    )
+    state["commit_token"] = token
+    state["token_source"] = "verdict"
+    certify_stage(man, args.unit, "clean conformance verdict")
+    touch_activity(state)
+    save_manifest(man)
+    write_secure(
+        run_dir(args.run_id) / "verdicts" / ("%s.json" % args.unit),
+        (canonical(doc) + "\n").encode("utf-8"),
+    )
+    body = {"unit": args.unit, "commit_token": token}
+    if nonblocking_titles:
+        append_log(
+            args.run_id,
+            "note",
+            "accepted or batch-fixed %d non-blocking finding(s) at verdict: %s"
+            % (len(nonblocking_titles), "; ".join(nonblocking_titles)),
+            unit=args.unit,
+            because="severity gate",
+        )
+        body["nonblocking_at_verdict"] = nonblocking_titles
+    return "VERDICT_CLEAN", body
+
+
+def cmd_release_flight(args):
+    """Abandon an in-flight unit: drop it back to pending so another may be briefed."""
+    man = load_manifest(args.run_id)
+    unit = args.unit
+    if unit not in (man.get("unit_state") or {}):
+        raise Operational(
+            "NOT_FOUND",
+            "%s has no packet in this run; nothing is in flight." % unit,
+            {"unit": unit},
+        )
+    state = unit_state(man, unit)
+    if state.get("commit_token"):
+        raise Operational(
+            "REFUSED",
+            "%s already has a commit token; release-flight will not unset it." % unit,
+            {"unit": unit},
+        )
+    if unit_stage(state) in IN_FLIGHT_STAGES:
+        transition(man, unit, "pending", "in-flight unit abandoned", reset=True)
+    save_manifest(man)
+    return "RELEASED", {"unit": unit, "in_flight": False}
+
+
+def cmd_commit_token(args):
+    man = load_manifest(args.run_id)
+    state = man.get("unit_state", {}).get(args.unit, {})
+    token = state.get("commit_token")
+    if not token:
+        raise Operational(
+            "BLOCKED",
+            "%s has no commit token yet; earn one with a clean conformance verdict "
+            "(plan-guard.py verdict --run-id %s --unit %s --file <json>) or, if it must "
+            "land uncertified, plan-guard.py override --run-id %s --unit %s --reason "
+            "\"<why>\"" % (args.unit, args.run_id, args.unit, args.run_id, args.unit),
+        )
+    return "TOKEN", {"unit": args.unit, "commit_token": token, "source": state.get("token_source")}
+
+
+def cmd_override(args):
+    man = load_manifest(args.run_id)
+    state = unit_state(man, args.unit)
+    token = mint_token(
+        args.run_id,
+        args.unit,
+        man["plan_digest"],
+        state.get("packet_digest"),
+        sha256_text("override:" + args.reason),
+    )
+    state["commit_token"] = token
+    state["token_source"] = "override"
+    certify_stage(man, args.unit, "override: %s" % args.reason)
+    record_bypass(state, args.reason)
+    # An override skips the conformance verdict; it does not get to skip the
+    # post-hoc content check as well. Without a baseline here the audit had
+    # nothing to compare an overridden unit against and silently passed it.
+    snapshot_content_baseline(man, state, args.unit)
+    save_manifest(man)
+    append_log(
+        args.run_id,
+        "override",
+        "commit token minted for %s without a conformance verdict" % args.unit,
+        unit=args.unit,
+        because=args.reason,
+    )
+    return "OVERRIDDEN", {
+        "unit": args.unit,
+        "commit_token": token,
+        "source": "override",
+        "reason": args.reason,
+    }
+
+
+def cmd_allow_dependency(args):
+    """Satisfy the dependency gate for one unit, on the record.
+
+    What `packet` used to advise was a `log --kind decision` call, which
+    changes no state: the operator followed the printed recovery, re-ran
+    packet, and hit the identical block. This is the recovery that actually
+    recovers -- and it is drift in the audit afterwards, because a
+    deliberately out-of-order unit is an exception someone has to read.
+    """
+    man = load_manifest(args.run_id)
+    verify_plan_digest(man)
+    parsed = parse_plan(plan_abs(man).read_text(encoding="utf-8"))
+    if args.unit not in parsed["units"]:
+        raise Operational(
+            "NOT_FOUND",
+            "%s is not a unit in %s; known units: %s"
+            % (args.unit, man["plan_rel"], ", ".join(sorted(parsed["units"])) or "none"),
+        )
+
+    done = committed_units(man)
+    unmet = [
+        dep
+        for dep in parsed["units"][args.unit]["dependencies"]
+        if dep != args.unit and dep not in done and not has_clean_verdict(man, dep)
+    ]
+    if not unmet:
+        # Refused rather than recorded: a no-op allowance would put a drift
+        # finding in the audit for an exception that never happened.
+        raise Operational(
+            "REFUSED",
+            "%s has no unmet dependencies; nothing to allow" % args.unit,
+            {"unit": args.unit, "dependencies": parsed["units"][args.unit]["dependencies"]},
+        )
+
+    state = unit_state(man, args.unit)
+    prior = set((state.get("dependency_override") or {}).get("allowed") or [])
+    allowed = sorted(prior | set(unmet))
+    state["dependency_override"] = {
+        "reason": args.reason,
+        "at": now_ts(),
+        "allowed": allowed,
+    }
+    record_bypass(state, args.reason, kind="dependency")
+    save_manifest(man)
+    append_log(
+        args.run_id,
+        "decision",
+        "dependency gate satisfied for %s: %s" % (args.unit, ", ".join(sorted(unmet))),
+        unit=args.unit,
+        because=args.reason,
+    )
+    return "DEPENDENCY_ALLOWED", {
+        "unit": args.unit,
+        "allowed": allowed,
+        "newly_allowed": sorted(unmet),
+        "reason": args.reason,
+    }
+
+
+def cmd_log(args):
+    load_manifest(args.run_id)
+    if args.verify:
+        entries = verify_log(args.run_id)
+        return "LOG_VERIFIED", {"entries": len(entries)}
+    if args.render:
+        entries = verify_log(args.run_id)
+        lines = ["# Decision log - %s" % args.run_id, ""]
+        by_unit = {}
+        for entry in entries:
+            by_unit.setdefault(entry.get("unit") or "(run)", []).append(entry)
+        for unit in sorted(by_unit):
+            lines += ["## %s" % unit, ""]
+            for entry in by_unit[unit]:
+                line = "- **%s** (%s) %s" % (entry["kind"], entry["ts"], entry["text"])
+                if entry.get("because"):
+                    line += " - _because_ %s" % entry["because"]
+                lines.append(line)
+            lines.append("")
+        return "LOG_RENDERED", {"entries": len(entries)}, "\n".join(lines).rstrip() + "\n"
+    if not args.kind or not args.text:
+        raise Operational(
+            "REFUSED",
+            "log needs --kind and --text (or --verify / --render); kinds: %s"
+            % "|".join(LOG_KINDS),
+        )
+    if args.kind not in LOG_KINDS:
+        raise Operational("REFUSED", "unknown --kind; allowed: %s" % "|".join(LOG_KINDS))
+    entry = append_log(args.run_id, args.kind, args.text, unit=args.unit, because=args.because)
+    return "LOGGED", {"seq": entry["seq"], "hash": entry["hash"], "kind": entry["kind"]}
+
+
+def _covered_by_declared(path: str, declared) -> bool:
+    for decl in declared:
+        if path == decl:
+            return True
+        prefix = decl if decl.endswith("/") else decl + "/"
+        if path.startswith(prefix):
+            return True
+    return False
+
+
+def cmd_audit(args):
+    man = load_manifest(args.run_id)
+    repo = Path(man["repo"])
+    findings = {"run_id": args.run_id, "advisory": []}
+
+    worktree_digest = None
+    plan_file = plan_abs(man)
+    if plan_file.exists():
+        worktree_digest = sha256_bytes(plan_file.read_bytes())
+    findings["plan_digest_matches"] = worktree_digest == man["plan_digest"]
+
+    planned = sorted(man.get("units", {}), key=lambda u: man["units"][u]["order"])
+    records = commit_records(repo, man.get("base_head"))
+    per_unit = {}
+    unattributed = []
+    for rec in records:
+        if rec["unit"]:
+            per_unit.setdefault(rec["unit"], []).append(rec)
+        else:
+            unattributed.append({"sha": rec["sha"][:12], "subject": rec["subject"]})
+
+    committed = [u for u in planned if u in per_unit]
+    extra_units = sorted(u for u in per_unit if u not in man.get("units", {}))
+    uncertified = []
+    unexpected, undelivered, uncertified_content = {}, {}, []
+    auto_allowed_files = {}
+    generated_globs = auto_allow_globs(repo)
+    overridden, missing_baseline, dependency_overridden = [], [], []
+
+    for unit in sorted(per_unit, key=lambda u: man.get("units", {}).get(u, {}).get("order", 10**6)):
+        state = man.get("unit_state", {}).get(unit, {})
+        if not state.get("commit_token"):
+            uncertified.append(unit)
+        declared = state.get("files_declared") or man.get("units", {}).get(unit, {}).get("files", [])
+        touched = []
+        for rec in per_unit[unit]:
+            touched.extend(commit_files(repo, rec["sha"]))
+        touched = sorted(set(touched))
+        if declared:
+            odd = []
+            for p in touched:
+                if _covered_by_declared(p, declared):
+                    continue
+                reason = auto_allow_reason(repo, man.get("base_head"), p, declared, generated_globs)
+                if reason:
+                    auto_allowed_files.setdefault(unit, {})[p] = reason
+                else:
+                    odd.append(p)
+            missing = [
+                d
+                for d in declared
+                if not any(t == d or t.startswith(d.rstrip("/") + "/") for t in touched)
+            ]
+            if odd:
+                unexpected[unit] = odd
+            if missing:
+                undelivered[unit] = missing
+        # Applies to every committed unit, whatever minted its token: an
+        # override is exactly the case where a post-hoc check matters most.
+        baseline = state.get("content_baseline")
+        shas = [rec["sha"] for rec in per_unit[unit]]
+        if not baseline:
+            # None, or an empty mapping from a unit that declared no files:
+            # either way nothing was recorded, so nothing can be checked.
+            missing_baseline.append(unit)
+        else:
+            landed = {rel: _entry_at_commit(repo, shas[-1], rel) for rel in sorted(baseline)}
+            if landed != baseline:
+                uncertified_content.append(unit)
+
+    # Bypasses are read from every unit's state, not only from the units that
+    # landed. They are events in the run, and a bypass on a unit that was
+    # never committed is exactly the case where the reason has to be visible:
+    # the unit shows up as missing, which on its own says nothing about the
+    # exception someone granted.
+    for unit in sorted(man.get("unit_state", {})):
+        for bypass in man["unit_state"][unit].get("bypasses") or []:
+            entry = {
+                "unit": unit,
+                "reason": bypass.get("reason") or "(no reason recorded)",
+                "at": bypass.get("at"),
+            }
+            # Records written before bypasses had a kind were all overrides.
+            if (bypass.get("kind") or "override") == "dependency":
+                dependency_overridden.append(entry)
+            else:
+                overridden.append(entry)
+
+    others_claimed = claimed_by_other(man, repo, per_unit)
+
+    findings.update(
+        {
+            "claimed_by_other": others_claimed,
+            "units_planned": planned,
+            "units_committed": committed,
+            "units_missing": [u for u in planned if u not in per_unit],
+            "units_uncertified": uncertified,
+            "units_not_in_plan": extra_units,
+            "unexpected_files": unexpected,
+            "auto_allowed_files": auto_allowed_files,
+            "undelivered_files": undelivered,
+            "unattributed_commits": unattributed,
+            "uncertified_content": uncertified_content,
+            "units_overridden": overridden,
+            "dependencies_overridden": dependency_overridden,
+            "missing_content_baseline": missing_baseline,
+            "head_on_remote": head_on_any_remote(repo),
+        }
+    )
+    if auto_allowed_files:
+        findings["advisory"].append(
+            "auto_allowed_files are new tests/fixtures beside declared code or configured "
+            "generated files; read them, they were not separately declared"
+        )
+    if uncertified_content:
+        findings["advisory"].append(
+            "uncertified_content compares each reviewed file with the unit's LAST "
+            "commit; content that was changed and changed back across several "
+            "commits of one unit ends in the reviewed state and is not reported"
+        )
+    if overridden:
+        findings["advisory"].append(
+            "units_overridden counts as drift by design: an override is a deliberate "
+            "exception and has to be read, not discovered"
+        )
+    if dependency_overridden:
+        findings["advisory"].append(
+            "dependencies_overridden counts as drift by design: a unit shipped ahead "
+            "of what it depends on is a deliberate exception and has to be read"
+        )
+    if others_claimed:
+        findings["advisory"].append(
+            "claimed_by_other names committed files that another open unit had claimed "
+            "when the commit landed; one unit's commit took another unit's work"
+        )
+    if missing_baseline:
+        findings["advisory"].append(
+            "missing_content_baseline means no record of what was reviewed exists for "
+            "that unit, so the post-hoc content check could not run"
+        )
+    if findings["head_on_remote"]:
+        findings["advisory"].append(
+            "head_on_remote: this run's HEAD is already present on a remote; nothing "
+            "here pushes, so a human did"
+        )
+
+    dirty = bool(
+        [
+            ln
+            for ln in git(repo, "status", "--porcelain", check=False).splitlines()
+            if ln.strip()
+        ]
+    )
+    findings["worktree_dirty"] = dirty
+
+    drift = (
+        not findings["plan_digest_matches"]
+        or findings["units_missing"]
+        or findings["units_uncertified"]
+        or findings["units_not_in_plan"]
+        or unexpected
+        or undelivered
+        or unattributed
+        or uncertified_content
+        or overridden
+        or dependency_overridden
+        or missing_baseline
+        or others_claimed
+    )
+    if drift:
+        raise Operational(
+            "AUDIT_DRIFT",
+            "audit found divergence between the plan and what landed; reconcile each "
+            "finding, then re-run: plan-guard.py audit --run-id %s" % args.run_id,
+            findings,
+        )
+    return "AUDIT_CLEAN", findings
+
+
+# A citation is a CE skill path, optionally with a :line or :start-end suffix.
+# Deliberately narrow: only the extensions CE's references actually use, so
+# prose mentioning a skill by bare name is not mistaken for a file reference.
+CITATION_RE = re.compile(
+    r"\b(ce-[a-z0-9-]+/(?:[A-Za-z0-9._-]+/)*[A-Za-z0-9._-]+\.(?:md|json))"
+    r"(?::(\d+)(?:-(\d+))?)?"
+)
+
+
+def cmd_check_citations(args):
+    """Assert every CE path these skills cite resolves at the current pin.
+
+    These skills cite CE as a read-at-this-step owner instead of restating
+    what it says, which is only safe while the citations resolve. A pin bump
+    that moves or renames a reference has to fail here, at review time, rather
+    than mid-run when a skill sends a worker to read a file that is gone.
+    Line numbers are checked too: a citation that still resolves to a file but
+    points past its end is stale in the way that matters.
+    """
+    skills_dir = Path(args.skills).expanduser().resolve()
+    if not skills_dir.is_dir():
+        raise Operational("NOT_FOUND", "not a directory: %s" % skills_dir)
+    if args.ce_root:
+        ce_root = Path(args.ce_root).expanduser().resolve()
+        if not (ce_root / "ce-work").is_dir():
+            raise Operational(
+                "BLOCKED",
+                "no CE tree under %s; sync the pinned release there first: "
+                "make ce-sync SKILL_ROOT=%s" % (ce_root, ce_root),
+            )
+    else:
+        ce_root = ce_prerequisite(RESULT_SCHEMA_REL).parent.parent.parent
+
+    files = sorted(p for p in skills_dir.glob("*/SKILL.md") if p.is_file())
+    if not files:
+        raise Operational("NOT_FOUND", "no */SKILL.md under %s" % skills_dir)
+
+    checked, unresolved = 0, []
+    for path in files:
+        skill = path.parent.name
+        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            for hit in CITATION_RE.finditer(line):
+                rel, start, end = hit.group(1), hit.group(2), hit.group(3)
+                checked += 1
+                target = ce_root / rel
+                if not target.exists():
+                    unresolved.append(
+                        {
+                            "skill": skill,
+                            "at": "%s:%d" % (path.name, lineno),
+                            "citation": hit.group(0),
+                            "problem": "no such file at the pin",
+                        }
+                    )
+                    continue
+                if not start:
+                    continue
+                total = len(target.read_text(encoding="utf-8", errors="replace").splitlines())
+                highest = int(end or start)
+                if highest > total:
+                    unresolved.append(
+                        {
+                            "skill": skill,
+                            "at": "%s:%d" % (path.name, lineno),
+                            "citation": hit.group(0),
+                            "problem": "cites line %d of a %d-line file" % (highest, total),
+                        }
+                    )
+
+    body = {
+        "ce_root": str(ce_root),
+        "skills_checked": [p.parent.name for p in files],
+        "citations_checked": checked,
+        "unresolved": unresolved,
+    }
+    if unresolved:
+        raise Operational(
+            "REFUSED",
+            "%d citation(s) do not resolve against the CE tree at the current pin; "
+            "fix the citation or the pin, then re-run: plan-guard.py check-citations "
+            "--skills %s" % (len(unresolved), skills_dir),
+            body,
+        )
+    return "CITATIONS_OK", body
+
+
+# Properties a CI workflow in this repository must hold. Each is a security
+# decision, not a style preference, so each gets its own refusal.
+#
+#   pull_request_target runs with the base repo's secrets and a writable token
+#   while checking out the fork's code, which turns a fork's workflow edit into
+#   code execution against this repo.
+#
+#   A mutable tag can be repointed at new code after review; a commit SHA
+#   cannot.
+#
+#   And nothing in this repository pushes, publishes, or creates a remote.
+# Searched anywhere on the line rather than anchored to the start, because YAML
+# offers too many shapes for one anchor: a mapping key, a list item, a quoted
+# key, and an inline flow sequence (`on: [pull_request, pull_request_target]`)
+# are all the same trigger. This is the single most dangerous property a
+# workflow in this repository could acquire, so the check is the broad one and
+# a mention in a trailing comment gets flagged too.
+WORKFLOW_FORBIDDEN_TRIGGER = re.compile(r"\bpull_request_target\b")
+# Both shapes that grant a write scope: a named one (`contents: write`,
+# `packages: write`) and the blanket `write-all`, which is the maximally
+# permissive setting and would sail past a pattern anchored on "write".
+WORKFLOW_WRITE_PERM = re.compile(r"^\s*[a-z-]+:\s*[\"']?(?:write|write-all)[\"']?\s*(?:#.*)?$")
+WORKFLOW_USES = re.compile(r"^\s*(?:-\s*)?uses:\s*(\S+)")
+WORKFLOW_PINNED = re.compile(r"@[0-9a-f]{40}$")
+# Defence in depth, and deliberately not the load-bearing control. A blocklist
+# of outward commands cannot be complete -- `gh api`, `scp`, `curl -X POST` and
+# whatever ships next are all ways to send bytes somewhere. What actually
+# enforces the no-push rule in CI is the absence of credentials: `contents: read`, no
+# secrets, and `persist-credentials: false`, so a push has nothing to push
+# with. This catches the recognisable attempts early and legibly.
+WORKFLOW_REMOTE_ACTION = re.compile(
+    r"\b(?:git\s+push|git\s+remote\s+add|gh\s+pr\s+create|gh\s+release|npm\s+publish"
+    r"|twine\s+upload|docker\s+push|cargo\s+publish|gh\s+workflow\s+run)\b"
+)
+
+
+def cmd_check_workflow(args):
+    """Assert a CI workflow claims no write access and ships nothing outward.
+
+    This lives here, and not as a shell scan inside the workflow itself,
+    because a scanner that greps its own source matches its own patterns. The
+    obvious fix -- marking the scanner's lines and stripping them -- trades a
+    false positive for a hole: a real violation on a line that happens to
+    carry the marker is silently unscanned. A separate file has neither
+    problem, and the patterns become testable against fixtures.
+    """
+    path = Path(args.file).expanduser()
+    if not path.exists():
+        raise Operational("NOT_FOUND", "no workflow file at %s" % path)
+    findings = []
+    actions = []
+    for lineno, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        # A YAML comment cannot trigger, grant a permission, or run a command.
+        line = raw.split("#", 1)[0] if raw.lstrip().startswith("#") else raw
+        if WORKFLOW_FORBIDDEN_TRIGGER.search(line):
+            findings.append(
+                {
+                    "line": lineno,
+                    "problem": "pull_request_target runs with this repository's token "
+                    "against a fork's code",
+                }
+            )
+        if WORKFLOW_WRITE_PERM.match(line):
+            findings.append(
+                {"line": lineno, "problem": "grants write permission: %s" % line.strip()}
+            )
+        hit = WORKFLOW_USES.match(line)
+        if hit:
+            action = hit.group(1).strip("\"'")
+            actions.append(action)
+            # A local action (./path) has no upstream to repoint.
+            if not action.startswith("./") and not WORKFLOW_PINNED.search(action):
+                findings.append(
+                    {
+                        "line": lineno,
+                        "problem": "%s is not pinned to a 40-character commit SHA" % action,
+                    }
+                )
+        outward = WORKFLOW_REMOTE_ACTION.search(line)
+        if outward:
+            findings.append(
+                {"line": lineno, "problem": "sends work outward: %s" % outward.group(0)}
+            )
+
+    body = {"workflow": str(path), "actions": actions, "findings": findings}
+    if findings:
+        raise Operational(
+            "REFUSED",
+            "%s violates this repository's CI boundary in %d place(s); every job here "
+            "is read-only and nothing pushes or publishes"
+            % (path.name, len(findings)),
+            body,
+        )
+    return "WORKFLOW_OK", body
+
+
+def cmd_status(args):
+    man = load_manifest(args.run_id)
+    if args.order:
+        if sync_committed_stages(man):
+            save_manifest(man)
+        return "STATUS", status_order(man)
+    body = {
+        "run_id": man["run_id"],
+        "repo": man["repo"],
+        "plan_rel": man["plan_rel"],
+        "plan_digest": man["plan_digest"],
+        "base_head": man.get("base_head"),
+    }
+    states = man.get("unit_state", {})
+    if sync_committed_stages(man):
+        save_manifest(man)
+    body["limits"] = {PARALLEL_KEY: max_parallel_units(Path(man["repo"]))[0]}
+    if args.unit:
+        body["unit"] = args.unit
+        body["state"] = states.get(args.unit, {})
+    else:
+        drifts = {uid: drift_count(man, uid) for uid in man.get("units", {})}
+        body["units"] = {
+            uid: {
+                "title": info.get("title"),
+                "dependencies": info.get("dependencies"),
+                "has_packet": bool(states.get(uid, {}).get("packet_digest")),
+                "has_result": bool(states.get(uid, {}).get("result")),
+                "verdict": (states.get(uid, {}).get("verdict") or {}).get("verdict"),
+                "token_source": states.get(uid, {}).get("token_source"),
+                "drift_count": drifts[uid],
+                "review_rounds": len(states.get(uid, {}).get("review_rounds") or []),
+                "rounds_counted": counted_rounds(states.get(uid, {})),
+                "spawns": spawn_counts(states.get(uid, {})),
+                "loop_state": loop_state(states.get(uid, {})),
+                "design_review_done_at_round": design_review_round(states.get(uid, {})),
+                # The attempt `packet` will accept next, so a driver never has
+                # to guess it back from the refusal.
+                "next_attempt": drifts[uid] + 1,
+            }
+            for uid, info in sorted(
+                man.get("units", {}).items(), key=lambda kv: kv[1]["order"]
+            )
+        }
+        for uid, view in body["units"].items():
+            state = states.get(uid, {})
+            view["stage"] = unit_stage(state)
+            if view["stage"] not in TERMINAL_STAGES:
+                for key in STAGE_VIEW_KEYS:
+                    view[key] = state.get(key)
+        body["in_flight"] = sorted(uid for uid, state in states.items() if is_in_flight(state))
+    return "STATUS", body
+
+
+HOOK_MARKER = "# installed by ship-loop plan-guard"
+
+# Embedded rather than read from a sibling file: the hook is a fixed ten-line
+# shim with no per-run content, so shipping it as a string constant keeps the
+# controller self-contained - there is nothing external for a broken or
+# missing sibling file to fail to find at install time.
+COMMIT_MSG_HOOK_SHIM = """#!/bin/sh
+# installed by ship-loop plan-guard
+#
+# Rejects a commit with no earned "Plan-Unit:"/"Ship-Token:" trailer pair
+# while a plan-guard run is active for this repository. Exits 0 silently
+# when no run is active, so ordinary commits are never affected.
+#
+# Remove with: plan-guard.py release --run-id <id>
+#
+# Use that command rather than deleting this file: one hook serves every
+# working tree sharing this git directory, and release is what checks whether
+# another run still needs it before removing it.
+PY=$(command -v python3 2>/dev/null || echo /usr/bin/python3)
+exec "$PY" "@PLAN_GUARD@" hook-check --msg-file "$1"
+"""
+
+
+def hook_target(man) -> Path:
+    common = git(Path(man["repo"]), "rev-parse", "--git-common-dir", check=False).strip()
+    if not common:
+        common = ".git"
+    base = Path(common)
+    if not base.is_absolute():
+        base = Path(man["repo"]) / base
+    return base / "hooks" / "commit-msg"
+
+
+def cmd_install_hook(args):
+    man = load_manifest(args.run_id)
+    touch_active_run(Path(man["repo"]), args.run_id, create=True)
+    target = hook_target(man)
+    secure_dir_parent = target.parent
+    secure_dir_parent.mkdir(parents=True, exist_ok=True)
+    body = COMMIT_MSG_HOOK_SHIM.replace("@PLAN_GUARD@", str(Path(__file__).resolve()))
+
+    backup = target.parent / "commit-msg.pre-ship-loop"
+    if target.exists():
+        existing = target.read_text(encoding="utf-8", errors="replace")
+        if HOOK_MARKER not in existing:
+            if backup.exists() and not args.force:
+                raise Operational(
+                    "REFUSED",
+                    "a pre-existing commit-msg hook is already backed up at %s; re-run "
+                    "with --force to overwrite that backup" % backup,
+                )
+            backup.write_text(existing, encoding="utf-8")
+            os.chmod(backup, 0o755)
+    target.write_text(body, encoding="utf-8")
+    os.chmod(target, 0o755)
+    return "HOOK_INSTALLED", {
+        "hook": str(target),
+        "backup": str(backup) if backup.exists() else None,
+    }
+
+
+def cmd_uninstall_hook(args):
+    man = load_manifest(args.run_id)
+    with pointer_lock(Path(man["repo"])):
+        return _uninstall_hook_locked(args, man)
+
+
+def _uninstall_hook_locked(args, man):
+    target = hook_target(man)
+    backup = target.parent / "commit-msg.pre-ship-loop"
+    repo = Path(man["repo"])
+
+    # Refuse while another run is still registered against this same hook
+    # file. One hook serves every working tree sharing a git directory, so
+    # removing it here used to leave those runs registered but ungated -- it
+    # even reported the survivor in still_active while disarming it. release
+    # makes the same decision per hook file and is the command to use.
+    # Read the records we are about to rely on BEFORE touching anything. The
+    # raw active_records call below fails closed on an unreadable pointer, and
+    # when that raise happened after the hook was already unlinked the command
+    # reported failure while the gate was gone.
+    records = [rec for rec in active_records(repo) if rec["run_id"] != args.run_id]
+
+    all_ids, unreadable_pointers = _scan_active_run_ids()
+    if unreadable_pointers:
+        raise Operational(
+            "REFUSED",
+            "cannot tell whether another run still needs this hook: %s could not be "
+            "read. Fix or clear it, or use: plan-guard.py release --all --reset-pointer "
+            "--repo <path>" % ", ".join(unreadable_pointers),
+            {"unreadable_pointers": unreadable_pointers},
+        )
+    others = []
+    for run_id in sorted(all_ids):
+        if run_id == args.run_id:
+            continue
+        try:
+            other = load_manifest(run_id, touch=False)
+        except (Operational, TrustFailure):
+            others.append(run_id)          # unresolvable: assume it counts
+            continue
+        if other.get("repo") and hook_target(other) == target:
+            others.append(run_id)
+    if others:
+        raise Operational(
+            "REFUSED",
+            "%s is still active against the same hook (%s); removing it would leave "
+            "those runs registered but ungated. Clear them first, or use: "
+            "plan-guard.py release --run-id %s"
+            % (", ".join(others), target, args.run_id),
+            {"still_active": others, "hook": str(target)},
+        )
+
+    removed = False
+    if target.exists() and HOOK_MARKER in target.read_text(encoding="utf-8", errors="replace"):
+        target.unlink()
+        removed = True
+    restored = False
+    if removed and backup.exists():
+        backup.replace(target)
+        os.chmod(target, 0o755)
+        restored = True
+    set_active_records(repo, records)
+    ids = [rec["run_id"] for rec in records]
+    return "HOOK_REMOVED", {
+        "hook": str(target),
+        "removed": removed,
+        "restored_backup": restored,
+        "still_active": ids,
+    }
+
+
+def ts_epoch(ts) -> float:
+    try:
+        return datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def epoch_iso(epoch) -> str:
+    return datetime.fromtimestamp(float(epoch), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+REMOVAL_RUNNER_KEYS = ("removable", "kept", "flagged", "exempt", "unreached", "elapsed_seconds", "overrun_seconds")
+
+
+def lift_removal_data(doc) -> None:
+    """Accept the removal runner's leg as it prints it: its summary sits at the top level,
+    so lift it into `data`, and give it the empty findings the runner does not print."""
+    legs = doc.get("legs") if isinstance(doc, dict) else None
+    if not isinstance(legs, list) or not all(isinstance(leg, dict) for leg in legs):
+        return
+    for leg in legs:
+        if leg.get("kind") == "removal":
+            if "data" not in leg:
+                lifted = {k: leg[k] for k in REMOVAL_RUNNER_KEYS if k in leg}
+                if lifted:
+                    leg["data"] = lifted
+            leg.setdefault("findings", [])
+
+
+QUALITY_KINDS = ("mutation", "dry", "crap", "removal")
+ADVISORY_KINDS = ("dry", "removal")
+QUALITY_STATUSES = ("ran", "partial", "skipped", "restored")
+
+
+def _is_count(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+DRY_CLASSES = ("test-test", "production")
+
+
+def _valid_dry_span(span) -> bool:
+    return (isinstance(span, dict) and isinstance(span.get("file"), str) and span["file"]
+            and all(isinstance(span.get(k), int) and not isinstance(span.get(k), bool) for k in ("start", "end"))
+            and 1 <= span["start"] <= span["end"])
+
+
+def _valid_dry_pair(pair) -> bool:
+    return (isinstance(pair, dict) and pair.get("class") in DRY_CLASSES
+            and _valid_dry_span(pair.get("a")) and _valid_dry_span(pair.get("b"))
+            and isinstance(pair.get("score"), (int, float)) and not isinstance(pair.get("score"), bool)
+            and 0 <= pair["score"] <= 1)
+
+
+def _validate_leg_data(i: int, kind, data: dict) -> list:
+    """The shapes of the raw runner results the controller applies thresholds to."""
+    errors = []
+    if kind == "mutation":
+        if "killed" in data and not _is_count(data["killed"]):
+            errors.append("legs[%d].data.killed must be a non-negative integer" % i)
+        for key in ("survived", "uncovered"):
+            sites = data.get(key, [])
+            if not isinstance(sites, list) or not all(
+                isinstance(s, dict) and isinstance(s.get("file"), str) and s["file"]
+                and isinstance(s.get("line"), int) and not isinstance(s.get("line"), bool)
+                and isinstance(s.get("description"), str) and s["description"]
+                for s in sites
+            ):
+                errors.append("legs[%d].data.%s must be a list of {file, line, description}" % (i, key))
+        unreached = data.get("unreached", [])
+        if not isinstance(unreached, list) or not all(isinstance(s, str) for s in unreached):
+            errors.append("legs[%d].data.unreached must be a list of site strings" % i)
+        overrun = data.get("overrun_seconds")
+        if overrun is not None and (isinstance(overrun, bool) or not isinstance(overrun, (int, float)) or overrun < 0):
+            errors.append("legs[%d].data.overrun_seconds must be a non-negative number" % i)
+    elif kind == "dry":
+        pairs = data.get("pairs", [])
+        if not isinstance(pairs, list) or not all(_valid_dry_pair(p) for p in pairs):
+            errors.append(
+                "legs[%d].data.pairs must be a list of {class: test-test|production, a: {file, start, end}, "
+                "b: {file, start, end}, score: 0..1}" % i)
+    elif kind == "removal":
+        for key in ("removable", "unreached"):
+            ids = data.get(key, [])
+            if not isinstance(ids, list) or not all(isinstance(s, str) and s for s in ids):
+                errors.append("legs[%d].data.%s must be a list of test ids" % (i, key))
+        for key, field in (("kept", "lost"), ("flagged", "reason"), ("exempt", "reason")):
+            items = data.get(key, [])
+            if not isinstance(items, list) or not all(
+                isinstance(s, dict) and isinstance(s.get("candidate"), str) and s["candidate"]
+                and (key == "kept" and isinstance(s.get(field), list) or key != "kept" and isinstance(s.get(field), str))
+                for s in items
+            ):
+                errors.append("legs[%d].data.%s must be a list of {candidate, %s}" % (i, key, field))
+    elif kind == "crap":
+        funcs = data.get("functions", [])
+        if not isinstance(funcs, list) or not all(
+            isinstance(f, dict) and isinstance(f.get("file"), str) and f["file"]
+            and isinstance(f.get("name"), str) and f["name"] and _is_count(f.get("complexity"))
+            and (f.get("score") is None
+                 or (isinstance(f["score"], (int, float)) and not isinstance(f["score"], bool) and f["score"] >= 0))
+            for f in funcs
+        ):
+            errors.append("legs[%d].data.functions must be a list of {file, name, complexity, score|null}" % i)
+    return errors
+
+
+def validate_quality(doc) -> list:
+    if not isinstance(doc, dict):
+        return ["quality file must be a JSON object"]
+    errors = []
+    if doc.get("sha") is not None and not isinstance(doc.get("sha"), str):
+        errors.append("sha must be a string")
+    equivalents = doc.get("equivalents", [])
+    if not isinstance(equivalents, list) or not all(
+        isinstance(e, dict) and isinstance(e.get("site"), str) and e["site"].strip()
+        and isinstance(e.get("reason"), str) and e["reason"].strip()
+        for e in equivalents
+    ):
+        errors.append("equivalents must be a list of {site: \"file:line original -> mutant\", reason}")
+    legs = doc.get("legs")
+    if not isinstance(legs, list) or not legs:
+        return errors + ["legs: non-empty list required (one entry per leg; status skipped with a reason when a leg cannot run)"]
+    for i, leg in enumerate(legs):
+        if not isinstance(leg, dict):
+            errors.append("legs[%d]: object required" % i)
+            continue
+        if leg.get("kind") not in QUALITY_KINDS:
+            errors.append("legs[%d].kind must be one of %s" % (i, "|".join(QUALITY_KINDS)))
+        if leg.get("status") not in QUALITY_STATUSES:
+            errors.append("legs[%d].status must be one of %s" % (i, "|".join(QUALITY_STATUSES)))
+        if leg.get("reason") is not None and not isinstance(leg.get("reason"), str):
+            errors.append("legs[%d].reason must be a string or null" % i)
+        elif leg.get("status") == "skipped" and not (leg.get("reason") or "").strip():
+            errors.append("legs[%d]: a skipped leg needs a non-empty reason" % i)
+        if "data" in leg and not isinstance(leg["data"], dict):
+            errors.append("legs[%d].data must be an object" % i)
+        elif isinstance(leg.get("data"), dict):
+            errors += _validate_leg_data(i, leg.get("kind"), leg["data"])
+        items = leg.get("findings")
+        if not isinstance(items, list):
+            errors.append("legs[%d].findings must be a list" % i)
+            continue
+        for j, item in enumerate(items):
+            if not isinstance(item, dict) or not isinstance(item.get("title"), str) or not item["title"].strip():
+                errors.append("legs[%d].findings[%d] needs a non-empty title" % (i, j))
+            elif item.get("severity") not in SEVERITIES:
+                errors.append("legs[%d].findings[%d].severity must be one of %s" % (i, j, ", ".join(SEVERITIES)))
+            elif item.get("file") is not None and not isinstance(item.get("file"), str):
+                errors.append("legs[%d].findings[%d].file must be a string" % (i, j))
+            elif leg.get("kind") in ADVISORY_KINDS and finding_is_blocking(item):
+                errors.append("legs[%d].findings[%d]: a %s leg's findings are low; %s never gates"
+                              % (i, j, leg["kind"], leg["kind"]))
+    return errors
+
+
+def _norm_site(text) -> str:
+    return " ".join(str(text).split())
+
+
+def _finding(severity: str, title: str, file=None, key=None, **extra) -> dict:
+    item = {"severity": severity, "title": title, "file": file, "key": key or title}
+    item.update(extra)
+    return item
+
+
+def _site_list(sites, limit: int = 5) -> str:
+    shown = "; ".join(sites[:limit])
+    return shown + ("; and %d more" % (len(sites) - limit) if len(sites) > limit else "")
+
+
+def _judge_mutation(leg, rigor: str, threshold: int, declared: dict):
+    """(status, reason, findings, summary) for one mutation leg carrying raw data."""
+    data = leg["data"]
+    killed = data.get("killed", 0)
+    survivors = [dict(s, uncovered=False) for s in data.get("survived", [])] + [
+        dict(s, uncovered=True) for s in data.get("uncovered", [])
+    ]
+    unreached = data.get("unreached", [])
+    reached = killed + len(survivors)
+    if rigor == "trivial":
+        return "skipped", "rigor is trivial: mutation is skipped", [], {}
+    if reached == 0:
+        return "skipped", "no mutation sites were reached", [], {
+            "unreached": list(unreached), "overrun_seconds": data.get("overrun_seconds")}
+    live, equivalent = [], []
+    for s in survivors:
+        s["site"] = _norm_site("%s:%d %s" % (s["file"], s["line"], s["description"]))
+        (equivalent if s["site"] in declared else live).append(s)
+    effective = reached - len(equivalent)
+    rate = round(100.0 * killed / effective, 1) if effective else 100.0
+    summary = {
+        "rigor": rigor, "killed": killed, "survivors": [s["site"] for s in live],
+        "equivalents": [s["site"] for s in equivalent], "reached": reached,
+        "kill_rate": rate, "unreached": list(unreached), "overrun_seconds": data.get("overrun_seconds"),
+    }
+    findings = []
+    if rigor == "critical":
+        for s in live:
+            findings.append(_finding(
+                "high", "Surviving mutant%s: %s" % (" (no test covers it)" if s["uncovered"] else "", s["site"]),
+                s["file"], key="mutant: " + s["site"]))
+        if leg["status"] == "partial":
+            findings.append(_finding(
+                "high",
+                "Partial mutation run under critical rigor: %d site(s) not reached%s. Narrow the test "
+                "command or raise the budget; lowering the rigor is a logged decision for the orchestrator"
+                % (len(unreached), (": " + _site_list(unreached)) if unreached else ""),
+                key="mutation partial run"))
+    elif live and killed * 100 < threshold * effective:
+        findings.append(_finding(
+            "high",
+            "Mutation kill rate %s%% is below the %d%% threshold; %d survivor(s): %s"
+            % (rate, threshold, len(live), _site_list([s["site"] for s in live])),
+            key="mutation kill rate below threshold"))
+    return leg["status"], leg.get("reason"), findings, summary
+
+
+def _span_text(span) -> str:
+    return "%s:%d-%d" % (span["file"], span["start"], span["end"])
+
+
+def _judge_dry(leg, threshold: float):
+    """(status, reason, findings, summary) for one dry leg carrying raw pairs.
+    A pair is a candidate, never a gate: every finding is low."""
+    pairs = [p for p in leg["data"].get("pairs", []) if p["score"] >= threshold]
+    findings, removal_candidates = [], []
+    for pair in pairs:
+        a, b = _span_text(pair["a"]), _span_text(pair["b"])
+        key = "dry %s: %s ~ %s" % (pair["class"], a, b)
+        if pair["class"] == "test-test":
+            removal_candidates.append({"a": a, "b": b, "score": pair["score"]})
+            findings.append(_finding(
+                "low", "Near-duplicate tests (score %s): %s and %s; run the removal check on one, or extract a shared "
+                "fixture" % (pair["score"], a, b), pair["a"]["file"], key=key))
+        else:
+            findings.append(_finding(
+                "low", "New code duplicates existing code (score %s): %s and %s; reuse the helper or record why not"
+                % (pair["score"], a, b), pair["a"]["file"], key=key))
+    if any(f["severity"] != "low" for f in findings):
+        raise RuntimeError("a dry finding must never block")
+    summary = {"pairs": len(pairs), "test_pairs": len(removal_candidates),
+               "production_pairs": len(pairs) - len(removal_candidates), "threshold": threshold,
+               "removal_candidates": removal_candidates}
+    return leg["status"], leg.get("reason"), findings, summary
+
+
+def _judge_removal(leg):
+    """(status, reason, findings, summary) for one removal leg. It is informational:
+    a candidate the check could not decide is low severity, and the verdicts are recorded."""
+    data = leg["data"]
+    findings = []
+    for item in data.get("flagged", []):
+        findings.append(_finding(
+            "low", "Removal check could not decide %s: %s; keep it or settle it by hand" % (item["candidate"], item["reason"]),
+            key="removal flagged: %s" % item["candidate"]))
+    for ident in data.get("unreached", []):
+        findings.append(_finding(
+            "low", "Removal check did not reach %s within its budget; keep it" % ident, key="removal unreached: %s" % ident))
+    summary = {"removable": list(data.get("removable", [])), "kept": [k["candidate"] for k in data.get("kept", [])],
+               "exempt": [e["candidate"] for e in data.get("exempt", [])],
+               "flagged": [f["candidate"] for f in data.get("flagged", [])], "unreached": list(data.get("unreached", []))}
+    return leg["status"], leg.get("reason"), findings, summary
+
+
+def _judge_crap(leg, threshold: int, fix_max: int):
+    functions = leg["data"].get("functions", [])
+    if not functions:
+        return "skipped", "no changed functions were scored", [], {}
+    findings, breaches = [], 0
+    for f in functions:
+        where = "%s:%s" % (f["file"], f["name"])
+        if f.get("score") is None:
+            findings.append(_finding(
+                "low", "CRAP score is N/A for %s (complexity %d); coverage could not be attributed" % (where, f["complexity"]),
+                f["file"], key="crap n/a: " + where))
+        elif f["score"] > threshold:
+            breaches += 1
+            fix = ("simplify or split the function; adding tests also qualifies because its complexity is at or below %d" % fix_max
+                   if f["complexity"] <= fix_max else "simplify or split the function; tests alone cannot bring it down")
+            findings.append(_finding(
+                "high", "CRAP score %s exceeds %d for %s (complexity %d): %s" % (f["score"], threshold, where, f["complexity"], fix),
+                f["file"], key="crap: " + where))
+    return leg["status"], leg.get("reason"), findings, {"functions": len(functions), "breaches": breaches, "threshold": threshold}
+
+
+def quality_limits(repo: Path) -> dict:
+    """Every quality bar, read together so a bad spelling anywhere refuses first."""
+    return {
+        KILL_THRESHOLD_KEY: kill_threshold(repo)[0],
+        MUTATION_BUDGET_KEY: mutation_budget(repo)[0],
+        QUALITY_ROUNDS_KEY: quality_cap(repo)[0],
+        CRAP_KEY: crap_threshold(repo)[0],
+        CRAP_FIX_KEY: crap_fix_complexity(repo)[0],
+        DRY_KEY: dry_threshold(repo)[0],
+    }
+
+
+def apply_quality(man, unit: str, state, sha, doc):
+    """Judge one quality file and record one round per leg, at one SHA.
+
+    Returns (word, detail); the caller saves the manifest. Nothing is
+    recorded when a bar is misspelled or a mutation leg needs a rigor nobody
+    recorded.
+    """
+    repo = Path(man["repo"])
+    limits = quality_limits(repo)
+    rigor = state.get("rigor")
+    declared = {_norm_site(e["site"]): e["reason"] for e in doc.get("equivalents", [])}
+    judged = []
+    for leg in doc["legs"]:
+        kind = leg["kind"]
+        if kind == "mutation" and "data" in leg and not rigor:
+            raise Operational(
+                "NOT_FOUND",
+                "no rigor is recorded for %s; mutation results are judged against it: plan-guard.py rigor "
+                "--run-id %s --unit %s --level critical|normal|trivial --reason \"<why>\""
+                % (unit, man["run_id"], unit),
+                {"unit": unit, "missing": "rigor"},
+            )
+        status, reason, findings, summary = leg["status"], leg.get("reason"), leg["findings"], {}
+        if kind == "mutation" and (("data" in leg) or (rigor or {}).get("level") == "trivial"):
+            if (rigor or {}).get("level") == "trivial" and "data" not in leg:
+                status, reason, findings = "skipped", "rigor is trivial: mutation is skipped", []
+            else:
+                status, reason, findings, summary = _judge_mutation(
+                    leg, rigor["level"], limits[KILL_THRESHOLD_KEY], declared)
+        elif kind == "dry" and "data" in leg:
+            status, reason, findings, summary = _judge_dry(leg, limits[DRY_KEY])
+        elif kind == "removal" and "data" in leg:
+            status, reason, findings, summary = _judge_removal(leg)
+        elif kind == "crap" and "data" in leg:
+            status, reason, findings, summary = _judge_crap(
+                leg, limits[CRAP_KEY], limits[CRAP_FIX_KEY])
+        if status == "skipped" and leg["status"] != "skipped":
+            findings = []
+        judged.append((kind, status, reason, findings, summary))
+
+    cap = limits[QUALITY_ROUNDS_KEY]
+    rounds = state.setdefault("quality_rounds", [])
+    summaries, blocking, residual, skipped = [], [], [], []
+    escalate = repeating = False
+    for kind, status, reason, findings, summary in judged:
+        same = [r for r in rounds if r["kind"] == kind]
+        previous = same[-1] if same else {}
+        block = [f for f in findings if finding_is_blocking(f)]
+        fps = sorted({fingerprint_text(f.get("key") or f["title"], f.get("file")) for f in block})
+        repeated = sorted(set(previous.get("fingerprints") or []) & set(fps))
+        streak = (previous.get("repeat_streak", 0) + 1) if repeated else 0
+        round_no = len(same) + 1
+        rounds.append({
+            "kind": kind, "sha": sha, "status": status, "reason": reason, "round": round_no,
+            "findings": [{k: v for k, v in f.items()} for f in findings],
+            "fingerprints": fps, "repeated": repeated, "repeat_streak": streak, "summary": summary,
+            "removal_candidates": summary.get("removal_candidates", []),
+        })
+        blocking += [dict(f, kind=kind) for f in block]
+        residual += [{"kind": kind, "severity": f["severity"], "title": f["title"], "file": f.get("file")}
+                     for f in findings if not finding_is_blocking(f)]
+        if status == "skipped":
+            skipped.append({"kind": kind, "reason": reason})
+        escalate = escalate or (bool(block) and round_no > cap)
+        repeating = repeating or bool(repeated)
+        summaries.append({"kind": kind, "round": round_no, "status": status, "reason": reason,
+                          "blocking": len(block), "summary": summary})
+    for site, why in declared.items():
+        matched = any(site in (s.get("summary") or {}).get("equivalents", []) for s in summaries)
+        append_log(
+            man["run_id"], "decision", "equivalent mutant declared on %s: %s" % (unit, site),
+            unit=unit, because="%s (%s)" % (why, "matched a survivor" if matched else "matched no survivor in this run"))
+    if blocking:
+        word = "ESCALATE" if escalate else ("REPEATING" if repeating else "QUALITY_FINDINGS")
+    elif all(s["status"] == "skipped" for s in summaries):
+        word = "QUALITY_SKIPPED"
+    else:
+        word = "QUALITY_CLEAR"
+    detail = {"unit": unit, "sha": sha, "rounds": summaries, "blocking": [
+        {"kind": f["kind"], "severity": f["severity"], "title": f["title"], "file": f.get("file")} for f in blocking],
+        "residual": residual, "skipped": skipped, "quality_cap": cap}
+    return word, detail
+
+
+def cmd_rigor(args):
+    man = load_manifest(args.run_id)
+    if args.unit not in man.get("units", {}):
+        raise Operational(
+            "NOT_FOUND",
+            "%s is not a unit in %s; known units: %s"
+            % (args.unit, man["plan_rel"], ", ".join(sorted(man.get("units", {}))) or "none"),
+        )
+    if args.level not in RIGOR_LEVELS:
+        raise Operational("REFUSED", "rigor must be one of %s, got %r" % (", ".join(RIGOR_LEVELS), args.level))
+    if not (args.reason or "").strip():
+        raise Operational("REFUSED", "rigor needs --reason: the logged reason is how the choice gets challenged")
+    state = unit_state(man, args.unit)
+    previous = (state.get("rigor") or {}).get("level")
+    state["rigor"] = {"level": args.level, "reason": args.reason.strip(), "ts": now_ts()}
+    save_manifest(man)
+    append_log(
+        args.run_id, "decision", "rigor of %s is %s" % (args.unit, args.level),
+        unit=args.unit,
+        because=args.reason.strip() + ("; was %s" % previous if previous and previous != args.level else ""),
+    )
+    return "RIGOR_RECORDED", {"unit": args.unit, "level": args.level, "previous": previous}
+
+
+def cmd_quality(args):
+    """Record quality rounds for a unit's SHA; gate on blocking findings as `findings` does.
+
+    Words: QUALITY_CLEAR, QUALITY_SKIPPED (no leg evaluated the code),
+    QUALITY_FINDINGS, REPEATING (same-kind blocking findings repeat the previous round of
+    that kind), ESCALATE (a blocking round beyond MAX_QUALITY_ROUNDS).
+    """
+    man = load_manifest(args.run_id)
+    if args.unit not in (man.get("unit_state") or {}) and args.unit not in man.get("units", {}):
+        raise Operational("NOT_FOUND", "%s is not a unit in %s" % (args.unit, man["plan_rel"]))
+    state = unit_state(man, args.unit)
+    if not state.get("rigor"):
+        raise Operational(
+            "NOT_FOUND",
+            "no rigor is recorded for %s; record it first: plan-guard.py rigor --run-id %s --unit %s "
+            "--level critical|normal|trivial --reason \"<why>\"" % (args.unit, args.run_id, args.unit),
+            {"unit": args.unit, "missing": "rigor"},
+        )
+    doc = read_json_file(Path(args.file))
+    lift_removal_data(doc)
+    errors = validate_quality(doc)
+    if errors:
+        raise Operational(
+            "REFUSED",
+            "quality file rejected; fix it and re-run: plan-guard.py quality --run-id %s --unit %s --sha %s --file %s"
+            % (args.run_id, args.unit, args.sha, args.file),
+            {"errors": errors},
+        )
+    sha = args.sha
+    if doc.get("sha") and sha and not (doc["sha"].startswith(sha) or sha.startswith(doc["sha"])):
+        raise Operational(
+            "REFUSED",
+            "the quality file measured %s, not %s" % (doc["sha"][:12], sha[:12]),
+            {"unit": args.unit, "sha": sha, "file_sha": doc["sha"]},
+        )
+    word, detail = apply_quality(man, args.unit, state, sha, doc)
+    save_manifest(man)
+    if word == "ESCALATE":
+        append_log(
+            args.run_id, "note",
+            "quality round on %s still has %d blocking finding(s) beyond the cap of %d"
+            % (args.unit, len(detail["blocking"]), detail["quality_cap"]),
+            unit=args.unit, because="quality round cap (%s)" % QUALITY_ROUNDS_KEY,
+        )
+        raise Operational(
+            "ESCALATE",
+            "%s still has %d blocking quality finding(s) beyond %d rounds (%s in %s); stop looping. Take the "
+            "unit over, or record a decision for the finding and raise the cap"
+            % (args.unit, len(detail["blocking"]), detail["quality_cap"], QUALITY_ROUNDS_KEY, CONFIG_REL),
+            detail,
+        )
+    if word == "REPEATING":
+        raise Operational(
+            "REPEATING",
+            "a quality round on %s repeats blocking finding(s) from the previous round of its kind; that is "
+            "repetition, not iteration: do not resume the builder with the same instruction" % args.unit,
+            detail,
+        )
+    return word, detail
+
+
+def quality_gate(man, state, unit: str) -> None:
+    """QUALITY_HARD_GATE=on: a verdict is refused until the last review
+    round and the last round of every quality kind are free of blocking findings, and each
+    applicable leg has a recorded round, whatever its status."""
+    repo = Path(man["repo"])
+    if not hard_gate(repo)[0]:
+        return
+    rigor = (state.get("rigor") or {}).get("level")
+    if not rigor:
+        raise Operational(
+            "NOT_FOUND",
+            "%s is true in %s and no rigor is recorded for %s: plan-guard.py rigor --run-id %s --unit %s "
+            "--level critical|normal|trivial --reason \"<why>\"" % (HARD_GATE_KEY, CONFIG_REL, unit, man["run_id"], unit),
+            {"unit": unit, "missing": "rigor"},
+        )
+    problems = []
+    reviews = state.get("review_rounds") or []
+    if reviews and round_blocking(reviews[-1]):
+        problems.append("the last review round still has blocking findings")
+    rounds = state.get("quality_rounds") or []
+    applicable = ["dry", "crap"] if rigor == "trivial" else ["mutation", "dry", "crap"]
+    for kind in applicable:
+        if not [r for r in rounds if r["kind"] == kind]:
+            problems.append("no %s quality round is recorded" % kind)
+    for kind in sorted({r["kind"] for r in rounds}):
+        if [r for r in rounds if r["kind"] == kind][-1].get("fingerprints"):
+            problems.append("the last %s quality round still has blocking findings" % kind)
+    if problems:
+        raise Operational(
+            "REFUSED",
+            "%s=on: %s cannot be certified: %s" % (HARD_GATE_KEY, unit, "; ".join(problems)),
+            {"unit": unit, "problems": problems},
+        )
+
+
+def _norm(path: str) -> str:
+    return path.replace("\\", "/").strip("/")
+
+
+def files_overlap(a: str, b: str) -> bool:
+    a, b = _norm(a), _norm(b)
+    return a == b or a.startswith(b + "/") or b.startswith(a + "/")
+
+
+def cmd_release(args):
+    """Clear a run's lock and hook without needing a loadable manifest.
+
+    A finished, crashed, or standalone run must never leave a lock that
+    blocks unrelated commits, so this works even when the run's manifest is
+    gone or corrupt: it falls back to --repo (or the cwd's git toplevel) to
+    find the hook to remove.
+    """
+    if args.all and args.run_id:
+        raise Operational(
+            "REFUSED",
+            "pass either --run-id <id> or --all, not both; to clear one run use: "
+            "plan-guard.py release --run-id <id>",
+        )
+    if not args.all and not args.run_id:
+        raise Operational(
+            "REFUSED",
+            "release needs --run-id <id> or --all; check what is active with: "
+            "plan-guard.py status --run-id <id>, or clear everything for this "
+            "repository with: plan-guard.py release --all --repo <path>",
+        )
+    if args.run_id and not RUN_ID_RE.match(args.run_id):
+        raise Operational(
+            "REFUSED",
+            "invalid --run-id (allowed: A-Za-z0-9._- up to 128); list what is active "
+            "with: plan-guard.py release --all --repo <path>",
+        )
+
+    cwd_repo = repo_toplevel(Path(args.repo).resolve() if args.repo else Path.cwd())
+
+    pointer_reset = []
+    if args.all:
+        with pointer_lock(cwd_repo):
+            run_ids = sorted({rec["run_id"] for rec in safe_active_records(
+                cwd_repo, pointer_reset, allow_reset=args.reset_pointer)})
+    else:
+        run_ids = [args.run_id]
+
+    # Every run this call writes is locked before any pointer is, in sorted
+    # order, so the run-then-pointer order holds. main already holds the lock
+    # of an explicit --run-id.
+    with contextlib.ExitStack() as held:
+        if args.all:
+            for run_id in run_ids:
+                held.enter_context(run_lock(run_id))
+        return _release_locked(args, cwd_repo, run_ids, pointer_reset)
+
+
+def _release_locked(args, cwd_repo, run_ids, pointer_reset):
+    # Clear each named run from BOTH the pointer we were aimed at and the one
+    # its own manifest names. Those can differ -- a mismatched --repo, or a
+    # linked worktree -- and clearing only one of them left a phantom record
+    # that reported success while the repository stayed gated with no recovery.
+    targets = {}          # repo toplevel -> run ids to clear from its pointer
+    for run_id in run_ids:
+        targets.setdefault(cwd_repo, set()).add(run_id)
+        try:
+            # No heartbeat: this record is about to be removed.
+            man = load_manifest(run_id, touch=False)
+        except (Operational, TrustFailure):
+            man = None
+        if man and man.get("repo"):
+            targets.setdefault(Path(man["repo"]), set()).add(run_id)
+
+    # Pointer first, hook second. The reverse order left a window in which the
+    # hook was gone while a record still claimed the run was active: a
+    # repository that looks gated and is not.
+    for repo_path, ids in sorted(targets.items(), key=lambda kv: str(kv[0])):
+        with pointer_lock(repo_path):
+            remaining = [
+                rec for rec in safe_active_records(
+                    repo_path, pointer_reset, allow_reset=args.reset_pointer)
+                if rec["run_id"] not in ids
+            ]
+            set_active_records(repo_path, remaining)
+
+    # Hook removal is decided per HOOK FILE, not per repository. The pointer is
+    # keyed on the repo toplevel while the hook lives under the git common dir,
+    # and in a linked worktree those differ -- so a survivor check keyed on the
+    # repo could not see a run registered against the same hook from another
+    # working tree, and deleted a live gate while reporting a clean release.
+    hooks = {}            # hook path -> repo toplevel that reaches it
+    for repo_path in targets:
+        hooks.setdefault(hook_target({"repo": str(repo_path)}), repo_path)
+    # Always consider the hook for the repository we were aimed at, even when
+    # nothing was cleared from its pointer. That is what cleans up the mirror
+    # state -- a hook left installed with no run registered against it -- and
+    # it makes still_active report a run registered from another working tree
+    # instead of silently doing nothing.
+    hooks.setdefault(hook_target({"repo": str(cwd_repo)}), cwd_repo)
+
+    all_ids, unreadable_pointers = _scan_active_run_ids()
+    still_active = {}
+    if unreadable_pointers:
+        # Cannot know who these register, so every hook in play stays. The
+        # pointers we did clear already un-gate their repositories; an
+        # installed hook with no records is inert, so keeping it costs
+        # nothing and disarming it could cost a live gate.
+        for hook_path in hooks:
+            still_active.setdefault(str(hook_path), []).append("<unreadable-pointer>")
+    for run_id in sorted(all_ids):
+        if run_id in run_ids:
+            continue
+        try:
+            man = load_manifest(run_id, touch=False)
+        except (Operational, TrustFailure):
+            # A run we cannot resolve might be registered against any of these
+            # hooks, so keep every one of them. Refusing to disarm on
+            # incomplete information is the safe direction.
+            for hook_path in hooks:
+                still_active.setdefault(str(hook_path), []).append(run_id)
+            continue
+        if not man.get("repo"):
+            continue
+        hook_path = hook_target({"repo": man["repo"]})
+        if hook_path in hooks:
+            still_active.setdefault(str(hook_path), []).append(run_id)
+
+    hook_removed = False
+    backup_restored = False
+    for hook_path in hooks:
+        if str(hook_path) in still_active:
+            continue
+        backup = hook_path.parent / "commit-msg.pre-ship-loop"
+        if hook_path.exists() and HOOK_MARKER in hook_path.read_text(
+            encoding="utf-8", errors="replace"
+        ):
+            hook_path.unlink()
+            hook_removed = True
+            if backup.exists():
+                backup.replace(hook_path)
+                os.chmod(hook_path, 0o755)
+                backup_restored = True
+
+    for run_id in run_ids:
+        mark_run_collectable(run_id)
+    prune_collectable_state()
+
+    return "RELEASED", {
+        "cleared_run_ids": run_ids,
+        "hook_removed": hook_removed,
+        "backup_restored": backup_restored,
+        "still_active": {k: sorted(set(v)) for k, v in still_active.items()},
+        "pointer_reset": sorted(set(pointer_reset)),
+    }
+
+
+def cmd_hook_check(args):
+    """Called by the commit-msg hook. Silent and exit 0 when no run is active."""
+    try:
+        repo = repo_toplevel(Path.cwd())
+    except Operational:
+        return 0
+    # TTL only. This is the one caller where reaping can only ever turn the
+    # gate off, so it must not honour the dead-pid accelerator -- see
+    # reap_stale_runs.
+    ids = reap_stale_runs(repo, allow_pid_reap=False)
+    if not ids:
+        return 0
+    if len(ids) > 1:
+        sys.stderr.write(
+            "plan-guard: %d active runs for this repository (%s); clear all but one "
+            "with: plan-guard.py release --run-id <id>\n"
+            "plan-guard: use release, not uninstall-hook: one hook file is shared by every "
+            "working tree of the repository, so "
+            "removing it would leave the remaining run active but "
+            "ungated, and release also works when a run's manifest is unreadable.\n"
+            % (len(ids), ", ".join(ids))
+        )
+        return 1
+    run_id = ids[0]
+    try:
+        # The run lock is taken before load_manifest's heartbeat takes the
+        # pointer lock, the same order every other command uses. No deadlock:
+        # a plan-guard command never runs `git commit` while holding a lock,
+        # so a hook can only wait on a command that is itself running to
+        # completion; past the wait limit the commit fails closed with BUSY.
+        with run_lock(run_id):
+            man = load_manifest(run_id)
+    except (Operational, TrustFailure) as exc:
+        sys.stderr.write("plan-guard: active run '%s' is unusable: %s\n" % (run_id, exc))
+        return 1
+
+    message = Path(args.msg_file).read_text(encoding="utf-8", errors="replace")
+    units = TRAILER_UNIT_RE.findall(message)
+    tokens = TRAILER_TOKEN_RE.findall(message)
+    if not units or not tokens:
+        sys.stderr.write(
+            "plan-guard: run '%s' is active, so this commit needs both trailers:\n"
+            "    Plan-Unit: <U-ID>\n    Ship-Token: <token>\n"
+            "Earn a token with a clean conformance verdict:\n"
+            "    plan-guard.py verdict --run-id %s --unit <U-ID> --file <json>\n"
+            "or record a deliberate exception:\n"
+            "    plan-guard.py override --run-id %s --unit <U-ID> --reason \"<why>\"\n"
+            % (run_id, run_id, run_id)
+        )
+        return 1
+    unit, token = units[-1], tokens[-1]
+    expected = man.get("unit_state", {}).get(unit, {}).get("commit_token")
+    if not expected:
+        sys.stderr.write(
+            "plan-guard: %s has no commit token in run '%s'; earn one with:\n"
+            "    plan-guard.py verdict --run-id %s --unit %s --file <json>\n"
+            % (unit, run_id, run_id, unit)
+        )
+        return 1
+    if token != expected:
+        sys.stderr.write(
+            "plan-guard: Ship-Token does not match the token issued for %s; read the "
+            "current one with:\n    plan-guard.py commit-token --run-id %s --unit %s\n"
+            % (unit, run_id, unit)
+        )
+        return 1
+    if staged_claim_refusal(man, unit, repo, run_id):
+        return 1
+    return 0
+
+
+# ------------------------------------------------------------------- plumbing
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(prog="plan-guard.py", description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("lock", help="hash and lock a plan for a run")
+    p.add_argument("--run-id", required=True)
+    p.add_argument("--plan", required=True)
+    p.add_argument("--repo")
+    p.set_defaults(func=cmd_lock)
+
+    p = sub.add_parser("packet", help="extract one unit's brief verbatim from the plan")
+    p.add_argument("--run-id", required=True)
+    p.add_argument("--unit", required=True)
+    p.add_argument("--attempt", type=int, default=1)
+    p.add_argument("--wave", action="store_true")
+    p.set_defaults(func=cmd_packet)
+
+    findings_help = (
+        "record one review round: FINDINGS_CLEAR, FINDINGS_NONBLOCKING or "
+        "FINDINGS_RECORDED, or refuse with LOOP_STOP (route design-review, then "
+        "escalate, then stop) or REPEATING (route new-builder). Optional finding "
+        "fields: flow (the user-visible flow or state machine), neighbor (true when "
+        "the previous repair broke the code next to it)"
+    )
+    p = sub.add_parser("findings", help=findings_help, description=findings_help)
+    p.add_argument("--run-id", required=True)
+    p.add_argument("--unit", required=True)
+    p.add_argument("--file", required=True)
+    p.add_argument("--sha", help="the commit reviewed, recorded with the round")
+    p.set_defaults(func=cmd_findings)
+
+    spawn_help = (
+        "register a review, repair, takeover or verify agent before it runs; prints "
+        "SPAWNED with the counts and the reviews left before the round cap, or refuses "
+        "with LOOP_STOPPED / REFUSED and the recovery"
+    )
+    p = sub.add_parser("spawn", help=spawn_help, description=spawn_help)
+    p.add_argument("--run-id", required=True)
+    p.add_argument("--unit", required=True)
+    p.add_argument("--role", required=True, choices=SPAWN_ROLES)
+    p.add_argument("--agent", help="the spawned agent's id")
+    p.add_argument("--step", type=int, help="the step the exceptional role was resolved at; required for a takeover")
+    p.add_argument("--note")
+    p.set_defaults(func=cmd_spawn)
+
+    design_help = (
+        "record the design review a LOOP_STOP (route design-review) asked for: the state "
+        "table the fix was written against; logs a decision and reopens the loop"
+    )
+    p = sub.add_parser("design-review", help=design_help, description=design_help)
+    p.add_argument("--run-id", required=True)
+    p.add_argument("--unit", required=True)
+    p.add_argument("--file", required=True, help="the state table")
+    p.add_argument("--reason", required=True)
+    p.set_defaults(func=cmd_design_review)
+
+    claim_help = (
+        "claim files for an open unit (CLAIMED, or CLAIM_CONFLICT naming the open unit "
+        "that holds one), or with --release drop one of its claims, logging --reason"
+    )
+    p = sub.add_parser("claim", help=claim_help, description=claim_help)
+    p.add_argument("--run-id", required=True)
+    p.add_argument("--unit", required=True)
+    p.add_argument("--file", required=True, action="append", help="repo-relative path; repeatable")
+    p.add_argument("--release", action="store_true")
+    p.add_argument("--reason", help="required with --release, and logged")
+    p.set_defaults(func=cmd_claim)
+
+    p = sub.add_parser("claims", help="list the claims held, and whether their unit is still open")
+    p.add_argument("--run-id", required=True)
+    p.add_argument("--unit")
+    p.set_defaults(func=cmd_claims)
+
+    p = sub.add_parser("rigor", help="record a unit's rigor (critical, normal, trivial) and log the reason as a decision")
+    p.add_argument("--run-id", required=True)
+    p.add_argument("--unit", required=True)
+    p.add_argument("--level", required=True, choices=RIGOR_LEVELS)
+    p.add_argument("--reason", help="why this rigor; required, and logged")
+    p.set_defaults(func=cmd_rigor)
+
+    p = sub.add_parser("quality", help="record quality rounds (one per leg) for a unit's SHA; QUALITY_CLEAR/SKIPPED/FINDINGS, REPEATING, ESCALATE past MAX_QUALITY_ROUNDS")
+    p.add_argument("--run-id", required=True)
+    p.add_argument("--unit", required=True)
+    p.add_argument("--sha", required=True, help="the candidate SHA the legs measured")
+    p.add_argument("--file", required=True)
+    p.set_defaults(func=cmd_quality)
+
+    p = sub.add_parser("release-flight", help="abandon an in-flight unit so another may be briefed")
+    p.add_argument("--run-id", required=True)
+    p.add_argument("--unit", required=True)
+    p.set_defaults(func=cmd_release_flight)
+
+    p = sub.add_parser("relock", help="record a deliberate mid-run plan change")
+    p.add_argument("--run-id", required=True)
+    p.add_argument("--acknowledge", required=True)
+    p.set_defaults(func=cmd_relock)
+
+    p = sub.add_parser("result", help="validate a worker's implementation result")
+    p.add_argument("--run-id", required=True)
+    p.add_argument("--unit", required=True)
+    p.add_argument("--file", required=True)
+    p.set_defaults(func=cmd_result)
+
+    p = sub.add_parser("verdict", help="validate a conformance verdict and mint a token")
+    p.add_argument("--run-id", required=True)
+    p.add_argument("--unit", required=True)
+    p.add_argument("--file", required=True)
+    p.set_defaults(func=cmd_verdict)
+
+    p = sub.add_parser("commit-token", help="print the token issued for a unit")
+    p.add_argument("--run-id", required=True)
+    p.add_argument("--unit", required=True)
+    p.set_defaults(func=cmd_commit_token)
+
+    p = sub.add_parser("override", help="mint a token without a verdict, logging why")
+    p.add_argument("--run-id", required=True)
+    p.add_argument("--unit", required=True)
+    p.add_argument("--reason", required=True)
+    p.set_defaults(func=cmd_override)
+
+    p = sub.add_parser(
+        "allow-dependency", help="unblock one unit's dependency gate, logging why"
+    )
+    p.add_argument("--run-id", required=True)
+    p.add_argument("--unit", required=True)
+    p.add_argument("--reason", required=True)
+    p.set_defaults(func=cmd_allow_dependency)
+
+    p = sub.add_parser("log", help="append to / verify / render the decision log")
+    p.add_argument("--run-id", required=True)
+    p.add_argument("--kind")
+    p.add_argument("--text")
+    p.add_argument("--unit")
+    p.add_argument("--because")
+    p.add_argument("--verify", action="store_true")
+    p.add_argument("--render", action="store_true")
+    p.set_defaults(func=cmd_log)
+
+    p = sub.add_parser("audit", help="mechanical plan-vs-git drift report")
+    p.add_argument("--run-id", required=True)
+    p.set_defaults(func=cmd_audit)
+
+    p = sub.add_parser(
+        "check-citations", help="assert every CE path the skills cite resolves at the pin"
+    )
+    p.add_argument("--skills", required=True, help="directory holding <skill>/SKILL.md")
+    p.add_argument("--ce-root", help="directory holding the synced ce-* trees")
+    p.set_defaults(func=cmd_check_citations)
+
+    p = sub.add_parser(
+        "check-workflow", help="assert a CI workflow is read-only and ships nothing outward"
+    )
+    p.add_argument("--file", required=True)
+    p.set_defaults(func=cmd_check_workflow)
+
+    p = sub.add_parser("status", help="dump run state")
+    p.add_argument("--run-id", required=True)
+    p.add_argument("--unit")
+    p.add_argument(
+        "--order",
+        action="store_true",
+        help="the uncommitted units by fan-out (dependents, transitive), most first, with "
+        "state, waits_on, since, spawn counts, and alerts for idle top units "
+        "(IDLE_ALERT_MINUTES; PLAN_GUARD_NOW fixes the clock)",
+    )
+    p.set_defaults(func=cmd_status)
+
+    p = sub.add_parser("install-hook", help="install the commit-msg gate")
+    p.add_argument("--run-id", required=True)
+    p.add_argument("--force", action="store_true")
+    p.set_defaults(func=cmd_install_hook)
+
+    p = sub.add_parser("uninstall-hook", help="remove the commit-msg gate")
+    p.add_argument("--run-id", required=True)
+    p.set_defaults(func=cmd_uninstall_hook)
+
+    p = sub.add_parser(
+        "release", help="clear a run's lock and hook, without needing its manifest"
+    )
+    p.add_argument("--run-id")
+    p.add_argument("--all", action="store_true")
+    p.add_argument("--repo")
+    p.add_argument(
+        "--reset-pointer",
+        action="store_true",
+        help="delete an unreadable active-runs pointer, discarding EVERY run it registers",
+    )
+    p.set_defaults(func=cmd_release)
+
+    p = sub.add_parser("hook-check", help="internal: called by the commit-msg hook")
+    p.add_argument("--msg-file", required=True)
+    p.set_defaults(func=cmd_hook_check)
+
+    return parser
+
+
+def main(argv) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        run_id = getattr(args, "run_id", None)
+        locked = (
+            run_id
+            and RUN_ID_RE.match(run_id)
+            and args.command not in UNLOCKED_COMMANDS
+        )
+        with run_lock(run_id, create=args.command == "lock") if locked else contextlib.nullcontext():
+            outcome = args.func(args)
+    except Operational as exc:
+        print(exc.word)
+        if exc.detail is not None:
+            print(canonical(exc.detail))
+        sys.stderr.write("plan-guard: %s\n" % exc)
+        return 1
+    except TrustFailure as exc:
+        print("UNREADABLE")
+        sys.stderr.write("plan-guard: %s\n" % exc)
+        return 4
+    if isinstance(outcome, int):
+        return outcome
+    word, body = outcome[0], outcome[1]
+    print(word)
+    print(canonical(body))
+    if len(outcome) > 2 and outcome[2]:
+        print(outcome[2], end="" if str(outcome[2]).endswith("\n") else "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

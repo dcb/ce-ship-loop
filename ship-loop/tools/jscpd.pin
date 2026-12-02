@@ -1,0 +1,8 @@
+# jscpd.pin - the jscpd binary the duplication leg runs, read by scripts/jscpd-sync.py.
+#
+# One line per platform: <platform>=<sha256 of the npm platform package tarball>.
+# The tarball is https://registry.npmjs.org/jscpd-<platform>/-/jscpd-<platform>-<VERSION>.tgz
+# Adding a platform is adding a line.
+VERSION=5.4.3
+darwin-arm64=6be14439b713b1ec231d6378ebfb4e0d44ee49f92d9d28dc91a5d01d03f98118
+linux-x64-gnu=d1848a5cea3695272911239398bf7a2986d171272c67e806db9d3e60e55c9565

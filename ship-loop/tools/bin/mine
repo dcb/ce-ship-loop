@@ -1,0 +1,152 @@
+#!/usr/bin/env bash
+# mine - measure a round of agent transcripts and propose tools.
+#
+# Usage:
+#   mine [--since ISO8601] [--out DIR] [--min-agents N] [--min-minutes M]
+#        [--top K] [--compare DIR] PATH...
+#   PATH is a directory (searched recursively for *.jsonl) or a transcript file.
+#   --out         default ./mine-<UTC date-time>
+#   --min-agents  default MINE_MIN_AGENTS or 5
+#   --min-minutes default MINE_MIN_MINUTES or 30
+#   --top         rows per table in report.md, default 25
+#   --since       ignore events before this time
+#   --compare DIR an earlier --out: patterns.tsv gets the previous calls per
+#                 agent and the change in %, so a pattern turned into a tool
+#                 shows a fall.
+# Input: Claude Code agent transcripts, one JSONL file per agent (events with
+# `timestamp`; assistant tool_use blocks; user tool_result blocks).
+# Output in --out: calls.tsv, patterns.tsv, sequences.tsv, refusals.tsv,
+# agents.tsv, rereads.tsv, totals.tsv and report.md (with a Proposals section).
+# Quoted strings, paths, ids, numbers and values of credential-like flags are
+# normalized away, so no output holds the text of a command's strings.
+# Configuration: MINE_MIN_AGENTS, MINE_MIN_MINUTES, MINE_REFUSAL_RE (default
+# (?i)hook|blocked|denied|not allowed|refus), MINE_TIMEOUT_RE (default
+# (?i)timed out|timeout|exceeded.*limit). Each file is read in one streaming
+# jq pass; nothing is held in memory across files.
+
+export LC_ALL=C
+here=$(dirname "$(readlink -f "$0")")
+. "$here/_conf.sh"
+
+since=0; out=; min_agents="${MINE_MIN_AGENTS:-5}"; min_minutes="${MINE_MIN_MINUTES:-30}"; top=25; compare=
+paths=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h|--help) usage_exit "$0" ;;
+    --since) [ $# -ge 2 ] || usage_exit "$0"; since=$(date -u -d "$2" +%s 2>/dev/null) || { echo "mine: bad time: $2" >&2; exit 64; }; shift 2 ;;
+    --out) [ $# -ge 2 ] || usage_exit "$0"; out="$2"; shift 2 ;;
+    --min-agents) [ $# -ge 2 ] || usage_exit "$0"; min_agents="$2"; shift 2 ;;
+    --min-minutes) [ $# -ge 2 ] || usage_exit "$0"; min_minutes="$2"; shift 2 ;;
+    --top) [ $# -ge 2 ] || usage_exit "$0"; top="$2"; shift 2 ;;
+    --compare) [ $# -ge 2 ] || usage_exit "$0"; compare="$2"; shift 2 ;;
+    -*) usage_exit "$0" ;;
+    *) paths+=("$1"); shift ;;
+  esac
+done
+[ "${#paths[@]}" -ge 1 ] || usage_exit "$0"
+[[ "$min_agents" =~ ^[0-9]+$ ]] && [[ "$min_minutes" =~ ^[0-9]+$ ]] && [[ "$top" =~ ^[0-9]+$ ]] || usage_exit "$0"
+if [ -n "$compare" ] && [ ! -f "$compare/patterns.tsv" ]; then echo "mine: $compare/patterns.tsv not found" >&2; exit 64; fi
+refusal_re="${MINE_REFUSAL_RE:-(?i)hook|blocked|denied|not allowed|refus}"
+timeout_re="${MINE_TIMEOUT_RE:-(?i)timed out|timeout|exceeded.*limit}"
+[ -n "$out" ] || out="./mine-$(date -u +%Y%m%dT%H%M%SZ)"
+mkdir -p "$out" || exit 1
+
+list=$(mktemp); trap 'rm -f "$list"' EXIT
+for p in "${paths[@]}"; do
+  if [ -d "$p" ]; then find -L "$p" -type f -name '*.jsonl' -print; elif [ -f "$p" ]; then printf '%s\n' "$p"; else echo "mine: not found: $p" >&2; fi
+done | sort > "$list"
+nfiles=$(wc -l < "$list")
+[ "$nfiles" -gt 0 ] || { echo "mine: no transcripts found" >&2; exit 1; }
+
+printf 'agent\tcalls\tfailures\trefusals\ttokens\twall_seconds\tidle_gaps\tidle_minutes\n' > "$out/agents.tsv"
+printf 'agent\tid\ttool\tpattern\thead\tstart\tend\terror\trefusal\ttimeout\tfile\toffset\tlimit\ttokens\tcontext\trefusal_message\tpolled_file\n' > "$out/calls.tsv"
+while IFS= read -r f; do
+  a=$(basename "$f" .jsonl)
+  jq -n -R -r --arg agent "$a" --argjson since "$since" --arg refusal_re "$refusal_re" --arg timeout_re "$timeout_re" \
+    -f "$here/_mine.jq" "$f" 2>/dev/null
+done < "$list" | awk -v agents="$out/agents.tsv" -v calls="$out/calls.tsv" -f "$here/_mine_norm.awk" -f "$here/_mine_split.awk"
+
+nagents=$(( $(wc -l < "$out/agents.tsv") - 1 ))
+median=$(awk -F'\t' 'NR>1 && $15 != "" {print $15}' "$out/calls.tsv" | sort -n | awk '{a[NR]=$1} END{print (NR ? a[int((NR+1)/2)] : 0)}')
+
+# one pass over the calls: patterns, sequences, refusals, waits, timeouts, re-reads
+awk -F'\t' -v OFS='\t' -v out="$out" -v nagents="$nagents" '
+function dur(s, e) { return (e >= s) ? e - s : 0 }
+NR == 1 { next }
+{
+  ag = $1; tool = $3; pat = $4; d = dur($6, $7); calls++
+  if (ag != lastag) { n = 0; lastag = ag }
+  pc[pat]++; pm[pat] += d; pf[pat] += $8; ptool[pat] = tool
+  if (!((pat, ag) in pa)) { pa[pat, ag] = 1; pag[pat]++ }
+  fails += $8
+  if ($9 == 1) {
+    refs++; m = $16; rc[m]++
+    if (!((m, ag) in ra)) { ra[m, ag] = 1; rag[m]++ }
+  }
+  if ($10 == 1) { tmo++; tmom += d; if (!(ag in ta)) { ta[ag] = 1; tmoa++ } }
+  if (tool == "Bash" && pat ~ /(^| \| )sleep( |$)/) {
+    waits++; waitm += d; if (!(ag in wa)) { wa[ag] = 1; waita++ }
+  }
+  if ($17 != "") { k = ag SUBSEP $17; wk[k]++; wd[k] += d }
+  if (tool == "Read") {
+    k = ag SUBSEP $11 SUBSEP $12 SUBSEP $13; rr[k]++; rrfile[k] = $11; rragent[k] = ag
+  }
+  if (tool == "Bash" && pat != "") {
+    n++; bp[n] = pat; bd[n] = d
+    for (len = 2; len <= 4 && len <= n; len++) {
+      key = bp[n]; sd = bd[n]
+      for (j = 1; j < len; j++) { key = bp[n - j] " >> " key; sd += bd[n - j] }
+      sc[key]++; sm[key] += sd; sl[key] = len
+      if (!((key, ag) in sa)) { sa[key, ag] = 1; sag[key]++ }
+    }
+  }
+}
+END {
+  pf_ = out "/patterns.raw"
+  for (p in pc) printf "%s\t%s\t%d\t%d\t%.3f\t%.1f\t%d\n", p, ptool[p], pag[p], pc[p], (nagents ? pc[p] / nagents : 0), pm[p] / 60, pf[p] > pf_
+  sf = out "/sequences.raw"
+  for (k in sc) if (sc[k] >= 2) printf "%s\t%d\t%d\t%d\t%.1f\n", k, sl[k], sag[k], sc[k], sm[k] / 60 > sf
+  rf = out "/refusals.raw"
+  for (m in rc) printf "%s\t%d\t%d\n", m, rag[m], rc[m] > rf
+  # repeated polling of one file: 3 or more cat/tail of the same file by one agent
+  for (k in wk) if (wk[k] >= 3) { split(k, q, SUBSEP); pollf++; pollc += wk[k]; pollm += wd[k]; if (!(q[1] in pla)) { pla[q[1]] = 1; polla++ } }
+  for (k in rr) if (rr[k] >= 2) {
+    extra += rr[k] - 1; if (!(rragent[k] in rra)) { rra[rragent[k]] = 1; rraa++ }
+    rf2[rrfile[k]] += rr[k] - 1; if (!((rrfile[k], rragent[k]) in rfa)) { rfa[rrfile[k], rragent[k]] = 1; rfag[rrfile[k]]++ }
+  }
+  rrf = out "/rereads.raw"
+  for (f in rf2) printf "%s\t%d\t%d\n", f, rf2[f], rfag[f] > rrf
+  tf = out "/totals.tsv"
+  print "agents", nagents > tf; print "calls", calls + 0 > tf; print "failures", fails + 0 > tf; print "refusals", refs + 0 > tf
+  print "sleep_calls", waits + 0 > tf; print "sleep_agents", waita + 0 > tf; print "sleep_minutes", sprintf("%.1f", waitm / 60) > tf
+  print "poll_files", pollf + 0 > tf; print "poll_calls", pollc + 0 > tf; print "poll_agents", polla + 0 > tf; print "poll_minutes", sprintf("%.1f", pollm / 60) > tf
+  print "timeout_calls", tmo + 0 > tf; print "timeout_agents", tmoa + 0 > tf; print "timeout_minutes", sprintf("%.1f", tmom / 60) > tf
+  print "reread_extra", extra + 0 > tf; print "reread_agents", rraa + 0 > tf
+}' "$out/calls.tsv"
+for f in patterns sequences refusals rereads; do [ -f "$out/$f.raw" ] || : > "$out/$f.raw"; done
+
+awk -F'\t' 'NR>1{t+=$5; w+=$6; g+=$7; gm+=$8} END{printf "tokens\t%d\nwall_hours\t%.1f\nidle_gaps\t%d\nidle_minutes\t%d\n", t, w/3600, g, gm}' "$out/agents.tsv" >> "$out/totals.tsv"
+echo "median_context_tokens	$median" >> "$out/totals.tsv"
+
+# patterns.tsv, with the comparison columns when --compare is given
+if [ -n "$compare" ]; then
+  printf 'pattern\ttool\tagents\tcalls\tcalls_per_agent\tminutes\tfailures\tprev_calls_per_agent\tchange_pct\n' > "$out/patterns.tsv"
+  prevn=$(( $(wc -l < "$compare/agents.tsv" 2>/dev/null || echo 1) - 1 ))
+  awk -F'\t' -v OFS='\t' -v prevn="$prevn" -v prevfile="$compare/patterns.tsv" '
+    BEGIN { while ((getline line < prevfile) > 0) { split(line, c, "\t"); if (c[1] != "pattern") { prev[c[1]] = c[4]; ptl[c[1]] = c[2] } } }
+    function pct(cur, pv) { if (pv == 0) return (cur > 0 ? "new" : "0"); return sprintf("%.0f", (cur - pv) / pv * 100) }
+    { seen[$1] = 1; pv = (prevn > 0 && ($1 in prev)) ? prev[$1] / prevn : 0; print $0, sprintf("%.3f", pv), pct($5, pv) }
+    END { for (p in prev) if (!(p in seen)) { pv = prevn > 0 ? prev[p] / prevn : 0; print p, ptl[p], 0, 0, "0.000", "0.0", 0, sprintf("%.3f", pv), "-100" } }' "$out/patterns.raw" \
+    | sort -t"$(printf '\t')" -k4,4nr -k1,1 >> "$out/patterns.tsv"
+else
+  printf 'pattern\ttool\tagents\tcalls\tcalls_per_agent\tminutes\tfailures\n' > "$out/patterns.tsv"
+  sort -t"$(printf '\t')" -k4,4nr -k1,1 "$out/patterns.raw" >> "$out/patterns.tsv"
+fi
+{ printf 'sequence\tsteps\tagents\tcalls\tminutes\n'; sort -t$'\t' -k4,4nr -k1,1 "$out/sequences.raw"; } > "$out/sequences.tsv"
+{ printf 'message\tagents\tcalls\n'; sort -t$'\t' -k2,2nr -k3,3nr "$out/refusals.raw"; } > "$out/refusals.tsv"
+{ printf 'file\textra_reads\tagents\n'; sort -t$'\t' -k2,2nr "$out/rereads.raw"; } > "$out/rereads.tsv"
+rm -f "$out"/*.raw
+
+source_report() { . "$here/_mine_report.sh"; }
+source_report
+echo "mine: $nfiles transcripts, $nagents agents; report: $out/report.md" >&2

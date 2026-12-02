@@ -1,0 +1,1502 @@
+#!/usr/bin/env python3
+"""quality-run: run the quality tools on one unit's changed code and print
+normalized JSON. The runner applies no thresholds; plan-guard does.
+
+    quality-run.py mutation --repo <worktree> --unit <U> --plan <plan.md> [options]
+    quality-run.py dry      --repo <worktree> --unit <U> --plan <plan.md> [--threshold F] [options]
+    quality-run.py crap     --repo <worktree> --unit <U> --plan <plan.md> [options]
+    quality-run.py removal  --repo <worktree> --unit <U> --plan <plan.md>
+                            --baseline <mutation leg> --candidate <test id> [...]
+
+Output follows plan-guard.py: the status WORD on line 1 (RAN, PARTIAL, SKIPPED,
+ERROR), one line of JSON on line 2. For RAN, PARTIAL and SKIPPED the JSON is a
+quality-file leg for `plan-guard.py quality` (kind, status, reason, findings,
+data). ERROR prints {"error": ...} and exits 1. Removal prints {"kind": "removal",
+"status", "removable", "kept", "unreached"}: it is read by the Lead, not by `quality`.
+
+Cores. A run uses `allowed_cores() // parallel jobs` mutation workers: allowed_cores is
+the CPU affinity mask, capped by the cgroup v2 quota and by the CPU_BUDGET key of
+.plan-guard.conf. The job count is --width, else PARALLEL_JOBS, else MAX_PARALLEL_UNITS.
+When the runner itself is started with SHIP_CPU_WIDTH=W in its environment (as `cpu run
+--width W` does), the workers are min(W, allowed_cores) and the other width sources are
+ignored. Every tool the runner starts gets SHIP_CPU_WIDTH=<workers> and SHIP_INNER_WORKERS=1:
+the project's own test command, run once per mutation worker, is expected to read
+SHIP_INNER_WORKERS and use that many test workers, so the levels do not multiply.
+
+Mutation adapters. Files mutator has no language for may be claimed by a module in
+mutation_adapters/ (NAME, language_of, is_test, problem(tools, repo), command(repo, files,
+changed_lines, workers, budget_seconds, out_dir, test_command), read_report(out_dir, repo)
+-> {"killed": int, "survived": [site], "uncovered": [site]}, a site being
+{"file", "line", "description"}). Test-only knobs: QUALITY_RUN_FAKE_CORES,
+QUALITY_RUN_CPU_MAX_FILE, QUALITY_RUN_MUTATION_ADAPTERS (one more adapter folder).
+
+Python 3.9, standard library only.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import importlib.util
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import uuid
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+TOOLS_SUFFIX = ".ship-loop-tools"
+ARTIFACT_NAMES = (".metrics", "target", "coverage", ".coverage", "__pycache__", ".pytest_cache")
+NEVER_WALK = {".git", "node_modules", ".venv", "venv"}
+STOP_DEADLINE_SECONDS = 20
+STOP_GRACE_SECONDS = 5
+TOKEN_ENV = "QUALITY_RUN_TOKEN"
+RESULT_RE = re.compile(r"^(KILLED|SURVIVED|UNCOVERED)\s+(\S+):(\d+)\s+(.*?)\s*$")
+SCAN_RE = re.compile(r"^\s+(\S+):(\d+)\s+(.*?)(\s+uncovered)?\s+\[[^\]]*\]\s*$")
+
+
+class Stop(Exception):
+    def __init__(self, word: str, message: str):
+        super().__init__(message)
+        self.word, self.message = word, message
+
+
+def load_plan_guard():
+    path = HERE / "plan-guard.py"
+    spec = importlib.util.spec_from_file_location("plan_guard_for_quality_run", str(path))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def emit(word: str, doc: dict, code: int = 0) -> int:
+    print(word)
+    print(json.dumps(doc, sort_keys=True))
+    return code
+
+
+def leg(status: str, reason, data=None, **extra) -> dict:
+    out = {"kind": "mutation", "status": status, "reason": reason, "findings": []}
+    if data is not None:
+        out["data"] = data
+    out.update(extra)
+    return out
+
+
+def tools_dir(explicit) -> Path:
+    """The tools-sync location: a sibling of SKILL_ROOT (scripts/tools-sync.sh)."""
+    if explicit:
+        return Path(explicit)
+    env = os.environ.get("QUALITY_TOOLS_DIR")
+    if env:
+        return Path(env)
+    root = os.environ.get("SKILL_ROOT")
+    if root is None:
+        root = str(HERE.parents[1])
+    elif not root:
+        raise Stop("ERROR", "SKILL_ROOT is set but empty; refusing to guess the tools location")
+    root = os.path.realpath(root) if os.path.isdir(root) else os.path.normpath(root)
+    root = root.rstrip("/") or "/"
+    return Path(root + TOOLS_SUFFIX)
+
+
+def run_git(repo: Path, *args: str) -> str:
+    proc = subprocess.run(["git", "-C", str(repo)] + list(args), capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise Stop("ERROR", "git %s failed: %s" % (" ".join(args), proc.stderr.strip()))
+    return proc.stdout
+
+
+def base_ref(repo: Path, args) -> str:
+    if args.base:
+        return args.base
+    if args.run_head:
+        return run_git(repo, "merge-base", "HEAD", args.run_head).strip()
+    return "HEAD"
+
+
+def changed_paths(repo: Path, base: str) -> list:
+    tracked = run_git(repo, "diff", "--name-only", "-z", "--diff-filter=ACMR", base).split("\0")
+    untracked = run_git(repo, "ls-files", "-z", "--others", "--exclude-standard").split("\0")
+    return sorted({p for p in tracked + untracked if p})
+
+
+REGISTRY_SCRIPT = r"""
+import json, sys
+from pathlib import Path
+import crapper.discover as discover
+import crapper.runners as runners
+
+request = json.load(sys.stdin)
+root = Path(request["root"]).resolve()
+skip = set(discover.SKIP_DIRS) | set(discover.TEST_DIRS)
+files, selected = [], []
+for rel in request["paths"]:
+    language = discover.language_of(Path(rel))
+    test = discover.is_test_file(Path(rel)) or not skip.isdisjoint(Path(rel).parts)
+    files.append({"path": rel, "language": language, "test": test})
+    if language and not test:
+        selected.append(root / rel)
+packages = []
+def add(language, directory, **extra):
+    entry = {"language": language, "dir": str(directory)}
+    entry.update(extra)
+    packages.append(entry)
+by_language = {}
+for path in selected:
+    by_language.setdefault(discover.language_of(path), []).append(path)
+for directory in runners.python_roots(root, by_language.get("python", [])):
+    add("python", directory, py=runners._python_executable(directory), pytest=bool(runners.uses_pytest(directory)))
+ts = by_language.get("typescript", [])
+found = set(runners.typescript_packages(root, ts))
+for path in ts:
+    if runners._nearest(path, "package.json", root) is None:
+        add("typescript", path.parent, problem="no package.json above %s" % path.relative_to(root).as_posix())
+for directory in sorted(found):
+    try:
+        command = runners.typescript_command(directory, ts, directory / "report")
+    except runners.PackageJsonError as exc:
+        add("typescript", directory, problem=str(exc))
+        continue
+    if command is None:
+        add("typescript", directory, problem="no package.json test or coverage script")
+        continue
+    add("typescript", directory, c8=command[:2] == ["npx", "--yes"], vitest=bool(runners._needs_vitest_provider(command)))
+for suffix, marker, language in ((".rs", "Cargo.toml", "rust"), (".go", "go.mod", "go"), (".java", "pom.xml", "java")):
+    members = [p for p in selected if p.suffix == suffix]
+    modules = {str(m) for m in runners._modules_with(members, suffix, marker, root)}
+    for path in members:
+        if runners._nearest(path, marker, root) is None:
+            add(language, path.parent, problem="no %s above %s" % (marker, path.relative_to(root).as_posix()))
+    for module in sorted(modules):
+        add(language, module)
+if by_language.get("clojure"):
+    add("clojure", root)
+print(json.dumps({"files": files, "packages": packages, "skip_dirs": sorted(discover.SKIP_DIRS)}))
+"""
+
+
+def query_tool(tools: Path, repo: Path, paths: list) -> dict:
+    """Ask the pinned tool which files it mutates and which packages its coverage step would use."""
+    python = tools / "venv" / "bin" / "python"
+    proc = subprocess.run(
+        [str(python), "-c", REGISTRY_SCRIPT], input=json.dumps({"root": str(repo), "paths": paths}),
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, cwd=str(repo),
+    )
+    if proc.returncode != 0:
+        raise Stop("ERROR", "could not query the pinned tool's language registry: %s" % proc.stderr.strip()[-300:])
+    return json.loads(proc.stdout)
+
+
+def declared_changes(pg, repo: Path, args) -> list:
+    parsed = pg.parse_plan(Path(args.plan).read_text(encoding="utf-8"))
+    unit = parsed["units"].get(args.unit)
+    if unit is None:
+        raise Stop("ERROR", "%s is not a unit in %s" % (args.unit, args.plan))
+    return [p for p in changed_paths(repo, base_ref(repo, args)) if pg._covered_by_declared(p, unit["files"])]
+
+
+def tool_path(repo: Path):
+    venv_bin = repo / ".venv" / "bin"
+    return (str(venv_bin) + os.pathsep if venv_bin.is_dir() else "") + os.environ.get("PATH", "")
+
+
+def _check(command: list, cwd: str, env: dict) -> bool:
+    try:
+        return subprocess.run(
+            command, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        ).returncode == 0
+    except OSError:
+        return False
+
+
+def coverage_problems(repo: Path, packages: list, env: dict) -> list:
+    """For every package the pinned tool would cover, name the tooling it
+    would otherwise install or fetch. Installs nothing."""
+    problems, path = [], env["PATH"]
+
+    def where(entry):
+        return os.path.relpath(entry["dir"], str(repo)) or "."
+
+    for entry in packages:
+        language, label = entry["language"], "%s package %s" % (entry["language"], where(entry))
+        if entry.get("problem"):
+            problems.append("%s: %s" % (label, entry["problem"]))
+        elif language == "python":
+            py = entry["py"]
+            for module in ["coverage"] + (["pytest"] if entry["pytest"] else []):
+                if not _check([py, "-c", "import " + module], entry["dir"], env):
+                    problems.append("%s: %s is not importable by %s" % (label, module, py))
+        elif language == "typescript":
+            modules = Path(entry["dir"]) / "node_modules"
+            if entry.get("vitest") and not (modules / "@vitest" / "coverage-v8").is_dir():
+                problems.append("%s: @vitest/coverage-v8 is not in node_modules" % label)
+            if entry.get("c8") and not (modules / ".bin" / "c8").exists():
+                problems.append("%s: c8 is not in node_modules (npx would fetch it)" % label)
+        elif language == "rust":
+            if not (shutil.which("cargo-llvm-cov", path=path) or shutil.which("cargo-tarpaulin", path=path)):
+                problems.append("%s: cargo-llvm-cov or cargo-tarpaulin must be on PATH" % label)
+        elif language == "go":
+            if not shutil.which("go", path=path):
+                problems.append("%s: go is not on PATH" % label)
+        elif language == "java":
+            plugin = Path(os.path.expanduser("~")) / ".m2" / "repository" / "org" / "jacoco" / "jacoco-maven-plugin"
+            if not shutil.which("mvn", path=path):
+                problems.append("%s: mvn is not on PATH" % label)
+            elif not (plugin / "0.8.12").is_dir():
+                problems.append("%s: jacoco-maven-plugin 0.8.12 is not in ~/.m2 (mvn would download it)" % label)
+        elif language == "clojure":
+            deps = Path(entry["dir"]) / "deps.edn"
+            text = deps.read_text(encoding="utf-8", errors="replace") if deps.is_file() else ""
+            if not shutil.which("clj", path=path):
+                problems.append("%s: clj is not on PATH" % label)
+            elif ":cov" not in text:
+                problems.append("%s: no :cov alias in deps.edn" % label)
+    return problems
+
+
+def is_artifact(name: str) -> bool:
+    return name in ARTIFACT_NAMES or name.startswith(".coverage.")
+
+
+def artifact_paths(repo: Path, skip_dirs) -> set:
+    """Every artifact-named path in the worktree, at any depth, and every path inside an
+    artifact directory, so what a run adds to an existing one shows in the difference. The
+    other skipped directories are not walked."""
+    skip = (set(skip_dirs) | NEVER_WALK) - set(ARTIFACT_NAMES)
+    found = set()
+    for dirpath, dirnames, filenames in os.walk(str(repo)):
+        inside = any(is_artifact(part) for part in os.path.relpath(dirpath, str(repo)).split(os.sep))
+        keep = []
+        for name in dirnames:
+            if inside or is_artifact(name):
+                found.add(os.path.join(dirpath, name))
+            if inside or name not in skip:
+                keep.append(name)
+        dirnames[:] = keep
+        found.update(os.path.join(dirpath, n) for n in filenames if inside or is_artifact(n))
+    return found
+
+
+def remove_new_artifacts(repo: Path, skip_dirs, before: set) -> None:
+    for path in sorted(artifact_paths(repo, skip_dirs) - before):
+        if os.path.isdir(path) and not os.path.islink(path):
+            shutil.rmtree(path, ignore_errors=True)
+        elif os.path.lexists(path):
+            os.unlink(path)
+
+
+def state_dir(repo: Path, unit: str) -> Path:
+    gitdir = run_git(repo, "rev-parse", "--absolute-git-dir").strip()
+    return Path(gitdir) / "quality-run" / unit
+
+
+def restore_from(state: Path, repo: Path) -> list:
+    """Put back every file whose bytes differ from its pre-run copy."""
+    index = state / "index.json"
+    if not index.exists():
+        return []
+    restored = []
+    for rel in json.loads(index.read_text(encoding="utf-8")):
+        copy, target = state / "copies" / rel, repo / rel
+        if not copy.exists():
+            continue
+        if not target.exists() or target.read_bytes() != copy.read_bytes():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(str(copy), str(target))
+            restored.append(rel)
+    return restored
+
+
+def save_copies(state: Path, repo: Path, files: list) -> None:
+    shutil.rmtree(str(state), ignore_errors=True)
+    for rel in files:
+        dest = state / "copies" / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(str(repo / rel), str(dest))
+    (state / "index.json").write_text(json.dumps(files), encoding="utf-8")
+
+
+def tracked_snapshot(repo: Path, extra=()) -> dict:
+    """Content hash of every tracked path that differs from HEAD, so a rewrite of
+    an already-modified file still shows."""
+    names = set(p for p in run_git(repo, "diff", "--name-only", "-z", "HEAD").split("\0") if p) | set(extra)
+    snap = {}
+    for rel in names:
+        path = repo / rel
+        snap[rel] = hashlib.sha1(path.read_bytes()).hexdigest() if path.is_file() else None
+    return snap
+
+
+def cgroup_cores():
+    """The cgroup v2 CPU quota in whole cores (rounded down, at least 1), or None when there is none."""
+    path = os.environ.get("QUALITY_RUN_CPU_MAX_FILE", "/sys/fs/cgroup/cpu.max")  # the variable is test-only
+    try:
+        quota, period = Path(path).read_text(encoding="utf-8").split()[:2]
+        return max(1, int(quota) // int(period)) if quota != "max" else None
+    except (OSError, ValueError, ZeroDivisionError):
+        return None
+
+
+def allowed_cores(pg, repo: Path) -> int:
+    """The cores this run may really use: the CPU affinity mask, capped by the cgroup quota
+    and by the CPU_BUDGET key. QUALITY_RUN_FAKE_CORES replaces the affinity and the cgroup
+    reading; it is for the selftest only."""
+    fake = os.environ.get("QUALITY_RUN_FAKE_CORES")
+    if fake:
+        cores = max(1, int(fake))
+    else:
+        try:
+            cores = len(os.sched_getaffinity(0))
+        except (AttributeError, OSError):
+            cores = os.cpu_count() or 1
+        quota = cgroup_cores()
+        if quota is not None:
+            cores = min(cores, quota)
+    budget = pg.positive_int_conf(repo, "CPU_BUDGET", None)[0]
+    return max(1, min(cores, budget) if budget else cores)
+
+
+def width_plan(pg, repo: Path, args) -> dict:
+    """How many mutation workers one run gets, and why. A `cpu run --width W` wrapper
+    exports SHIP_CPU_WIDTH=W: that is the share this job was given, and --width and
+    PARALLEL_JOBS are then ignored."""
+    cores = allowed_cores(pg, repo)
+    token = os.environ.get("SHIP_CPU_WIDTH", "")
+    if token.isdigit() and int(token) >= 1:
+        return {"allowed_cores": cores, "workers": max(1, min(int(token), cores)), "width_source": "cpu-token"}
+    if args.width:
+        jobs, source = args.width, "width"
+    else:
+        jobs = pg.positive_int_conf(repo, "PARALLEL_JOBS", None)[0]
+        source = "conf"
+        if not jobs:
+            jobs, source = pg.max_parallel_units(repo)[0], "units"
+    return {"allowed_cores": cores, "workers": max(1, cores // max(1, jobs)), "width_source": source}
+
+
+def mutator_width(pg, repo: Path, args) -> int:
+    return width_plan(pg, repo, args)["workers"]
+
+
+def inner_env(env: dict, workers: int) -> dict:
+    """The environment of every tool the runner starts: one worker for the project's own
+    test command inside each mutation worker."""
+    return dict(env, SHIP_INNER_WORKERS="1", SHIP_CPU_WIDTH=str(workers))
+
+
+class WorkloadStuck(Stop):
+    pass
+
+
+def _ps(*args: str) -> list:
+    proc = subprocess.run(["ps"] + list(args), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True, errors="replace")
+    return proc.stdout.splitlines()
+
+
+def _descendants(root_pid: int) -> set:
+    children = {}
+    for line in _ps("-A", "-o", "pid=,ppid="):
+        fields = line.split()
+        if len(fields) == 2 and all(f.isdigit() for f in fields):
+            children.setdefault(int(fields[1]), []).append(int(fields[0]))
+    found, queue = set(), [root_pid]
+    while queue:
+        for child in children.get(queue.pop(), []):
+            if child not in found:
+                found.add(child)
+                queue.append(child)
+    return found
+
+
+def _token_pids(token: str) -> set:
+    """Own-user processes whose environment carries the token, wherever they were reparented."""
+    needle = ("%s=%s" % (TOKEN_ENV, token)).encode()
+    found = set()
+    if os.path.isdir("/proc/self"):
+        for name in os.listdir("/proc"):
+            if not name.isdigit():
+                continue
+            try:
+                with open("/proc/%s/environ" % name, "rb") as handle:
+                    if needle in handle.read().split(b"\0"):
+                        found.add(int(name))
+            except OSError:
+                continue
+    else:
+        for line in _ps("eww", "-A", "-o", "pid=,command="):
+            fields = line.split(None, 1)
+            if len(fields) == 2 and fields[0].isdigit() and needle.decode() in fields[1].split():
+                found.add(int(fields[0]))
+    return found
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _remaining(proc, pids) -> list:
+    proc.poll()
+    return [pid for pid in pids if _alive(pid)]
+
+
+def stop_workload(proc, token: str) -> None:
+    """Terminate mutator and every test process it started, including ones in their own
+    session or reparented away. Returns only when none remain."""
+    deadline = time.time() + STOP_DEADLINE_SECONDS
+    me = os.getpid()
+    while True:
+        targets = (_descendants(proc.pid) | _token_pids(token)) - {me}
+        if proc.poll() is None:
+            targets.add(proc.pid)
+        targets = set(_remaining(proc, targets))
+        if not targets:
+            return
+        if time.time() > deadline:
+            raise WorkloadStuck("ERROR", "could not stop test processes: pids %s" % sorted(targets))
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except OSError:
+                pass
+        for sig, wait in ((signal.SIGTERM, STOP_GRACE_SECONDS), (signal.SIGKILL, 2)):
+            for pid in targets:
+                try:
+                    os.kill(pid, sig)
+                except OSError:
+                    pass
+            limit = time.time() + wait
+            while time.time() < limit and _remaining(proc, targets):
+                time.sleep(0.1)
+            if not _remaining(proc, targets):
+                break
+
+
+def run_tool(command: list, repo: Path, env: dict, budget: int):
+    """Run with a deadline, streaming lines so a killed run keeps what it reached.
+    Always ends with the whole workload stopped. Returns (lines, exit code or None
+    when the budget ran out, elapsed seconds)."""
+    token = uuid.uuid4().hex
+    lines = []
+    proc = subprocess.Popen(
+        command, cwd=str(repo), env=dict(env, **{TOKEN_ENV: token, "PYTHONDONTWRITEBYTECODE": "1"}), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        stdin=subprocess.DEVNULL, universal_newlines=True, errors="replace", start_new_session=True,
+    )
+
+    def pump():
+        for line in proc.stdout:
+            lines.append(line.rstrip("\n"))
+
+    reader = threading.Thread(target=pump)
+    reader.daemon = True
+    reader.start()
+    started = time.time()
+    code = None
+    try:
+        try:
+            code = proc.wait(timeout=budget)
+        except subprocess.TimeoutExpired:
+            code = None
+        elapsed = time.time() - started
+    finally:
+        stop_workload(proc, token)
+        reader.join(timeout=10)
+    return lines, code, elapsed
+
+
+def parse_results(lines: list, only=None):
+    killed, survived, uncovered, seen = 0, [], [], set()
+    for line in lines:
+        hit = RESULT_RE.match(line)
+        if not hit:
+            continue
+        verdict, file, lineno, desc = hit.group(1), hit.group(2), int(hit.group(3)), hit.group(4)
+        if only is not None and file != only:
+            continue
+        seen.add("%s:%d %s" % (file, lineno, desc))
+        if verdict == "KILLED":
+            killed += 1
+        else:
+            site = {"file": file, "line": lineno, "description": desc}
+            (survived if verdict == "SURVIVED" else uncovered).append(site)
+    return killed, survived, uncovered, seen
+
+
+def unreached_sites(mutator: str, repo: Path, env: dict, files: list, seen: set, lines=None) -> list:
+    proc = subprocess.run(
+        [mutator, "--root", str(repo), "--scan"] + files, cwd=str(repo), env=env,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, errors="replace",
+        stdin=subprocess.DEVNULL, timeout=120,
+    )
+    out = []
+    for line in proc.stdout.splitlines():
+        hit = SCAN_RE.match(line)
+        if not hit or hit.group(4):
+            continue
+        if hit.group(1) not in files or (lines is not None and int(hit.group(2)) not in lines.get(hit.group(1), ())):
+            continue
+        site = "%s:%s %s" % (hit.group(1), hit.group(2), hit.group(3))
+        if site not in seen:
+            out.append(site)
+    return out
+
+
+def mutation_adapters() -> list:
+    """The mutation tools for languages mutator does not read, one module each in
+    mutation_adapters/. QUALITY_RUN_MUTATION_ADAPTERS names one more folder (used by the selftest)."""
+    folders = [HERE / "mutation_adapters"]
+    if os.environ.get("QUALITY_RUN_MUTATION_ADAPTERS"):
+        folders.append(Path(os.environ["QUALITY_RUN_MUTATION_ADAPTERS"]))
+    return [m for folder in folders if folder.is_dir() for m in load_adapters(folder, "mutation_adapter")]
+
+
+def run_adapter_mutation(adapter, repo: Path, env: dict, files: list, changed: dict, workers: int, remaining: float, test_command):
+    """(report, exit code or None, output lines). The adapter writes its report to a
+    directory outside the worktree."""
+    with tempfile.TemporaryDirectory(prefix="quality-mutation-") as tmp:
+        out = Path(tmp)
+        command = adapter.command(repo, files, {f: changed[f] for f in files}, workers, int(remaining), out, test_command)
+        lines, code, _elapsed = run_tool(command, repo, env, remaining)
+        try:
+            report = adapter.read_report(out, repo)
+        except (KeyError, TypeError, ValueError, OSError) as exc:
+            if code is None:
+                return {"killed": 0, "survived": [], "uncovered": []}, code, lines
+            raise Stop("ERROR", "%s's report could not be read: %s: %s" % (adapter.NAME, type(exc).__name__, exc))
+    return report, code, lines
+
+
+def mutation(args) -> int:
+    pg = load_plan_guard()
+    repo = Path(args.repo).resolve()
+    if not repo.is_dir():
+        raise Stop("ERROR", "--repo %s is not a directory" % args.repo)
+    state = state_dir(repo, args.unit)
+    restored = restore_from(state, repo)
+    shutil.rmtree(str(state), ignore_errors=True)
+
+    def finish(status, reason, data=None, diagnostics=None, **extra):
+        if restored:
+            extra["restored"] = sorted(set(restored))
+        if diagnostics is not None:
+            extra["diagnostics"] = diagnostics
+        word = {"ran": "RAN", "partial": "PARTIAL", "skipped": "SKIPPED"}[status]
+        return emit(word, leg(status, reason, data, **extra))
+
+    if args.rigor == "trivial":
+        return finish("skipped", "rigor is trivial: mutation is skipped")
+    candidates = declared_changes(pg, repo, args)
+    if not candidates:
+        return finish("skipped", "no changed source files in the declared set", files=[])
+    tools = tools_dir(args.tools_dir)
+    mutator = tools / "venv" / "bin" / "mutator"
+    if not (os.access(str(mutator), os.X_OK) and os.access(str(tools / "venv" / "bin" / "python"), os.X_OK)):
+        return finish("skipped", "mutator is not installed at %s; install the quality tools with ship-loop/tools/scripts/tools-sync.sh" % mutator, files=[])
+    registry = query_tool(tools, repo, candidates)
+    source = [f["path"] for f in registry["files"] if f["language"] and not f["test"]]
+    unsupported = [f["path"] for f in registry["files"] if not f["language"]]
+    groups, adapter_skips, unclaimed = {}, [], []
+    adapters = mutation_adapters()
+    for path in unsupported:
+        owner = next((a for a in adapters if a.language_of(path)), None)
+        if owner is None:
+            unclaimed.append(path)
+        elif not owner.is_test(path):
+            groups.setdefault(owner, []).append(path)
+    unsupported = unclaimed
+    for adapter in list(groups):
+        why = adapter.problem(tools, repo)
+        if why:
+            adapter_skips.append("%s: %s" % (adapter.NAME, why))
+            unsupported += groups.pop(adapter)
+    adapter_files = [f for adapter in groups for f in groups[adapter]]
+    if not source and not adapter_files:
+        reasons = []
+        if unsupported and not adapter_skips:
+            exts = sorted({os.path.splitext(p)[1] or p for p in unsupported})
+            reasons.append("unsupported language: %s; a mutation adapter for it can be added in mutation_adapters/" % ", ".join(exts))
+        if adapter_skips:
+            reasons.append("mutation adapter cannot run: " + "; ".join(adapter_skips))
+        if reasons:
+            return finish("skipped", "; ".join(reasons), files=[], excluded=unsupported)
+        return finish("skipped", "no changed source files in the declared set", files=[])
+    env = dict(os.environ, PATH=tool_path(repo))
+    problems = coverage_problems(repo, registry["packages"], env) if source else []
+    if problems:
+        return finish("skipped", "coverage tooling missing (the runner installs nothing): " + "; ".join(problems), files=source)
+
+    everything = source + adapter_files
+    ranges = changed_ranges(repo, base_ref(repo, args), everything)
+    changed = {f: sorted({n for lo, hi in ranges[f] for n in range(lo, hi + 1)}) for f in everything}
+    unchanged = [f for f in everything if not changed[f]]
+    targets = [f for f in source if changed[f]]
+    if not targets and not any(changed[f] for f in adapter_files):
+        return finish("skipped", "no changed lines in the declared source files", files=everything, unchanged=unchanged)
+    line_sets = {f: set(changed[f]) for f in everything}
+
+    budget = args.budget_seconds if args.budget_seconds else pg.mutation_budget(repo)[0]
+    plan = width_plan(pg, repo, args)
+    workers = plan["workers"]
+    env = inner_env(env, workers)
+    skip_dirs = registry.get("skip_dirs", [])
+    before_artifacts = artifact_paths(repo, skip_dirs)
+    before_snapshot = tracked_snapshot(repo)
+    save_copies(state, repo, everything)
+    killed, survived, uncovered, unreached = 0, [], [], []
+    bad_run, exhausted = None, False
+    started = time.time()
+    try:
+        for index, path in enumerate(targets):
+            remaining = budget - (time.time() - started)
+            if remaining <= 0:
+                exhausted = True
+                for rest in targets[index:]:
+                    unreached += unreached_sites(str(mutator), repo, env, [rest], set(), line_sets)
+                break
+            command = [str(mutator), "--root", str(repo), "--mutate-all", "--max-workers", str(workers)]
+            if args.test_command:
+                command += ["--test-command", args.test_command]
+            command += ["--lines", ",".join(str(n) for n in changed[path]), path]
+            run_lines, code, _elapsed = run_tool(command, repo, env, remaining)
+            k, sv, un, seen = parse_results(run_lines, only=path)
+            killed += k
+            survived += sv
+            uncovered += un
+            if code not in (None, 0, 3):
+                bad_run = (code, run_lines, None)
+                break
+            if code is None:
+                exhausted = True
+                for rest in targets[index:]:
+                    unreached += unreached_sites(str(mutator), repo, env, [rest], seen if rest == path else set(), line_sets)
+                break
+        for adapter, group in groups.items():
+            files = [f for f in group if changed[f]]
+            remaining = budget - (time.time() - started)
+            if not files or bad_run:
+                continue
+            if remaining <= 0:
+                exhausted = True
+                unreached += ["%s:%d not mutated: budget exhausted" % (f, changed[f][0]) for f in files]
+                continue
+            report, code, run_lines = run_adapter_mutation(adapter, repo, env, files, changed, workers, remaining, args.test_command)
+            killed += report["killed"]
+            survived += report["survived"]
+            uncovered += report["uncovered"]
+            reached = {s["file"] for s in report["survived"] + report["uncovered"]}
+            if code is None:
+                exhausted = True
+                unreached += ["%s:%d not mutated: budget exhausted" % (f, changed[f][0]) for f in files if f not in reached]
+            elif code != 0 and report["killed"] + len(report["survived"]) + len(report["uncovered"]) == 0:
+                bad_run = (code, run_lines, "%s exited %d" % (adapter.NAME, code))
+    except WorkloadStuck:
+        raise
+    except BaseException:
+        restored += restore_from(state, repo)
+        shutil.rmtree(str(state), ignore_errors=True)
+        remove_new_artifacts(repo, skip_dirs, before_artifacts)
+        raise
+    elapsed = time.time() - started
+    restored += restore_from(state, repo)
+    shutil.rmtree(str(state), ignore_errors=True)
+    remove_new_artifacts(repo, skip_dirs, before_artifacts)
+    after_snapshot = tracked_snapshot(repo, before_snapshot)
+    dirty = sorted(p for p in after_snapshot if after_snapshot[p] != before_snapshot.get(p))
+    if dirty:
+        raise Stop("ERROR", "tool-modified-source: %s" % "; ".join(dirty))
+    if bad_run:
+        code, lines, why = bad_run
+        why = why or {2: "the baseline tests failed", 1: "mutator rejected its arguments"}.get(code, "mutator exited %d" % code)
+        failed = [l for l in lines if re.search(r"(^|\s)(FAIL|×|✗)\s|Error:|AssertionError|Test Files .*failed|Tests .*failed", l)][:12]
+        raise Stop("ERROR", "%s: %s" % (why, " | ".join(failed + lines[-5:])))
+    overrun = round(max(0.0, elapsed - budget), 1) if exhausted else 0
+    extra = {"files": everything, "max_workers": workers, "changed_lines": changed,
+             "allowed_cores": plan["allowed_cores"], "width_source": plan["width_source"]}
+    if adapter_files:
+        extra["adapter_files"] = adapter_files
+    if unsupported:
+        extra["excluded"] = unsupported
+    if unchanged:
+        extra["unchanged"] = unchanged
+    diagnostics = {"uncovered": uncovered, "unreached": unreached, "overrun_seconds": overrun}
+    if killed + len(survived) == 0 and uncovered:
+        return finish("skipped", "no coverage data: every mutation site is uncovered", diagnostics=diagnostics, **extra)
+    if killed + len(survived) + len(uncovered) == 0:
+        return finish("skipped", "no mutation sites were reached", diagnostics=diagnostics, **extra)
+    data = {"killed": killed, "survived": survived, "uncovered": uncovered, "unreached": unreached, "overrun_seconds": overrun}
+    if exhausted:
+        return finish("partial", "budget of %ds exceeded; %d site(s) not reached" % (budget, len(unreached)), data, **extra)
+    return finish("ran", None, data, **extra)
+
+
+def site_key(site) -> str:
+    return "%s:%s %s" % (site["file"], site["line"], site["description"])
+
+
+def load_baseline(path: str) -> dict:
+    """The mutation leg of a prior run, bare or inside a quality file."""
+    try:
+        doc = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise Stop("ERROR", "--baseline %s is not readable JSON: %s" % (path, exc))
+    legs = doc.get("legs") if isinstance(doc, dict) and "legs" in doc else [doc]
+    found = [l for l in legs if isinstance(l, dict) and l.get("kind") == "mutation"]
+    if len(found) != 1:
+        raise Stop("ERROR", "--baseline must hold exactly one mutation leg, found %d" % len(found))
+    return found[0]
+
+
+def mutate_backup(state: Path, repo: Path) -> None:
+    """Back up .metrics/mutate/: mutator's differential cache keys on function source only."""
+    shutil.rmtree(str(state / "mutate-backup"), ignore_errors=True)
+    live = repo / ".metrics" / "mutate"
+    (state / "mutate-existed").write_text("1" if live.is_dir() else "0", encoding="utf-8")
+    if live.is_dir():
+        shutil.copytree(str(live), str(state / "mutate-backup"))
+
+
+def mutate_restore(state: Path, repo: Path) -> None:
+    marker = state / "mutate-existed"
+    if not marker.exists():
+        return
+    live = repo / ".metrics" / "mutate"
+    shutil.rmtree(str(live), ignore_errors=True)
+    if marker.read_text(encoding="utf-8") == "1" and (state / "mutate-backup").is_dir():
+        live.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(str(state / "mutate-backup"), str(live))
+
+
+def project_python(repo: Path) -> str:
+    for rel in (".venv/bin/python", "venv/bin/python"):
+        if (repo / rel).is_file():
+            return str(repo / rel)
+    return "python3"
+
+
+SHELL_CHARS = (";", "&", "|", "<", ">", "`", "$", "\n")
+
+
+def plain_pytest(command: str) -> bool:
+    """A command shlex reads as one plain argv, with no shell control, that runs pytest."""
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        return False
+    if not tokens or any(ch in tok for tok in tokens for ch in SHELL_CHARS):
+        return False
+    names = [os.path.basename(tok) for tok in tokens]
+    return "pytest" in names or "py.test" in names
+
+
+def collect_ids(argv: list, repo: Path, env: dict, timeout: float):
+    """The test ids pytest collects for argv, or None when the time ran out.
+    Runs under run_tool, so the whole workload is stopped. Raises Stop when collection fails."""
+    lines, code, _elapsed = run_tool(argv + ["--collect-only", "-q"], repo, env, max(1, int(timeout)))
+    if code is None:
+        return None
+    if code not in (0, 5):
+        raise Stop("ERROR", "pytest --collect-only exited %d: %s" % (code, " | ".join(lines[-3:])))
+    return [line.strip() for line in lines if "::" in line and not line.startswith(("=", "-", " "))]
+
+
+def parse_exempt(spec: str):
+    """<test id>=<reason>; an id may carry =  inside its [parametrization]."""
+    start = 0
+    bracket = spec.find("[")
+    first = spec.find("=")
+    if bracket != -1 and (first == -1 or bracket < first):
+        close = spec.find("]", bracket)
+        start = close + 1 if close != -1 else 0
+    cut = spec.find("=", start)
+    if cut <= 0 or not spec[cut + 1:].strip():
+        raise Stop("ERROR", "--exempt needs <test id>=<reason> with a reason: %r" % spec)
+    return spec[:cut], spec[cut + 1:].strip()
+
+
+def removal(args) -> int:
+    pg = load_plan_guard()
+    started = time.time()
+    repo = Path(args.repo).resolve()
+    if not repo.is_dir():
+        raise Stop("ERROR", "--repo %s is not a directory" % args.repo)
+    exempt = {}
+    for spec in args.exempt or []:
+        ident, reason = parse_exempt(spec)
+        exempt.setdefault(ident, reason)
+    candidates = [c for c in dict.fromkeys(args.candidate or []) if c not in exempt]
+    if not candidates and not exempt:
+        raise Stop("ERROR", "removal needs at least one --candidate or --exempt")
+    state = state_dir(repo, args.unit + ".removal")
+    restored = restore_from(state, repo)
+    mutate_restore(state, repo)
+    shutil.rmtree(str(state), ignore_errors=True)
+    budget_used = [0]
+
+    def finish(status, reason, removable=(), kept=(), flagged=(), unreached=(), **extra):
+        if restored:
+            extra["restored"] = sorted(set(restored))
+        elapsed = time.time() - started
+        doc = {"kind": "removal", "status": status, "reason": reason, "removable": list(removable),
+               "kept": list(kept), "flagged": list(flagged),
+               "exempt": [{"candidate": c, "reason": r} for c, r in exempt.items()],
+               "unreached": list(unreached), "elapsed_seconds": round(elapsed, 1),
+               "overrun_seconds": round(max(0.0, elapsed - budget_used[0]), 1) if budget_used[0] else 0}
+        doc.update(extra)
+        return emit({"ran": "RAN", "partial": "PARTIAL", "skipped": "SKIPPED"}[status], doc)
+
+    def cannot(reason):
+        return finish("skipped", reason, flagged=[{"candidate": c, "reason": reason} for c in candidates])
+
+    baseline = load_baseline(args.baseline)
+    data = baseline.get("data")
+    if baseline.get("status") != "ran" or not isinstance(data, dict):
+        return cannot("the baseline is not a complete mutation run (status %s)" % baseline.get("status"))
+    files = baseline.get("files")
+    if not isinstance(files, list) or not files or not all(isinstance(f, str) for f in files):
+        raise Stop("ERROR", "the baseline leg names no files; rerun mutation mode with this runner")
+    missing = [f for f in files if not (repo / f).is_file()]
+    if missing:
+        raise Stop("ERROR", "baseline files are missing from the worktree: %s" % ", ".join(missing))
+    if args.test_command and not plain_pytest(args.test_command):
+        return cannot("removal supports only a plain pytest command")
+    tools = tools_dir(args.tools_dir)
+    mutator = tools / "venv" / "bin" / "mutator"
+    if not (os.access(str(mutator), os.X_OK) and os.access(str(tools / "venv" / "bin" / "python"), os.X_OK)):
+        return cannot("mutator is not installed at %s; install the quality tools with ship-loop/tools/scripts/tools-sync.sh" % mutator)
+    registry = query_tool(tools, repo, files)
+    unsupported = ["%s package %s" % (e["language"], os.path.relpath(e["dir"], str(repo)) or ".")
+                   for e in registry["packages"] if not (e["language"] == "python" and e.get("pytest"))]
+    if unsupported:
+        return cannot("removal check supports pytest suites only: " + "; ".join(unsupported))
+    env = dict(os.environ, PATH=tool_path(repo))
+    problems = coverage_problems(repo, registry["packages"], env)
+    if problems:
+        return cannot("coverage tooling missing (the runner installs nothing): " + "; ".join(problems))
+
+    scope = baseline.get("changed_lines")
+
+    def in_scope(site):
+        return not isinstance(scope, dict) or site["line"] in scope.get(site["file"], ())
+
+    baseline_bad = {site_key(s) for s in list(data["survived"]) + list(data["uncovered"])}
+    baseline_killed = data["killed"]
+    budget = args.budget_seconds if args.budget_seconds else pg.mutation_budget(repo)[0]
+    budget_used[0] = budget
+    workers = mutator_width(pg, repo, args)
+    skip_dirs = registry.get("skip_dirs", [])
+    before_artifacts = artifact_paths(repo, skip_dirs)
+    before_snapshot = tracked_snapshot(repo)
+    save_copies(state, repo, files)
+    mutate_backup(state, repo)
+    base_command = args.test_command or "%s -m pytest" % shlex.quote(project_python(repo))
+    accepted, removable, kept, flagged, unreached = [], [], [], [], []
+    deadline = started + budget
+    try:
+        everything = None
+        for index, candidate in enumerate(candidates):
+            def left():
+                return deadline - time.time()
+            if left() <= 0:
+                unreached = candidates[index:]
+                break
+            if everything is None:
+                everything = collect_ids(shlex.split(base_command), repo, env, left())
+                if everything is None:
+                    unreached = candidates[index:]
+                    break
+            if candidate not in everything:
+                flagged.append({"candidate": candidate, "reason": "test id not collected"})
+                continue
+            excluded = accepted + [candidate]
+            test_command = base_command + "".join(" --deselect " + shlex.quote(c) for c in excluded)
+            remaining_ids = collect_ids(shlex.split(test_command), repo, env, left())
+            if remaining_ids is None:
+                unreached = candidates[index:]
+                break
+            if any(c in remaining_ids for c in excluded) or len(remaining_ids) != len(everything) - len(excluded):
+                flagged.append({"candidate": candidate, "reason": "exclusion not confirmed"})
+                continue
+            if left() <= 0:
+                unreached = candidates[index:]
+                break
+            if isinstance(scope, dict):
+                runs = [(path, ["--lines", ",".join(str(n) for n in scope[path]), path])
+                        for path in files if scope.get(path)]
+            else:
+                runs = [(None, files)]
+            killed, survived, uncovered = 0, [], []
+            timed_out, suite_broken, bad_run = False, False, None
+            for path, targets in runs:
+                if left() <= 0:
+                    timed_out = True
+                    break
+                command = [str(mutator), "--root", str(repo), "--mutate-all", "--max-workers", str(workers),
+                           "--test-command", test_command] + targets
+                lines, code, _elapsed = run_tool(command, repo, env, max(1, int(left())))
+                restored += restore_from(state, repo)
+                mutate_restore(state, repo)
+                if code is None:
+                    timed_out = True
+                    break
+                if code == 2:
+                    suite_broken = True
+                    break
+                if code not in (0, 3):
+                    bad_run = (code, lines)
+                    break
+                k, sv, un, _seen = parse_results(lines, only=path)
+                killed += k
+                survived += sv
+                uncovered += un
+            if timed_out:
+                unreached = candidates[index:]
+                break
+            if suite_broken:
+                kept.append({"candidate": candidate, "lost": ["the suite no longer passes without it"]})
+                continue
+            if bad_run:
+                raise Stop("ERROR", "mutator exited %d with %s excluded: %s" % (bad_run[0], candidate, " | ".join(bad_run[1][-5:])))
+            lost = sorted(site_key(s) for s in survived + uncovered if in_scope(s) and site_key(s) not in baseline_bad)
+            if not lost and killed < baseline_killed:
+                lost = ["%d fewer kills than the baseline" % (baseline_killed - killed)]
+            if lost:
+                kept.append({"candidate": candidate, "lost": lost})
+            else:
+                accepted.append(candidate)
+                removable.append(candidate)
+    except WorkloadStuck:
+        raise
+    except BaseException:
+        restored += restore_from(state, repo)
+        mutate_restore(state, repo)
+        shutil.rmtree(str(state), ignore_errors=True)
+        remove_new_artifacts(repo, skip_dirs, before_artifacts)
+        raise
+    restored += restore_from(state, repo)
+    mutate_restore(state, repo)
+    shutil.rmtree(str(state), ignore_errors=True)
+    remove_new_artifacts(repo, skip_dirs, before_artifacts)
+    after_snapshot = tracked_snapshot(repo, before_snapshot)
+    dirty = sorted(p for p in after_snapshot if after_snapshot[p] != before_snapshot.get(p))
+    if dirty:
+        raise Stop("ERROR", "tool-modified-source: %s" % "; ".join(dirty))
+    extra = {"files": files, "max_workers": workers}
+    if unreached:
+        return finish("partial", "budget of %ds exceeded; %d candidate(s) not reached" % (budget, len(unreached)),
+                      removable, kept, flagged, unreached, **extra)
+    return finish("ran", None, removable, kept, flagged, unreached, **extra)
+
+
+DRY_TIMEOUT_SECONDS = 600
+MAX_DRY_PAIRS = 200
+HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+
+DRY_REGISTRY_SCRIPT = r"""
+import json, sys
+from pathlib import Path
+import dryer.discover as discover
+
+request = json.load(sys.stdin)
+files = []
+for rel in request["paths"]:
+    path = Path(rel)
+    language = discover.language_of(path)
+    if language and not discover.SKIP_DIRS.isdisjoint(path.parts):
+        language = None
+    files.append({"path": rel, "language": language, "test": bool(language) and discover.is_test_file(path)})
+print(json.dumps({"files": files, "skip_dirs": sorted(discover.SKIP_DIRS)}))
+"""
+
+
+def query_dryer(tools: Path, repo: Path, paths: list) -> dict:
+    """Ask the pinned dryer which files it reads and which of them it filters out as tests."""
+    proc = subprocess.run(
+        [str(tools / "venv" / "bin" / "python"), "-c", DRY_REGISTRY_SCRIPT], input=json.dumps({"paths": paths}),
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, cwd=str(repo),
+    )
+    if proc.returncode != 0:
+        raise Stop("ERROR", "could not query the pinned dryer's language registry: %s" % proc.stderr.strip()[-300:])
+    return json.loads(proc.stdout)
+
+
+def changed_ranges(repo: Path, base: str, paths: list) -> dict:
+    """Each path's changed line ranges in the working tree: git diff -U0 per tracked file,
+    the whole file for untracked ones."""
+    untracked = {p for p in run_git(repo, "ls-files", "-z", "--others", "--exclude-standard").split("\0") if p}
+    tracked = {p for p in run_git(repo, "diff", "--name-only", "-z", "--no-renames", base).split("\0") if p}
+    ranges = {p: [] for p in paths}
+    for path in paths:
+        if path in untracked:
+            with open(str(repo / path), "rb") as handle:
+                ranges[path].append((1, max(1, handle.read().count(b"\n") + 1)))
+        elif path in tracked:
+            diff = run_git(repo, "diff", "-U0", "--no-color", "--no-ext-diff", base, "--", path)
+            for line in diff.splitlines():
+                hit = HUNK_RE.match(line)
+                if hit:
+                    start, count = int(hit.group(1)), int(hit.group(2) if hit.group(2) is not None else 1)
+                    if count:
+                        ranges[path].append((start, start + count - 1))
+                    else:
+                        ranges[path].append((max(1, start), start + 1))
+    return ranges
+
+
+class EdnError(ValueError):
+    pass
+
+
+EDN_ESCAPES = {"n": "\n", "t": "\t", "r": "\r", '"': '"', "\\": "\\"}
+EDN_TOKEN = re.compile(r"[^\s,\[\]{}\"]+")
+
+
+def read_edn(text: str):
+    """The first EDN value in text: maps, vectors, strings, numbers, keywords, nil and booleans.
+    Enough for dryer's `{:candidates [...]}`."""
+    pos = [0]
+
+    def skip():
+        while pos[0] < len(text) and (text[pos[0]].isspace() or text[pos[0]] == ","):
+            pos[0] += 1
+
+    def value():
+        skip()
+        if pos[0] >= len(text):
+            raise EdnError("unexpected end of EDN")
+        ch = text[pos[0]]
+        if ch in "[{":
+            close = "]" if ch == "[" else "}"
+            pos[0] += 1
+            items = []
+            while True:
+                skip()
+                if pos[0] >= len(text):
+                    raise EdnError("unterminated collection")
+                if text[pos[0]] == close:
+                    pos[0] += 1
+                    break
+                items.append(value())
+            if ch == "[":
+                return items
+            if len(items) % 2:
+                raise EdnError("map with an odd number of forms")
+            return dict(zip(items[0::2], items[1::2]))
+        if ch == '"':
+            pos[0] += 1
+            out = []
+            while pos[0] < len(text) and text[pos[0]] != '"':
+                if text[pos[0]] == "\\":
+                    pos[0] += 1
+                    out.append(EDN_ESCAPES.get(text[pos[0]], text[pos[0]]))
+                else:
+                    out.append(text[pos[0]])
+                pos[0] += 1
+            if pos[0] >= len(text):
+                raise EdnError("unterminated string")
+            pos[0] += 1
+            return "".join(out)
+        hit = EDN_TOKEN.match(text, pos[0])
+        if not hit:
+            raise EdnError("unexpected %r" % ch)
+        pos[0] = hit.end()
+        token = hit.group(0)
+        if token in ("nil", "true", "false"):
+            return {"nil": None, "true": True, "false": False}[token]
+        for cast in (int, float):
+            try:
+                return cast(token)
+            except ValueError:
+                pass
+        return token
+
+    return value()
+
+
+def edn_document(lines: list):
+    """The EDN map dryer prints on stdout, found among any stderr lines merged with it."""
+    for index, line in enumerate(lines):
+        if line.startswith("{:candidates"):
+            return read_edn("\n".join(lines[index:]))
+    raise Stop("ERROR", "dryer printed no EDN report: %s" % " | ".join(lines[-3:]))
+
+
+def touches(side: dict, ranges: dict) -> bool:
+    return any(side["start"] <= hi and lo <= side["end"] for lo, hi in ranges.get(side["file"], []))
+
+
+def dry_pairs(report, threshold: float, ranges: dict, tests: set) -> list:
+    """The candidate pairs that touch the unit, classified; the touching side is `a`."""
+    if not isinstance(report, dict) or not isinstance(report.get(":candidates"), list):
+        raise Stop("ERROR", "dryer's EDN has no :candidates vector")
+    pairs = []
+    for item in report[":candidates"]:
+        try:
+            score = float(item[":score"])
+            sides = [{"file": item[key][":file"], "start": item[key][":start-line"], "end": item[key][":end-line"]}
+                     for key in (":left", ":right")]
+        except (KeyError, TypeError, ValueError):
+            raise Stop("ERROR", "dryer's EDN has a candidate without :score, :left or :right")
+        if score < threshold:
+            continue
+        left, right = sides
+        hits = [touches(left, ranges), touches(right, ranges)]
+        if not any(hits):
+            continue
+        if not hits[0]:
+            left, right = right, left
+        kinds = {left["file"] in tests, right["file"] in tests}
+        if kinds == {True, False}:
+            continue
+        pairs.append({"class": "test-test" if kinds == {True} else "production", "a": left, "b": right,
+                      "score": round(score, 3)})
+    return pairs
+
+
+def load_adapters(folder: Path, prefix: str) -> list:
+    """Every module in `folder` whose name does not start with an underscore."""
+    modules = []
+    for path in sorted(folder.glob("*.py")):
+        if path.name.startswith("_"):
+            continue
+        spec = importlib.util.spec_from_file_location("%s_%s" % (prefix, path.stem), str(path))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        modules.append(module)
+    return modules
+
+
+def dry_adapters() -> list:
+    """The duplication tools for languages dryer does not read, one module each in dry_adapters/."""
+    return load_adapters(HERE / "dry_adapters", "dry_adapter")
+
+
+def run_adapter(adapter, tools: Path, repo: Path, env: dict, threshold: float, files: list, ranges: dict):
+    """(pairs, why it could not run). Reports go to a directory outside the worktree."""
+    with tempfile.TemporaryDirectory(prefix="quality-dry-") as tmp:
+        out = Path(tmp)
+        lines, code, _elapsed = run_tool(adapter.command(tools, threshold, out), repo, env, DRY_TIMEOUT_SECONDS)
+        if code is None:
+            return [], "%s ran past %d seconds and was stopped" % (adapter.NAME, DRY_TIMEOUT_SECONDS)
+        if code != 0:
+            raise Stop("ERROR", "%s exited %d: %s" % (adapter.NAME, code, " | ".join(lines[-5:])))
+        try:
+            report = adapter.read_report(out, files, read_edn)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise Stop("ERROR", "%s's report could not be read: %s: %s" % (adapter.NAME, type(exc).__name__, exc))
+    sides = {item[key][":file"] for item in report[":candidates"] for key in (":left", ":right")}
+    return dry_pairs(report, threshold, ranges, {f for f in sides if adapter.is_test(f)}), None
+
+
+def dry(args) -> int:
+    pg = load_plan_guard()
+    repo = Path(args.repo).resolve()
+    if not repo.is_dir():
+        raise Stop("ERROR", "--repo %s is not a directory" % args.repo)
+
+    def finish(status, reason, data=None, **extra):
+        return emit({"ran": "RAN", "partial": "PARTIAL", "skipped": "SKIPPED"}[status],
+                    leg(status, reason, data, kind="dry", **extra))
+
+    threshold = args.threshold if args.threshold is not None else pg.dry_threshold(repo)[0]
+    if not 0 < threshold <= 1:
+        raise Stop("ERROR", "--threshold must be above 0 and at most 1")
+    base = base_ref(repo, args)
+    candidates = declared_changes(pg, repo, args)
+    if not candidates:
+        return finish("skipped", "no changed source files in the declared set", files=[])
+    tools = tools_dir(args.tools_dir)
+    dryer = tools / "venv" / "bin" / "dryer"
+    problems = []
+    if os.access(str(dryer), os.X_OK) and os.access(str(tools / "venv" / "bin" / "python"), os.X_OK):
+        registry = query_dryer(tools, repo, candidates)
+    else:
+        registry = {"files": [{"path": p, "language": None, "test": False} for p in candidates]}
+        problems.append("dryer is not installed at %s; install the quality tools with ship-loop/tools/scripts/tools-sync.sh" % dryer)
+    read = [f for f in registry["files"] if f["language"]]
+    unsupported = [f["path"] for f in registry["files"] if not f["language"]]
+    assigned = []
+    for adapter in dry_adapters():
+        claimed = [p for p in unsupported if adapter.language_of(p)]
+        if not claimed:
+            continue
+        missing = adapter.problem(tools)
+        if missing:
+            problems.append(missing)
+            continue
+        unsupported = [p for p in unsupported if p not in set(claimed)]
+        assigned.append((adapter, claimed))
+    if not read and not assigned:
+        exts = sorted({os.path.splitext(p)[1] or p for p in unsupported})
+        reason = "; ".join(problems) or "unsupported language: %s" % ", ".join(exts)
+        return finish("skipped", reason, files=[], **({"excluded": unsupported} if registry.get("skip_dirs") else {}))
+    changed_tests = [f["path"] for f in read if f["test"]]
+    files = [f["path"] for f in read] + [p for _adapter, claimed in assigned for p in claimed]
+    ranges = changed_ranges(repo, base, files)
+    env = dict(os.environ, PATH=tool_path(repo))
+    skip_dirs = registry.get("skip_dirs", [])
+    before_artifacts = artifact_paths(repo, skip_dirs)
+    before_snapshot = tracked_snapshot(repo)
+    pairs, evaluated, lines, code = [], False, [], 0
+    try:
+        if read:
+            command = [str(dryer), "--root", str(repo), "--edn", "--threshold", repr(threshold), "."] + changed_tests
+            lines, code, _elapsed = run_tool(command, repo, env, DRY_TIMEOUT_SECONDS)
+        for adapter, claimed in assigned:
+            found, stopped = run_adapter(adapter, tools, repo, env, threshold, claimed, ranges)
+            pairs.extend(found)
+            if stopped:
+                problems.append(stopped)
+            else:
+                evaluated = True
+    except WorkloadStuck:
+        raise
+    except BaseException:
+        remove_new_artifacts(repo, skip_dirs, before_artifacts)
+        raise
+    remove_new_artifacts(repo, skip_dirs, before_artifacts)
+    after_snapshot = tracked_snapshot(repo, before_snapshot)
+    dirty = sorted(p for p in after_snapshot if after_snapshot[p] != before_snapshot.get(p))
+    if dirty:
+        raise Stop("ERROR", "tool-modified-source: %s" % "; ".join(dirty))
+    extra = {"files": files}
+    if unsupported:
+        extra["excluded"] = unsupported
+    if read and code is None:
+        problems.append("dryer ran past %d seconds and was stopped" % DRY_TIMEOUT_SECONDS)
+    elif read and code != 0:
+        raise Stop("ERROR", "dryer exited %d: %s" % (code, " | ".join(lines[-5:])))
+    elif read:
+        pairs = dry_pairs(edn_document(lines), threshold, ranges, set(changed_tests)) + pairs
+        evaluated = True
+    if not evaluated:
+        return finish("skipped", "; ".join(problems), **extra)
+    if len(pairs) > MAX_DRY_PAIRS:
+        problems.append("%d pairs found; the %d highest-scoring are listed" % (len(pairs), MAX_DRY_PAIRS))
+        pairs = sorted(pairs, key=lambda pair: -pair["score"])[:MAX_DRY_PAIRS]
+    return finish("partial" if problems else "ran", "; ".join(problems) or None, {"pairs": pairs}, **extra)
+
+
+CRAP_TIMEOUT_SECONDS = 900
+CRAP_FUNCTIONS_SCRIPT = r"""
+import json, sys
+from pathlib import Path
+import crapper.discover as discover
+from crapper.languages import functions_in_file
+
+request = json.load(sys.stdin)
+root = Path(request["root"]).resolve()
+found = []
+for rel in request["paths"]:
+    file = (root / rel).resolve()
+    language = discover.language_of(file)
+    if language is None:
+        continue
+    try:
+        relative = file.relative_to(root).as_posix()
+    except ValueError:
+        relative = file.as_posix()
+    source = file.read_text(encoding="utf-8", errors="replace")
+    for f in functions_in_file(language, source, relative, str(root)):
+        found.append({"file": rel, "namespace": f.namespace, "name": f.name, "complexity": f.complexity,
+                      "start": f.start_line, "end": f.end_line})
+print(json.dumps(found))
+"""
+
+
+def query_functions(tools: Path, repo: Path, paths: list) -> list:
+    """Each file's functions as the pinned tool derives them: the namespace crapper
+    prints for a row is made by the same call, so the join back to files is exact."""
+    proc = subprocess.run(
+        [str(tools / "venv" / "bin" / "python"), "-c", CRAP_FUNCTIONS_SCRIPT],
+        input=json.dumps({"root": str(repo), "paths": paths}),
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, cwd=str(repo),
+    )
+    if proc.returncode != 0:
+        raise Stop("ERROR", "could not list functions with the pinned tool: %s" % proc.stderr.strip()[-300:])
+    return json.loads(proc.stdout)
+
+
+def crap_rows(text: str) -> dict:
+    report = read_edn(text)
+    if not isinstance(report, dict) or not isinstance(report.get(":entries"), list):
+        raise Stop("ERROR", "crapper's .metrics/crap.edn has no :entries vector")
+    rows = {}
+    for item in report[":entries"]:
+        try:
+            key = (item[":namespace"], item[":name"])
+            score = item.get(":crap")
+            row = None if score is None else float(score)
+        except (KeyError, TypeError, ValueError, AttributeError):
+            raise Stop("ERROR", "crapper's .metrics/crap.edn has an entry without :namespace, :name or :crap")
+        rows.setdefault(key, []).append(row)
+    return rows
+
+
+def crap_functions(functions: list, rows: dict, ranges: dict):
+    """The scored functions overlapping the unit's changed lines. Rows carry no path, so each
+    function is joined on (namespace, name); a key shared by several functions takes its worst row."""
+    shared = {}
+    for fn in functions:
+        shared.setdefault((fn["namespace"], fn["name"]), []).append(fn)
+    kept, ambiguous = [], []
+    for fn in functions:
+        if not any(fn["start"] <= hi and lo <= fn["end"] for lo, hi in ranges.get(fn["file"], [])):
+            continue
+        group = rows.get((fn["namespace"], fn["name"]), [])
+        score = None if not group or None in group else round(max(group), 2)
+        if len(shared[(fn["namespace"], fn["name"])]) > 1:
+            ambiguous.append("%s:%s" % (fn["file"], fn["name"]))
+        kept.append({"file": fn["file"], "name": fn["name"], "complexity": fn["complexity"], "score": score,
+                     "start": fn["start"]})
+    names = {}
+    for fn in kept:
+        names[(fn["file"], fn["name"])] = names.get((fn["file"], fn["name"]), 0) + 1
+    out = []
+    for fn in kept:
+        name = fn["name"] if names[(fn["file"], fn["name"])] == 1 else "%s@%d" % (fn["name"], fn["start"])
+        out.append({"file": fn["file"], "name": name, "complexity": fn["complexity"], "score": fn["score"]})
+    return sorted(out, key=lambda f: (f["file"], f["name"])), sorted(set(ambiguous))
+
+
+def crap(args) -> int:
+    pg = load_plan_guard()
+    repo = Path(args.repo).resolve()
+    if not repo.is_dir():
+        raise Stop("ERROR", "--repo %s is not a directory" % args.repo)
+
+    state = state_dir(repo, args.unit)
+    restored = restore_from(state, repo)
+    shutil.rmtree(str(state), ignore_errors=True)
+
+    def finish(status, reason, data=None, **extra):
+        if restored:
+            extra["restored"] = sorted(set(restored))
+        return emit({"ran": "RAN", "skipped": "SKIPPED"}[status], leg(status, reason, data, kind="crap", **extra))
+
+    base = base_ref(repo, args)
+    candidates = declared_changes(pg, repo, args)
+    if not candidates:
+        return finish("skipped", "no changed source files in the declared set", files=[])
+    tools = tools_dir(args.tools_dir)
+    crapper = tools / "venv" / "bin" / "crapper"
+    if not (os.access(str(crapper), os.X_OK) and os.access(str(tools / "venv" / "bin" / "python"), os.X_OK)):
+        return finish("skipped", "crapper is not installed at %s; install the quality tools with ship-loop/tools/scripts/tools-sync.sh" % crapper, files=[])
+    registry = query_tool(tools, repo, candidates)
+    source = [f["path"] for f in registry["files"] if f["language"] and not f["test"]]
+    unsupported = [f["path"] for f in registry["files"] if not f["language"]]
+    if not source:
+        if unsupported:
+            exts = sorted({os.path.splitext(p)[1] or p for p in unsupported})
+            return finish("skipped", "unsupported language: %s" % ", ".join(exts), files=[], excluded=unsupported)
+        return finish("skipped", "no changed source files in the declared set", files=[])
+    env = dict(os.environ, PATH=tool_path(repo))
+    problems = coverage_problems(repo, registry["packages"], env)
+    extra = {"files": source}
+    if unsupported:
+        extra["excluded"] = unsupported
+    if problems:
+        return finish("skipped", "coverage tooling missing (the runner installs nothing): " + "; ".join(problems), **extra)
+    functions = query_functions(tools, repo, source)
+    ranges = changed_ranges(repo, base, source)
+    skip_dirs = registry.get("skip_dirs", [])
+    before_artifacts = artifact_paths(repo, skip_dirs)
+    before_snapshot = tracked_snapshot(repo)
+    metrics = repo / ".metrics" / "crap.edn"
+    report = None
+    save_copies(state, repo, source)
+    try:
+        lines, code, _elapsed = run_tool([str(crapper), "--root", str(repo)] + source, repo, env, CRAP_TIMEOUT_SECONDS)
+        if code == 0 and metrics.is_file():
+            report = metrics.read_text(encoding="utf-8")
+    except WorkloadStuck:
+        raise
+    except BaseException:
+        restored += restore_from(state, repo)
+        shutil.rmtree(str(state), ignore_errors=True)
+        remove_new_artifacts(repo, skip_dirs, before_artifacts)
+        raise
+    restored += restore_from(state, repo)
+    shutil.rmtree(str(state), ignore_errors=True)
+    remove_new_artifacts(repo, skip_dirs, before_artifacts)
+    after_snapshot = tracked_snapshot(repo, before_snapshot)
+    dirty = sorted(p for p in after_snapshot if after_snapshot[p] != before_snapshot.get(p))
+    if dirty:
+        raise Stop("ERROR", "tool-modified-source: %s" % "; ".join(dirty))
+    if code is None:
+        return finish("skipped", "crapper ran past %d seconds and was stopped" % CRAP_TIMEOUT_SECONDS, **extra)
+    if code != 0:
+        raise Stop("ERROR", "crapper exited %d: %s" % (code, " | ".join(lines[-5:])))
+    if report is None:
+        raise Stop("ERROR", "crapper wrote no .metrics/crap.edn")
+    scored, ambiguous = crap_functions(functions, crap_rows(report), ranges)
+    if ambiguous:
+        extra["diagnostics"] = {"ambiguous": ambiguous}
+    return finish("ran", None, {"functions": scored}, **extra)
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(prog="quality-run.py", description=__doc__.split("\n\n")[0])
+    sub = parser.add_subparsers(dest="mode", required=True)
+    p = sub.add_parser("mutation", help="run mutator on the unit's changed source files")
+    p.add_argument("--repo", required=True, help="the unit's worktree")
+    p.add_argument("--unit", required=True)
+    p.add_argument("--plan", required=True)
+    p.add_argument("--rigor", choices=("critical", "normal", "trivial"))
+    p.add_argument("--budget-seconds", type=int)
+    p.add_argument("--width", type=int, help="parallel units sharing the cores; default MAX_PARALLEL_UNITS")
+    p.add_argument("--test-command")
+    p.add_argument("--tools-dir")
+    p.add_argument("--base", help="diff against this SHA instead of HEAD")
+    p.add_argument("--run-head", help="diff against its merge-base with HEAD")
+    r = sub.add_parser("removal", help="check which flagged tests can go without losing a kill")
+    r.add_argument("--repo", required=True, help="the unit's worktree")
+    r.add_argument("--unit", required=True)
+    r.add_argument("--plan", required=True, help="accepted for symmetry with mutation; unused by removal")
+    r.add_argument("--baseline", required=True, help="the mutation-mode leg this removal is measured against")
+    r.add_argument("--candidate", action="append", help="a pytest node id to try removing; repeat, in order")
+    r.add_argument("--exempt", action="append", metavar="ID=REASON",
+                   help="a test that must stay (for example the sole test of a plan behavior mutation cannot observe); never run, never removable")
+    r.add_argument("--budget-seconds", type=int)
+    r.add_argument("--width", type=int)
+    r.add_argument("--test-command", help="a plain pytest command (no shell control); each exclusion appends --deselect <id>")
+    r.add_argument("--tools-dir")
+    d = sub.add_parser("dry", help="find near-duplicates that touch the unit's changed lines with dryer and the dry_adapters tools")
+    d.add_argument("--repo", required=True, help="the unit's worktree")
+    d.add_argument("--unit", required=True)
+    d.add_argument("--plan", required=True)
+    d.add_argument("--threshold", type=float, help="minimum score; default DRY_THRESHOLD")
+    d.add_argument("--tools-dir")
+    d.add_argument("--base", help="diff against this SHA instead of HEAD")
+    d.add_argument("--run-head", help="diff against its merge-base with HEAD")
+    c = sub.add_parser("crap", help="score the functions the unit changed with crapper")
+    c.add_argument("--repo", required=True, help="the unit's worktree")
+    c.add_argument("--unit", required=True)
+    c.add_argument("--plan", required=True)
+    c.add_argument("--tools-dir")
+    c.add_argument("--base", help="diff against this SHA instead of HEAD")
+    c.add_argument("--run-head", help="diff against its merge-base with HEAD")
+    args = parser.parse_args(argv)
+    try:
+        return {"mutation": mutation, "removal": removal, "dry": dry, "crap": crap}[args.mode](args)
+    except Stop as stop:
+        return emit(stop.word, {"error": stop.message}, 1)
+    except Exception as exc:  # pg.Operational and unexpected failures read the same to the caller
+        return emit("ERROR", {"error": "%s: %s" % (type(exc).__name__, exc)}, 1)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

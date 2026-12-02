@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# show - several file ranges in one call.
+#
+# Usage:
+#   show PATH:A-B [PATH:A-B | PATH:A | PATH ...]
+#   PATH:A-B  lines A to B       PATH:A  lines A to A+40
+#   PATH      the whole file, capped at SHOW_MAX lines (default 300), with a
+#             note naming the cut
+# Each range is printed under a header `== PATH:A-B (of TOTAL lines)` with
+# line numbers. Names that usually hold secrets are refused with one line
+# each: .env, .env.*, *.pem, *.key, id_rsa*, id_ed25519*, *secret*,
+# *credential*, *.p12, *.pfx, plus the globs in SHOW_DENY (space or comma
+# separated). Binary files are refused. Exit 0, or 1 if any argument was
+# refused or missing, 64 on usage errors.
+
+. "$(dirname "$(readlink -f "$0")")/_conf.sh"
+
+[ $# -ge 1 ] && [ "$1" != -h ] && [ "$1" != --help ] || usage_exit "$0"
+max="${SHOW_MAX:-300}"; [[ "$max" =~ ^[0-9]+$ ]] || max=300
+
+denied() {
+  local base="${1##*/}" g
+  local globs=('.env' '.env.*' '*.pem' '*.key' 'id_rsa*' 'id_ed25519*' '*secret*' '*credential*' '*.p12' '*.pfx')
+  local extra="${SHOW_DENY//,/ }"
+  # shellcheck disable=SC2206
+  [ -n "$extra" ] && { set -f; globs+=($extra); set +f; }
+  local prev; prev=$(shopt -p nocasematch)
+  shopt -s nocasematch
+  for g in "${globs[@]}"; do
+    # shellcheck disable=SC2254
+    case "$base" in $g) eval "$prev"; return 0 ;; esac
+  done
+  eval "$prev"
+  return 1
+}
+
+rc=0
+for arg in "$@"; do
+  path="$arg"; a=; b=
+  if [[ "$arg" =~ ^(.+):([0-9]+)-([0-9]+)$ ]]; then path="${BASH_REMATCH[1]}"; a="${BASH_REMATCH[2]}"; b="${BASH_REMATCH[3]}"
+  elif [[ "$arg" =~ ^(.+):([0-9]+)$ ]]; then path="${BASH_REMATCH[1]}"; a="${BASH_REMATCH[2]}"; b=$((a + 40)); fi
+  if denied "$path"; then echo "show: refused $path (the name looks like it holds secrets)"; rc=1; continue; fi
+  if [ ! -f "$path" ]; then echo "show: no such file: $path"; rc=1; continue; fi
+  size=$(wc -c < "$path")
+  if [ "$size" -gt 0 ] && [ "$(head -c 8192 "$path" | tr -d '\0' | wc -c)" -ne "$(head -c 8192 "$path" | wc -c)" ]; then
+    echo "show: refused $path (binary file)"; rc=1; continue
+  fi
+  total=$(awk 'END{print NR}' "$path")
+  cut=
+  if [ -z "$a" ]; then
+    a=1; b=$total
+    if [ "$total" -gt "$max" ]; then b=$max; cut="-- cut after line $max; $((total - max)) more lines. Use $path:$((max + 1))-N"; fi
+  fi
+  [ "$b" -gt "$total" ] && b=$total
+  [ "$b" -lt "$a" ] && b=$a
+  echo "== $path:$a-$b (of $total lines)"
+  awk -v a="$a" -v b="$b" 'NR>=a && NR<=b {printf "%6d  %s\n", NR, $0} NR>b {exit}' "$path"
+  [ -n "$cut" ] && echo "$cut"
+done
+exit $rc

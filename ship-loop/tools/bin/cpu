@@ -1,0 +1,172 @@
+#!/usr/bin/env bash
+# cpu - one CPU token pool shared by nested parallel jobs.
+#
+# Usage:
+#   cpu cores
+#       Print the cores this process may use: the affinity count (nproc),
+#       capped by the cgroup v2 cpu.max quota, capped by CPU_BUDGET.
+#   cpu run --width N [--label TEXT] [--heavy] -- CMD [ARGS...]
+#       Wait until N tokens are free, take them all at once (or none), run
+#       CMD under nice/ionice, release them when CMD ends (also on a signal).
+#       The outer job's width must already count the width of anything it
+#       starts inside: a nested `cpu run` (SHIP_CPU_HELD is set) runs at once,
+#       inside its parent's tokens, and takes none of its own.
+#   cpu status
+#       List live token holders: label, width, pid, since.
+#
+# Configuration (environment or .plan-guard.conf):
+#   CPU_BUDGET       pool size; default is `cpu cores` minus CPU_MARGIN
+#   CPU_MARGIN       cores left to others (default 2; the pool is at least 1)
+#   CPU_POOL_DIR     token files (default ${XDG_RUNTIME_DIR:-/tmp}/ship-cpu-UID)
+#   CPU_WAIT_MAX     seconds to wait for tokens, 0 = forever; on expiry exit 75
+#   CPU_NICE         nice level for CMD (default 19)
+#   HOST_HEALTH_CMD  with --heavy: run before admission; exit 0 = healthy,
+#                    anything else = hold and check again
+#   HOST_HEALTH_POLL seconds between health checks (default 15)
+# CMD gets SHIP_CPU_WIDTH=N and SHIP_INNER_WORKERS=1 in its environment.
+# Exit codes: CMD's own; 64 usage; 75 gave up waiting.
+
+. "$(dirname "$(readlink -f "$0")")/_conf.sh"
+
+usage() { usage_exit "$0"; }
+
+pool_dir="${CPU_POOL_DIR:-${XDG_RUNTIME_DIR:-/tmp}/ship-cpu-$(id -u)}"
+
+cores() {
+  local n q p line cg
+  n=$(nproc 2>/dev/null || echo 1)
+  cg="${CPU_CGROUP_FILE:-}"
+  if [ -z "$cg" ]; then
+    local rel
+    rel=$(sed -n 's/^0:://p' /proc/self/cgroup 2>/dev/null | head -1)
+    for cg in "/sys/fs/cgroup${rel}/cpu.max" /sys/fs/cgroup/cpu.max; do [ -r "$cg" ] && break; cg=; done
+  fi
+  if [ -n "$cg" ] && [ -r "$cg" ]; then
+    read -r q p < "$cg"
+    if [[ "$q" =~ ^[0-9]+$ ]] && [[ "$p" =~ ^[0-9]+$ ]] && [ "$p" -gt 0 ]; then
+      line=$(( q / p ))   # rounded down, as quality-run.py does: 1.5 cores is 1
+      [ "$line" -lt 1 ] && line=1
+      [ "$line" -lt "$n" ] && n=$line
+    fi
+  fi
+  if [[ "${CPU_BUDGET:-}" =~ ^[0-9]+$ ]] && [ "$CPU_BUDGET" -ge 1 ] && [ "$CPU_BUDGET" -lt "$n" ]; then n=$CPU_BUDGET; fi
+  echo "$n"
+}
+
+pool_size() {
+  local c m
+  if [[ "${CPU_BUDGET:-}" =~ ^[0-9]+$ ]] && [ "$CPU_BUDGET" -ge 1 ]; then echo "$CPU_BUDGET"; return; fi
+  c=$(cores); m="${CPU_MARGIN:-2}"
+  [[ "$m" =~ ^[0-9]+$ ]] || m=2
+  c=$((c - m)); [ "$c" -lt 1 ] && c=1
+  echo "$c"
+}
+
+now() { date +%s; }
+
+status() {
+  local rec label width pid since n=0 held=0
+  mkdir -p "$pool_dir/rec" 2>/dev/null
+  printf 'pool %s tokens\n' "$(pool_size)"
+  for rec in "$pool_dir"/rec/*; do
+    [ -f "$rec" ] || continue
+    IFS=$'\t' read -r label width pid since < "$rec"
+    if ! kill -0 "$pid" 2>/dev/null; then rm -f "$rec"; continue; fi
+    n=$((n + 1)); held=$((held + width))
+    printf '%s\twidth=%s\tpid=%s\tsince=%s\n' "$label" "$width" "$pid" "$(date -d "@$since" '+%F %T' 2>/dev/null || echo "$since")"
+  done
+  printf 'held %s tokens by %s jobs\n' "$held" "$n"
+}
+
+run() {
+  local width= label= heavy=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --width) width="$2"; shift 2 ;;
+      --label) label="$2"; shift 2 ;;
+      --heavy) heavy=1; shift ;;
+      --) shift; break ;;
+      *) usage ;;
+    esac
+  done
+  [[ "$width" =~ ^[1-9][0-9]*$ ]] && [ $# -gt 0 ] || usage
+  [ -n "$label" ] || label="$1"
+
+  local nicecmd=(nice -n "${CPU_NICE:-19}")
+  command -v ionice >/dev/null 2>&1 && nicecmd+=(ionice -c 3)
+
+  if [ -n "${SHIP_CPU_HELD:-}" ]; then
+    exec "$@"
+  fi
+
+  local pool; pool=$(pool_size)
+  if [ "$width" -gt "$pool" ]; then
+    echo "cpu: width $width is bigger than the pool ($pool); using $pool" >&2
+    width=$pool
+  fi
+
+  local wait_max="${CPU_WAIT_MAX:-0}" t0; t0=$(now)
+  timed_out() { [ "$wait_max" -gt 0 ] && [ $(( $(now) - t0 )) -ge "$wait_max" ]; }
+
+  if [ "$heavy" = 1 ] && [ -n "${HOST_HEALTH_CMD:-}" ]; then
+    local said=0 out
+    while :; do
+      out=$(bash -c "$HOST_HEALTH_CMD" 2>&1) && break
+      if [ "$said" = 0 ]; then echo "cpu: host busy: $(printf '%s\n' "$out" | head -1)" >&2; said=1; fi
+      timed_out && { echo "cpu: gave up waiting (host busy)" >&2; exit 75; }
+      sleep "${HOST_HEALTH_POLL:-15}"
+    done
+  fi
+
+  mkdir -p "$pool_dir/rec" || { echo "cpu: cannot create $pool_dir" >&2; exit 1; }
+  # The queue: only the job at its head tries for tokens, so a wide job is not
+  # starved by narrow ones that keep taking the tokens freed one at a time.
+  local qfd; exec {qfd}>"$pool_dir/queue.lock"
+  if [ "$wait_max" -gt 0 ]; then
+    flock -x -w "$wait_max" "$qfd" || { echo "cpu: gave up waiting in the queue" >&2; exit 75; }
+  else
+    flock -x "$qfd"
+  fi
+  local mfd i fd got fds said=0 delay=0.2 free
+  while :; do
+    exec {mfd}>"$pool_dir/master.lock"
+    flock -x "$mfd"
+    got=0; fds=()
+    for ((i = 0; i < pool && got < width; i++)); do
+      exec {fd}>"$pool_dir/token.$i"
+      if flock -n "$fd"; then fds+=("$fd"); got=$((got + 1)); else exec {fd}>&-; fi
+    done
+    if [ "$got" -ge "$width" ]; then
+      printf '%s\t%s\t%s\t%s\n' "$label" "$width" "$$" "$(now)" > "$pool_dir/rec/$$"
+      exec {mfd}>&- {qfd}>&-
+      break
+    fi
+    free=$got
+    for fd in "${fds[@]}"; do exec {fd}>&-; done
+    exec {mfd}>&-
+    if [ "$said" = 0 ]; then echo "cpu: waiting for $width tokens ($free free)" >&2; said=1; fi
+    timed_out && { echo "cpu: gave up waiting for $width tokens" >&2; exit 75; }
+    sleep "$delay"
+    case "$delay" in 0.2) delay=0.5 ;; 0.5) delay=1 ;; 1) delay=2 ;; esac
+  done
+
+  local child=
+  cleanup() { rm -f "$pool_dir/rec/$$"; }
+  on_signal() { [ -n "$child" ] && kill -TERM "$child" 2>/dev/null; }
+  trap on_signal TERM INT HUP
+  trap cleanup EXIT
+  SHIP_CPU_WIDTH="$width" SHIP_INNER_WORKERS=1 SHIP_CPU_HELD=1 "${nicecmd[@]}" "$@" <&0 &
+  child=$!
+  local rc
+  wait "$child"; rc=$?
+  # a signal interrupts the first wait; wait again for the real exit code
+  while kill -0 "$child" 2>/dev/null; do wait "$child"; rc=$?; done
+  exit "$rc"
+}
+
+case "${1:-}" in
+  cores) cores ;;
+  status) status ;;
+  run) shift; run "$@" ;;
+  *) usage ;;
+esac

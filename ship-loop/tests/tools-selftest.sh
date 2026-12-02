@@ -1,0 +1,290 @@
+#!/usr/bin/env bash
+# Self-test of the generic helpers in ship-loop/tools/bin: cpu, waitfor, show,
+# replace, mine. Self-contained: temp dirs and synthetic fixtures only.
+# Usage: tools-selftest.sh [cpu|waitfor|show|replace|mine ...]   (default: all)
+# TOOLS_BIN points the test at another copy of the commands (used to check
+# that every case can fail: break a copy, run the test against it).
+set -u
+here=$(cd "$(dirname "$0")" && pwd)
+BIN="${TOOLS_BIN:-$here/../tools/bin}"
+BIN=$(cd "$BIN" && pwd)
+tmp=$(mktemp -d); trap 'jobs -p | xargs -r kill 2>/dev/null; [ -n "${KEEP_TMP:-}" ] && echo "kept: $tmp" || rm -rf "$tmp"' EXIT
+unset CPU_BUDGET CPU_MARGIN CPU_WAIT_MAX HOST_HEALTH_CMD HOST_HEALTH_POLL SHIP_CPU_HELD SHOW_DENY SHOW_MAX WAITFOR_MAX
+export PATH="$BIN:$PATH"
+cd "$tmp" || exit 1   # not a git repository: no .plan-guard.conf is read
+pass=0; fail=0
+ok() { # name, then a command that must succeed
+  local name="$1"; shift
+  if "$@" >/dev/null 2>&1; then pass=$((pass + 1)); echo "ok   $name"; else fail=$((fail + 1)); echo "FAIL $name"; fi
+}
+eq() { [ "$1" = "$2" ]; }
+has() { grep -qF -- "$2" <<<"$1"; }
+lacks() { ! grep -qF -- "$2" <<<"$1"; }
+want="${*:-cpu waitfor show replace mine}"
+sel() { case " $want " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
+
+# ---------------------------------------------------------------- conf
+if sel cpu; then
+  mkdir -p repo && (cd repo && git init -q . && printf '# c\nCPU_BUDGET = "2"\nSHOW_DENY=*.zzz\n' > .plan-guard.conf)
+  v=$(cd repo && "$BIN/cpu" cores); ok "conf: CPU_BUDGET from .plan-guard.conf caps cores" eq "$v" 2
+  v=$(cd repo && CPU_BUDGET=1 "$BIN/cpu" cores); ok "conf: environment overrides the file" eq "$v" 1
+fi
+
+# ---------------------------------------------------------------- cpu
+if sel cpu; then
+  export CPU_POOL_DIR="$tmp/pool" CPU_BUDGET=3
+  v=$(cpu cores); ok "cpu cores is capped by CPU_BUDGET" eq "$v" 3
+  echo "200000 100000" > cg.max
+  v=$(CPU_CGROUP_FILE="$tmp/cg.max" CPU_BUDGET= cpu cores); ok "cpu cores is capped by the cgroup quota" test "$v" -le 2
+  echo "150000 100000" > cg.max
+  v=$(CPU_CGROUP_FILE="$tmp/cg.max" CPU_BUDGET= cpu cores); ok "cpu cores rounds a fractional quota down, as quality-run does" eq "$v" 1
+  v=$(CPU_BUDGET= CPU_MARGIN=100 cpu run --width 1 -- sh -c 'echo $SHIP_CPU_WIDTH'); ok "pool size is at least 1" eq "$v" 1
+
+  cat > job.sh <<'J'
+#!/bin/bash
+# job.sh WIDTH DIR: adds its width to a shared counter, records the maximum
+w=$1; d=$2
+( flock 9; cur=$(cat "$d/cur" 2>/dev/null || echo 0); cur=$((cur + w)); echo "$cur" > "$d/cur"
+  m=$(cat "$d/max" 2>/dev/null || echo 0); [ "$cur" -gt "$m" ] && echo "$cur" > "$d/max" ) 9> "$d/lock"
+sleep 1
+( flock 9; cur=$(cat "$d/cur"); echo $((cur - w)) > "$d/cur" ) 9> "$d/lock"
+J
+  chmod +x job.sh; mkdir cnt
+  for w in 2 2 1 3; do cpu run --width $w -- ./job.sh $w "$tmp/cnt" 2>/dev/null & done
+  wait
+  mx=$(cat cnt/max); ok "cpu: concurrent jobs never hold more than the pool (max $mx of 3)" eq "$mx" 3
+
+  ( cpu run --width 2 --label holder-x -- sleep 3 ) &
+  for _ in $(seq 1 30); do cpu status | grep -q holder-x && break; sleep 0.2; done
+  st=$(cpu status)
+  ok "cpu status shows label and width" has "$st" "holder-x"$'\t'"width=2"
+  wait
+  st=$(cpu status); ok "cpu status is empty after the job" has "$st" "held 0 tokens"
+
+  ok "cpu: a nested run does not deadlock" timeout 10 cpu run --width 3 -- cpu run --width 3 -- true
+  v=$(cpu run --width 2 -- sh -c 'echo $SHIP_CPU_WIDTH $SHIP_INNER_WORKERS')
+  ok "cpu: SHIP_CPU_WIDTH and SHIP_INNER_WORKERS reach CMD" eq "$v" "2 1"
+  v=$(timeout 10 cpu run --width 9 -- sh -c 'echo $SHIP_CPU_WIDTH' 2>err.txt)
+  ok "cpu: a width over the pool is clamped" eq "$v" 3
+  ok "cpu: the clamp is announced on stderr" grep -q 'bigger than the pool' err.txt
+  base=$(nice); want_nice=$((base + 17 > 19 ? 19 : base + 17))
+  v=$(CPU_NICE=17 cpu run --width 1 -- nice); ok "cpu: CMD runs under nice" eq "$v" "$want_nice"
+  cpu run --width 1 -- sh -c 'exit 7'; ok "cpu: CMD's exit code is passed on" eq "$?" 7
+
+  ( cpu run --width 3 --label hog -- sleep 4 ) &
+  for _ in $(seq 1 30); do cpu status | grep -q hog && break; sleep 0.2; done
+  CPU_WAIT_MAX=1 cpu run --width 1 -- true 2>err.txt; rc=$?
+  ok "cpu: CPU_WAIT_MAX gives exit 75" eq "$rc" 75
+  ok "cpu: one waiting line, not one per retry" eq "$(grep -c '^cpu: waiting for' err.txt)" 1
+  wait
+
+  # A wide job waiting is not overtaken by a narrow job that arrives later.
+  rm -f order.txt
+  ( cpu run --width 2 --label narrow-first -- sleep 3 ) &
+  for _ in $(seq 1 30); do cpu status | grep -q narrow-first && break; sleep 0.2; done
+  ( cpu run --width 3 -- sh -c "echo wide >> $tmp/order.txt" 2>/dev/null ) &
+  sleep 0.7
+  ( cpu run --width 1 -- sh -c "echo late-narrow >> $tmp/order.txt" 2>/dev/null ) &
+  wait
+  ok "cpu: a waiting wide job is not overtaken by a later narrow one" eq "$(head -1 order.txt)" wide
+
+  cpu run --width 3 -- sleep 30 & pid=$!
+  for _ in $(seq 1 30); do cpu status | grep -q 'held 3' && break; sleep 0.2; done
+  kill -TERM "$pid"; wait "$pid" 2>/dev/null
+  ok "cpu: tokens are released when a job is killed by a signal" timeout 5 cpu run --width 3 -- true
+
+  rm -f ok.flag ran.flag
+  export HOST_HEALTH_CMD="test -f $tmp/ok.flag || { echo latency-high; exit 1; }" HOST_HEALTH_POLL=1
+  ( cpu run --width 1 --heavy -- touch "$tmp/ran.flag" 2>health.err ) & hp=$!
+  sleep 2.5
+  ok "cpu: a failing health check holds a heavy job" test ! -e ran.flag
+  ok "cpu: a light job ignores the health check" timeout 5 cpu run --width 1 -- true
+  touch ok.flag
+  for _ in $(seq 1 12); do [ -e ran.flag ] && break; sleep 1; done
+  ok "cpu: the heavy job runs once the health check passes" test -e ran.flag
+  wait "$hp" 2>/dev/null
+  ok "cpu: one 'host busy' line with the first line of the output" eq "$(grep -c 'host busy: latency-high' health.err)" 1
+  unset HOST_HEALTH_CMD HOST_HEALTH_POLL CPU_POOL_DIR CPU_BUDGET
+fi
+
+# ---------------------------------------------------------------- waitfor
+if sel waitfor; then
+  printf 'a\nb\nneedle here\nc\n' > w1
+  out=$(waitfor w1 needle --max 3 --context 1); rc=$?
+  ok "waitfor: finds a line already there, with context" eq "$rc:$out" "0:b"$'\n'"needle here"
+  : > w2; ( sleep 1; echo 'later hit' >> w2 ) &
+  s=$(date +%s); out=$(waitfor w2 'later|never' --max 8); rc=$?; e=$(date +%s)
+  ok "waitfor: sees a line written later" eq "$rc:$out" "0:later hit"
+  ok "waitfor: returns soon after the line appears" test $((e - s)) -le 4
+  wait
+  waitfor w1 needle --new --max 2 >/dev/null 2>&1; rc=$?
+  ok "waitfor --new ignores lines already there (exit 124)" eq "$rc" 124
+  ( sleep 1; echo 'needle again' >> w1 ) &
+  out=$(waitfor w1 needle --new --max 8 --context 0); ok "waitfor --new sees a later line" eq "$out" "needle again"
+  wait
+  seq 1 15 | sed 's/^/line/' > w3
+  out=$(waitfor w3 nomatch --max 1 2>/dev/null); rc=$?
+  ok "waitfor: timeout exits 124" eq "$rc" 124
+  ok "waitfor: timeout prints the last 10 lines" eq "$(printf '%s\n' "$out" | head -1):$(printf '%s\n' "$out" | wc -l)" "line6:10"
+  sleep 1 & p=$!; waitfor --pid $p --max 6; ok "waitfor --pid returns when the process ends" eq "$?" 0
+  sleep 30 & p=$!; waitfor --pid $p --max 1 2>/dev/null; rc=$?; kill $p 2>/dev/null
+  ok "waitfor --pid times out with 124" eq "$rc" 124
+  : > w4; ( sleep 1; rm w4 ) & waitfor --gone w4 --max 6; ok "waitfor --gone returns when the file is gone" eq "$?" 0
+  wait
+  waitfor --gone w1 --max 1 2>/dev/null; ok "waitfor --gone times out with 124" eq "$?" 124
+  WAITFOR_MAX=1 waitfor w3 nomatch >/dev/null 2>&1; ok "waitfor: WAITFOR_MAX is the default --max" eq "$?" 124
+  waitfor >/dev/null 2>&1; ok "waitfor: wrong arguments exit 64" eq "$?" 64
+fi
+
+# ---------------------------------------------------------------- show
+if sel show; then
+  seq 1 100 | sed 's/^/row /' > s1; seq 1 5 > s2
+  out=$(show s1:5-7)
+  ok "show: a range, with header and numbers" eq "$out" "== s1:5-7 (of 100 lines)"$'\n'"     5  row 5"$'\n'"     6  row 6"$'\n'"     7  row 7"
+  out=$(show s1:98); ok "show: PATH:A is cut at the end of the file" has "$out" "== s1:98-100 (of 100 lines)"
+  out=$(show s1:10 | wc -l); ok "show: PATH:A prints A to A+40" eq "$out" 42
+  out=$(SHOW_MAX=10 show s1); ok "show: the whole file is capped at SHOW_MAX" has "$out" "== s1:1-10 (of 100 lines)"
+  ok "show: the cut is named" has "$out" "cut after line 10; 90 more lines"
+  out=$(show s2:1-2 s1:50-50 s2); ok "show: several ranges in one call" eq "$(grep -c '^== ' <<<"$out")" 3
+  for n in .env .env.local a.pem a.key id_rsa id_ed25519.pub my_secret.txt gcloud-credentials.json a.p12 a.pfx; do echo x > "$n"; done
+  all=$(show .env .env.local a.pem a.key id_rsa id_ed25519.pub my_secret.txt gcloud-credentials.json a.p12 a.pfx); rc=$?
+  ok "show: every secret-like name is refused" eq "$(grep -c 'refused' <<<"$all")" 10
+  ok "show: a refusal does not print the content" lacks "$all" "== "
+  ok "show: a refusal makes the exit code 1" eq "$rc" 1
+  echo x > b.log; out=$(SHOW_DENY='*.log' show b.log); ok "show: SHOW_DENY adds globs" has "$out" "refused b.log"
+  printf 'abc\0def\n' > bin.dat; out=$(show bin.dat); ok "show: a binary file is refused" has "$out" "binary"
+  out=$(show nofile); ok "show: a missing file gets one line" has "$out" "no such file"
+  show >/dev/null 2>&1; ok "show: no arguments exit 64" eq "$?" 64
+fi
+
+# ---------------------------------------------------------------- replace
+if sel replace; then
+  printf 'alpha\nbeta gamma\ndelta\n' > r1; chmod 640 r1
+  replace r1 --old 'beta gamma' --new 'BETA' >out.txt; rc=$?
+  ok "replace: one match is replaced" eq "$rc:$(cat r1 | tr '\n' ,)" "0:alpha,BETA,delta,"
+  ok "replace: the region is shown with line numbers" has "$(cat out.txt)" "     2  BETA"
+  ok "replace: the mode is kept" eq "$(stat -c %a r1)" 640
+  replace r1 --old 'zzz' --new x 2>err.txt; rc=$?
+  ok "replace: no match exits 1" eq "$rc" 1
+  printf 'one two\nfoo bar baz\nlast\n' > r2
+  replace r2 --old 'foo bar bax' --new x 2>err.txt
+  ok "replace: no match names the closest line" has "$(cat err.txt)" "     2  foo bar baz"
+  printf 'x\nx\n' > r3
+  replace r3 --old x --new y 2>err.txt; rc=$?
+  ok "replace: two matches exit 1 without --all" eq "$rc:$(tr '\n' , < r3)" "1:x,x,"
+  ok "replace: the line numbers of the matches are printed" eq "$(grep -c '^  [12]$' err.txt)" 2
+  out=$(replace r3 --old x --new y --all); ok "replace --all replaces every match and prints the count" eq "$(tr '\n' , < r3):$out" "y,y,:replace: 2 replacements in r3 (original lines: 1 2)"
+  printf 'p=a/b & c\\d $HOME "q" '"'"'s'"'"'\t\\1 ${x} * ? [a]\nend' > r4
+  replace r4 --old 'a/b & c\d $HOME "q" '"'"'s'"'"'	\1 ${x} * ? [a]' --new '& \0 $(id) / "'"'"'*' >/dev/null
+  ok "replace: special characters are literal" eq "$(cat r4)" 'p=& \0 $(id) / "'"'"'*'$'\n''end'
+  ok "replace: no trailing newline is added" eq "$(tail -c 3 r4)" end
+  printf 'a\nb\n' > r5
+  replace r5 --old a --new 'c*' >/dev/null; ok "replace: a glob character in the new text" eq "$(head -1 r5)" 'c*'
+  printf 'k *\nk x\n' > r6; replace r6 --old '*' --new Z >/dev/null; ok "replace: a glob character in the old text matches only itself" eq "$(tr '\n' , < r6)" "k Z,k x,"
+  printf 'head\nline one\nline two\ntail\n' > r7
+  printf 'line one\nline two\n' > old.txt; printf 'NEW A\nNEW B\nNEW C\n' > new.txt
+  replace r7 --old-file old.txt --new-file new.txt >out.txt; rc=$?
+  ok "replace: multi-line blocks through files" eq "$rc:$(tr '\n' , < r7)" "0:head,NEW A,NEW B,NEW C,tail,"
+  ok "replace: the replaced region is marked in the output" has "$(cat out.txt)" "lines 2-4 replaced"
+  ln -s r7 r7.link; replace r7.link --old tail --new END >/dev/null
+  ok "replace: a symbolic link stays a link" test -L r7.link
+  ok "replace: the target of the link was changed" eq "$(tail -1 r7)" END
+  ok "replace: no temp file is left" eq "$(ls -A | grep -c '^\.replace\.')" 0
+  replace r7 --old '' --new x >/dev/null 2>&1; ok "replace: an empty old text exits 64" eq "$?" 64
+  replace r7 --old x >/dev/null 2>&1; ok "replace: a missing --new exits 64" eq "$?" 64
+fi
+
+# ---------------------------------------------------------------- mine
+if sel mine; then
+  T() { date -u -d "@$((1767225600 + $1))" +%Y-%m-%dT%H:%M:%S.000Z; }
+  bash_call() { # file id start end command result iserr
+    jq -nc --arg id "$2" --arg s "$(T "$3")" --arg e "$(T "$4")" --arg c "$5" --arg res "$6" --argjson err "$7" '
+      {type:"assistant",timestamp:$s,message:{id:("m-"+$id),usage:{input_tokens:100,cache_read_input_tokens:900,cache_creation_input_tokens:0,output_tokens:10},content:[{type:"tool_use",id:$id,name:"Bash",input:{command:$c}}]}},
+      {type:"user",timestamp:$e,message:{content:[{type:"tool_result",tool_use_id:$id,content:$res,is_error:$err}]}}' >> "$1"
+  }
+  read_call() { # file id start end path offset
+    jq -nc --arg id "$2" --arg s "$(T "$3")" --arg e "$(T "$4")" --arg p "$5" --argjson off "$6" '
+      {type:"assistant",timestamp:$s,message:{id:("m-"+$id),usage:{input_tokens:100,cache_read_input_tokens:900,cache_creation_input_tokens:0,output_tokens:10},content:[{type:"tool_use",id:$id,name:"Read",input:{file_path:$p,offset:$off,limit:50}}]}},
+      {type:"user",timestamp:$e,message:{content:[{type:"tool_result",tool_use_id:$id,content:[{type:"text",text:"file text"}],is_error:false}]}}' >> "$1"
+  }
+  mkdir fx fx2
+  for a in a1 a2 a3 a4 a5 a6; do
+    f="fx/$a.jsonl"; echo '{"type":"user","timestamp":"2026-01-01T00:00:00.000Z","message":{"content":"task text"}}' > "$f"
+    bash_call "$f" "$a-1" 10 12 'sed -n 10,20p src/foo.php' "ok" false
+    bash_call "$f" "$a-2" 20 21 "grep -n 'SECRETPASSWORD123' src/x.php | head -5" "ok" false
+    cp "$f" "fx2/$a.jsonl"
+  done
+  # secrets, heredocs, credential flags and env assignments: nothing of them may reach an output
+  bash_call fx/a1.jsonl a1-3 30 31 'curl -H "Authorization: Bearer sk-abc123SECRETTOKEN" https://example.com/x?k=QQQ9' "ok" false
+  bash_call fx/a1.jsonl a1-4 32 33 'mysql --password hunter2xyz db' "ok" false
+  bash_call fx/a1.jsonl a1-5 34 35 $'cat <<\'EOF\' > out.txt\nSECRETHEREDOC\nEOF\nls -la' "ok" false
+  bash_call fx/a1.jsonl a1-6 36 37 'TOKEN=abcd1234 ./run.sh --key=supersecretvalue user@example.org' "ok" false
+  bash_call fx/a1.jsonl a1-7 38 39 'echo "it'"'"'s SECRETUNTERMINATED' "ok" false
+  # waiting, polling, time limits, refusals, re-reads, idle gap
+  bash_call fx/a2.jsonl a2-3 30 60 'sleep 30 && tail -5 /tmp/run.log' "ok" false
+  for i in 1 2 3; do bash_call fx/a2.jsonl "a2-p$i" $((70 + i * 3)) $((71 + i * 3)) 'cat /tmp/run.log' "ok" false; done
+  bash_call fx/a3.jsonl a3-3 30 31 'make test' "Command timed out after 2m" true
+  read_call fx/a3.jsonl a3-4 40 41 /srv/app/Foo.php 10; read_call fx/a3.jsonl a3-5 42 43 /srv/app/Foo.php 10; read_call fx/a3.jsonl a3-6 44 45 /srv/app/Foo.php 60
+  for a in a1 a2 a3 a4; do bash_call "fx/$a.jsonl" "$a-r" 90 91 'git add -A "secret dir/x 99887"' 'PreToolUse:Bash hook error: use the tool X at /srv/y 12345 instead' true; done
+  bash_call fx/a5.jsonl a5-3 30 31 'cd /srv/app && git status' "ok" false
+  bash_call fx/a4.jsonl a4-9 2500 2501 'echo late' "ok" false
+  rm -f fx2/a1.jsonl; # a1 left out, and in fx2 nobody runs the sed pattern:
+  for a in a2 a3 a4 a5 a6; do grep -v 'sed -n 10,20p' "fx/$a.jsonl" > "fx2/$a.jsonl"; done
+
+  mine --out out1 --min-agents 3 --min-minutes 1000 fx >/dev/null 2>mine.err; rc=$?
+  ok "mine: runs on a fixture" eq "$rc" 0
+  ok "mine: writes the tables and the report" test -s out1/calls.tsv -a -s out1/patterns.tsv -a -s out1/sequences.tsv -a -s out1/refusals.tsv -a -s out1/agents.tsv -a -s out1/report.md
+  all=$(cat out1/*.tsv out1/report.md)
+  leaks=$(grep -c -e SECRETPASSWORD123 -e sk-abc123SECRETTOKEN -e hunter2xyz -e SECRETHEREDOC -e abcd1234 -e supersecretvalue -e SECRETUNTERMINATED -e 'secret dir' -e 99887 -e QQQ9 -e user@example <<<"$all")
+  ok "mine: no quoted, secret or customer-like text reaches an output" eq "$leaks" 0
+  ok "mine: a heredoc body is cut" lacks "$all" "SECRETHEREDOC"
+  pat=$(cat out1/patterns.tsv)
+  ok "mine: a sed range is one normalized pattern used by 6 agents" has "$pat" $'sed -n N,Np\tBash\t6\t6\t'
+  ok "mine: a quoted string becomes S" has "$pat" "grep -n S | head -N"
+  ok "mine: a cd prefix does not fragment patterns" lacks "$pat" "cd P"
+  ok "mine: a credential value after a flag is gone" has "$pat" $'mysql --password R\tBash'
+  ok "mine: a heredoc leaves its command word" has "$pat" "cat | ls -la"
+  ok "mine: KEY=value becomes KEY=V" has "$pat" "run.sh --key=V E"
+  ok "mine: the sleep pattern is found" has "$pat" "sleep N | tail -N P"
+  seq=$(cat out1/sequences.tsv)
+  ok "mine: a 2-step sequence with its agents" has "$seq" $'sed -n N,Np >> grep -n S | head -N\t2\t6\t6\t'
+  rf=$(sed -n 2p out1/refusals.tsv)
+  ok "mine: refusals are grouped by normalized message (4 agents)" eq "$(cut -f2,3 <<<"$rf")" $'4\t4'
+  ok "mine: the refusal message holds no path or number" has "$rf" "use the tool X at P N instead"
+  ag=$(cat out1/agents.tsv)
+  ok "mine: an idle gap over 30 minutes is counted" has "$ag" $'a4\t4\t1\t1\t'
+  ok "mine: the idle gap minutes are reported" eq "$(awk -F'\t' '$1=="a4"{print $7":"($8>=30)}' out1/agents.tsv)" "1:1"
+  ok "mine: refusals are counted per agent" eq "$(awk -F'\t' '$1=="a1"{print $4}' out1/agents.tsv)" 1
+  ok "mine: a re-read of the same file and range is found" has "$(cat out1/rereads.tsv)" $'/srv/app/Foo.php\t1\t1'
+  tt=$(cat out1/totals.tsv)
+  ok "mine: the time-limit call is counted" has "$tt" $'timeout_calls\t1'
+  ok "mine: sleep calls are counted" has "$tt" $'sleep_calls\t1'
+  ok "mine: repeated polling of one file is counted" has "$tt" $'poll_files\t1'
+  ok "mine: the median context per call is 1000" has "$tt" $'median_context_tokens\t1000'
+  rep=$(cat out1/report.md)
+  prop=$(sed -n '/^## Proposals/,$p' <<<"$rep")
+  ok "mine: Proposals names a pattern used by enough agents" has "$prop" '**make a tool**: pattern `sed -n N,Np`: agents 6, calls 6'
+  ok "mine: Proposals carries the context cost" has "$prop" "context tokens 6000 (6 calls x 1000)"
+  ok "mine: Proposals names a refusal" has "$prop" "refusal"
+  ok "mine: Proposals names the waits" has "$prop" "waiting with sleep"
+  mine --out out2 --min-agents 7 --min-minutes 1000 fx >/dev/null 2>&1
+  prop2=$(sed -n '/^## Proposals/,$p' out2/report.md)
+  ok "mine: the agent threshold keeps small patterns out of Proposals" lacks "$prop2" 'pattern `sed -n N,Np`'
+  mine --out out3 --min-agents 7 --min-minutes 0 fx >/dev/null 2>&1
+  ok "mine: the minutes threshold lets costly patterns in" has "$(sed -n '/^## Proposals/,$p' out3/report.md)" 'pattern `sed -n N,Np`'
+  mine --out out4 --min-agents 3 --compare out1 fx2 >/dev/null 2>&1
+  row=$(grep -F $'sed -n N,Np\t' out4/patterns.tsv | head -1)
+  ok "mine --compare: a pattern that disappeared shows -100%" eq "$(cut -f4,9 <<<"$row")" $'0\t-100'
+  ok "mine --compare: the previous calls per agent are shown" eq "$(cut -f8 <<<"$row")" "1.000"
+  row=$(grep -F $'grep -n S | head -N\t' out4/patterns.tsv | head -1)
+  ok "mine --compare: the grep pattern has 5 agents now (not 6)" eq "$(cut -f3 <<<"$row")" 5
+  mine --out out5 --since "$(T 1000)" --min-agents 3 fx >/dev/null 2>&1
+  ok "mine --since drops older events" eq "$(awk -F'\t' 'NR>1{n+=$2} END{print n+0}' out5/agents.tsv)" 1
+  mine >/dev/null 2>&1; ok "mine: no arguments exit 64" eq "$?" 64
+fi
+
+if sel cpu && sel waitfor; then
+  for c in cpu waitfor show replace mine; do "$BIN/$c" -h >/dev/null 2>&1; ok "$c -h exits 64" eq "$?" 64; done
+fi
+echo "tools-selftest: $pass passed, $fail failed"
+[ "$fail" -eq 0 ]
