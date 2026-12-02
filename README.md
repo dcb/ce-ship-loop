@@ -65,7 +65,7 @@ Written for Claude Code.
 - **For the quality legs** (the installer sets them up):
   - `mutator`, `crapper` and `dryer` (github.com/unclebob), at pinned commits, through `ship-loop/tools/scripts/tools-sync.sh`;
   - `jscpd` for duplication in PHP and JavaScript, through `ship-loop/tools/scripts/jscpd-sync.py`;
-  - a mutation adapter in `ship-loop/scripts/mutation_adapters/` for any language `mutator` does not read.
+  - a mutation adapter in `ship-loop/scripts/mutation_adapters/` for any language `mutator` does not read. One ships for PHP: `infection.py` runs the project's own Infection (`vendor/bin/infection`), narrowed to the unit's changed files and lines. `INFECTION_TESTS` can narrow it further to the tests that reach them.
 
 ## Install
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Sourced by `mine`: writes $out/report.md from the tables in $out.
-# Uses: out top min_agents min_minutes compare median nagents since
+# Uses: out top min_agents min_minutes compare median nagents since wide_calls wide_files cpu_log
 
 tot() { awk -F'\t' -v k="$1" '$1 == k {print $2}' "$out/totals.tsv"; }
 
@@ -26,6 +26,15 @@ proposals() {
   awk -F'\t' -v ma="$min_agents" -v med="$median" '
     NR > 1 && $2 >= ma {
       printf "- **%s**: refusal `%s`: agents %d, calls %d, minutes -, context tokens %d (%d calls x %d)\n", ($3 >= 2 * $2 ? "make the hook rewrite the call" : "fix the brief"), $1, $2, $3, $3 * med, $3, med }' "$out/refusals.tsv"
+  awk -F'\t' -v wc="$wide_calls" -v wf="$wide_files" '
+    NR == 1 { for (i = 1; i <= NF; i++) col[$i] = i; next }
+    $2 == "Bash" && $(col["wide_calls"]) != "" && $(col["wide_calls"]) >= wc {
+      printf "- **narrow the test command**: pattern `%s`: %d calls ran up to %d test files (at least %d each); run only the tests that depend on the change (run-tooling.md section 4)\n", $1, $(col["wide_calls"]), $(col["max_test_files"]), wf }' "$out/patterns.tsv"
+  if [ -f "$out/cpu.tsv" ]; then
+    awk -F'\t' '
+      NR > 1 && $8 >= 1 {
+        printf "- **count the real width**: label `%s`: %d of %d jobs used over 1.5 x their width, up to %.2f cores; the job'"'"'s real width is %d, not %d: count every level of parallelism, or pin it\n", $1, $8, $2, $7, $9, $4 }' "$out/cpu.tsv"
+  fi
   local sc sa sm pc pa pm tc ta tm re ra
   sc=$(tot sleep_calls); sa=$(tot sleep_agents); sm=$(tot sleep_minutes)
   pc=$(tot poll_calls); pa=$(tot poll_agents); pm=$(tot poll_minutes)
@@ -68,6 +77,12 @@ proposals() {
   echo
   tsv_table "$out/rereads.tsv" "$top"
   echo
+  if [ -f "$out/cpu.tsv" ]; then
+    echo "## CPU width (from the cpu log, top $top by wall minutes)"
+    echo
+    tsv_table "$out/cpu.tsv" "$top"
+    echo
+  fi
   echo "## Agents (top $top by tokens)"
   echo
   { head -1 "$out/agents.tsv"; tail -n +2 "$out/agents.tsv" | sort -t$'\t' -k5,5nr; } > "$out/.agents.sorted"

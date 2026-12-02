@@ -38,7 +38,7 @@ if sel cpu; then
   v=$(CPU_CGROUP_FILE="$tmp/cg.max" CPU_BUDGET= cpu cores); ok "cpu cores is capped by the cgroup quota" test "$v" -le 2
   echo "150000 100000" > cg.max
   v=$(CPU_CGROUP_FILE="$tmp/cg.max" CPU_BUDGET= cpu cores); ok "cpu cores rounds a fractional quota down, as quality-run does" eq "$v" 1
-  v=$(CPU_BUDGET= CPU_MARGIN=100 cpu run --width 1 -- sh -c 'echo $SHIP_CPU_WIDTH'); ok "pool size is at least 1" eq "$v" 1
+  v=$(CPU_POOL_DIR="$tmp/pool1" CPU_BUDGET= CPU_MARGIN=100 cpu run --width 1 -- sh -c 'echo $SHIP_CPU_WIDTH'); ok "pool size is at least 1" eq "$v" 1
 
   cat > job.sh <<'J'
 #!/bin/bash
@@ -78,13 +78,13 @@ J
   ok "cpu: one waiting line, not one per retry" eq "$(grep -c '^cpu: waiting for' err.txt)" 1
   wait
 
-  # A wide job waiting is not overtaken by a narrow job that arrives later.
+  # A wide job waiting is not overtaken by a narrow job that arrives later (backfill off).
   rm -f order.txt
   ( cpu run --width 2 --label narrow-first -- sleep 3 ) &
   for _ in $(seq 1 30); do cpu status | grep -q narrow-first && break; sleep 0.2; done
-  ( cpu run --width 3 -- sh -c "echo wide >> $tmp/order.txt" 2>/dev/null ) &
+  ( CPU_BACKFILL_MAX=0 cpu run --width 3 -- sh -c "echo wide >> $tmp/order.txt" 2>/dev/null ) &
   sleep 0.7
-  ( cpu run --width 1 -- sh -c "echo late-narrow >> $tmp/order.txt" 2>/dev/null ) &
+  ( CPU_BACKFILL_MAX=0 cpu run --width 1 -- sh -c "echo late-narrow >> $tmp/order.txt" 2>/dev/null ) &
   wait
   ok "cpu: a waiting wide job is not overtaken by a later narrow one" eq "$(head -1 order.txt)" wide
 
@@ -104,6 +104,83 @@ J
   ok "cpu: the heavy job runs once the health check passes" test -e ran.flag
   wait "$hp" 2>/dev/null
   ok "cpu: one 'host busy' line with the first line of the output" eq "$(grep -c 'host busy: latency-high' health.err)" 1
+
+  # ---- fixed pool size, reset
+  cpu run --width 1 -- true
+  v=$(CPU_BUDGET=7 cpu run --width 5 -- sh -c 'echo $SHIP_CPU_WIDTH' 2>err2.txt)
+  ok "cpu: a later caller uses the size the pool was created with" eq "$v" 3
+  ok "cpu: the differing size is announced once on stderr" eq "$(grep -c 'pool was created with 3 tokens' err2.txt)" 1
+  v=$(env -u CPU_BUDGET -u CPU_AFFINITY "$BIN/cpu" run --width 1 -- true 2>&1)
+  ok "cpu: a caller with no settings of its own uses the pool quietly" eq "$v" ""
+  ok "cpu: status shows the stored size, not the caller's" eq "$(CPU_BUDGET=7 cpu status --json | jq .pool)" 3
+  ( cpu run --width 1 --label rs-holder -- sleep 2 ) &
+  for _ in $(seq 1 30); do cpu status | grep -q rs-holder && break; sleep 0.2; done
+  CPU_BUDGET=5 cpu reset 2>err3.txt; rc=$?
+  ok "cpu reset: refused while a job holds tokens" eq "$rc" 1
+  ok "cpu reset: the refusal names the holder" grep -q rs-holder err3.txt
+  wait
+  CPU_BUDGET=5 cpu reset >/dev/null; ok "cpu reset: recreates the pool at the new size" eq "$(CPU_BUDGET=9 cpu status --json | jq .pool)" 5
+  CPU_BUDGET=3 cpu reset >/dev/null
+
+  # ---- status --json and LONG
+  ok "cpu status --json: a missing pool directory prints the size it would have" eq "$(CPU_POOL_DIR="$tmp/nopool" cpu status --json)" '{"pool":3,"held":0,"jobs":[]}'
+  ok "cpu status --json: asking does not create the pool directory" test ! -e "$tmp/nopool"
+  ( cpu run --width 1 --label js-job -- sleep 3 ) &
+  for _ in $(seq 1 30); do cpu status | grep -q js-job && break; sleep 0.2; done
+  sleep 1.2
+  js=$(cpu status --json)
+  ok "cpu status --json: the object has the contract's keys and types" jq -e '.pool == 3 and .held == 1 and (.jobs | length) == 1
+    and (.jobs[0] | (.label | type) == "string" and (.width | type) == "number" and (.pid | type) == "number"
+    and (.since | type) == "number" and (.minutes | type) == "number" and (.cores_used | type) == "number")' <<<"$js"
+  st=$(CPU_LONG_MINUTES=0.01 cpu status); ok "cpu status: a job older than CPU_LONG_MINUTES is marked LONG" has "$st" LONG
+  st=$(cpu status); ok "cpu status: a young job is not marked LONG" lacks "$st" LONG
+  wait
+
+  # ---- measured width: jobs.tsv and OVER
+  export CPU_POOL_DIR="$tmp/pool-m"
+  ( cpu run --width 1 --label spin -- sh -c 'for i in 1 2; do (timeout 2 sh -c "while :; do :; done") & done; wait' ) &
+  for _ in $(seq 1 30); do cpu status | grep -q spin && break; sleep 0.2; done
+  seen_over=0; for _ in $(seq 1 12); do cpu status | grep -q 'OVER' && { seen_over=1; break; }; sleep 0.3; done
+  ok "cpu status: a job using more than 1.5 x its width is marked OVER" eq "$seen_over" 1
+  wait
+  row=$(tail -1 "$CPU_POOL_DIR/jobs.tsv")
+  ok "cpu: jobs.tsv has the six columns for the job" eq "$(awk -F'\t' '{print NF ":" $1 ":" $2}' <<<"$row")" "6:spin:1"
+  ok "cpu: the measured cores_used of two busy loops is above 1.5" eq "$(awk -F'\t' '{print ($6 > 1.5)}' <<<"$row")" 1
+  ok "cpu: wall and cpu seconds are recorded" eq "$(awk -F'\t' '{print ($4 >= 2 && $5 >= 3)}' <<<"$row")" 1
+  export CPU_POOL_DIR="$tmp/pool"
+
+  # ---- pinning
+  if command -v taskset >/dev/null 2>&1; then
+    first=$(taskset -cp $$ | sed 's/.*: //; s/[,-].*//')
+    pin_out() { cpu run --width 1 -- "$@" sh -c 'taskset -cp $$'; }
+    v=$(CPU_POOL_DIR="$tmp/pool-pin" CPU_BUDGET=1 CPU_AFFINITY="$first" pin_out | sed 's/.*: //')
+    ok "cpu: CMD runs under taskset -c CPU_AFFINITY" eq "$v" "$first"
+    v=$(CPU_POOL_DIR="$tmp/pool-pin" CPU_BUDGET=1 CPU_AFFINITY="$first" cpu run --width 1 -- cpu run --width 1 -- sh -c 'taskset -cp $$' | sed 's/.*: //')
+    ok "cpu: a nested run keeps the parent's pinning" eq "$v" "$first"
+    v=$(CPU_POOL_DIR="$tmp/pool-pin" CPU_BUDGET=1 CPU_AFFINITY= pin_out 2>/dev/null | sed 's/.*: //')
+    ok "cpu: a later caller without CPU_AFFINITY gets the pool's pinning" eq "$v" "$first"
+  else
+    echo "skip cpu pinning cases: taskset is not installed"
+  fi
+  v=$(CPU_CGROUP_FILE=/dev/null CPU_BUDGET= CPU_AFFINITY=0-3,8 cpu cores); ok "cpu cores counts the CPU_AFFINITY list" eq "$v" 5
+  v=$(CPU_CGROUP_FILE=/dev/null CPU_BUDGET=2 CPU_AFFINITY=0-3,8 cpu cores); ok "cpu cores: CPU_BUDGET still caps the affinity list" eq "$v" 2
+  CPU_AFFINITY=x-y cpu cores >/dev/null 2>&1; ok "cpu cores: a bad CPU_AFFINITY exits 64" eq "$?" 64
+
+  # ---- bounded backfill
+  rm -f order2.txt
+  ( cpu run --width 2 --label bf-holder -- sleep 5 ) &
+  for _ in $(seq 1 30); do cpu status | grep -q bf-holder && break; sleep 0.2; done
+  ( CPU_BACKFILL_MAX=2 cpu run --width 3 -- sh -c "echo wide >> $tmp/order2.txt" 2>/dev/null ) &
+  sleep 0.6
+  s=$(date +%s); CPU_BACKFILL_MAX=2 timeout 5 cpu run --width 1 -- sh -c "echo young >> $tmp/order2.txt" 2>/dev/null; e=$(date +%s)
+  ok "cpu: a 1-wide job passes a waiting wide head while the head is young" eq "$(cat order2.txt)" young
+  ok "cpu: ...and at once" test $((e - s)) -le 2
+  sleep 2.2
+  ( CPU_BACKFILL_MAX=2 cpu run --width 1 -- sh -c "echo old >> $tmp/order2.txt" 2>/dev/null ) &
+  sleep 1.5
+  ok "cpu: nobody passes a head older than CPU_BACKFILL_MAX" eq "$(tr '\n' , < order2.txt)" "young,"
+  wait
+  ok "cpu: the old head runs first, then the narrow job" eq "$(tr '\n' , < order2.txt)" "young,wide,old,"
   unset HOST_HEALTH_CMD HOST_HEALTH_POLL CPU_POOL_DIR CPU_BUDGET
 fi
 
@@ -281,6 +358,51 @@ if sel mine; then
   mine --out out5 --since "$(T 1000)" --min-agents 3 fx >/dev/null 2>&1
   ok "mine --since drops older events" eq "$(awk -F'\t' 'NR>1{n+=$2} END{print n+0}' out5/agents.tsv)" 1
   mine >/dev/null 2>&1; ok "mine: no arguments exit 64" eq "$?" 64
+
+  # ---- test files per call, and the cpu log
+  mkdir fx3
+  for a in b1 b2 b3; do echo '{"type":"user","timestamp":"2026-01-01T00:00:00.000Z","message":{"content":"task text"}}' > "fx3/$a.jsonl"; done
+  vt() { printf ' RUN  v1\n\n Test Files  %s failed | %s passed (%s)\n      Tests  900 passed (900)\n' "$1" "$2" "$(( $1 + $2 ))"; }
+  bash_call fx3/b1.jsonl b1-1 10 20 'npx vitest run' "$(vt 3 60)" false
+  bash_call fx3/b1.jsonl b1-2 30 40 'npx vitest run' "$(vt 0 80)" false
+  bash_call fx3/b2.jsonl b2-1 10 20 'npx vitest run' "$(vt 0 70)" false
+  bash_call fx3/b3.jsonl b3-1 10 20 'npx vitest run' "$(vt 0 5)" false
+  bash_call fx3/b3.jsonl b3-2 30 40 'go test ./...' $'ok  \tgit.example/app/a\t0.4s\nok  \tgit.example/app/b\t(cached)\nFAIL\tgit.example/app/c\t1.1s\n?   \tgit.example/app/d\t[no test files]' false
+  bash_call fx3/b3.jsonl b3-3 50 60 'pytest -q' $'..........\n=== 120 passed, 2 failed in 3.40s ===' false
+  bash_call fx3/b3.jsonl b3-4 70 80 'cargo test' $'test result: ok. 3 passed\ntest result: ok. 9 passed' false
+  bash_call fx3/b3.jsonl b3-5 90 95 'jest --ci' $'Test Suites: 1 failed, 11 passed, 12 total\nTests: 40 passed' false
+  bash_call fx3/b3.jsonl b3-6 100 105 'vendor/bin/phpunit' $'OK (35 tests, 80 assertions)' false
+  bash_call fx3/b3.jsonl b3-7 110 115 'ls -la' 'no tests here' false
+  mine --out out6 --min-agents 99 --min-minutes 99999 fx3 >/dev/null 2>&1
+  tf() { awk -F'\t' -v id="$1" -v c="$2" '$2 == id { print $c }' out6/calls.tsv; }
+  ok "mine: vitest test files are read from its summary (total, failed and passed)" eq "$(tf b1-1 18)" 63
+  ok "mine: go packages are counted from ok and FAIL lines" eq "$(tf b3-2 18)" 3
+  ok "mine: cargo test targets are counted from test result lines" eq "$(tf b3-4 18)" 2
+  ok "mine: jest suites are read from its total" eq "$(tf b3-5 18)" 12
+  ok "mine: pytest records tests, not files" eq "$(tf b3-3 18):$(tf b3-3 19)" ":122"
+  ok "mine: PHPUnit records tests, not files" eq "$(tf b3-6 18):$(tf b3-6 19)" ":35"
+  ok "mine: a call without a test summary has both columns empty" eq "$(tf b3-7 18):$(tf b3-7 19)" ":"
+  prow=$(grep -F $'npx vitest run\tBash' out6/patterns.tsv)
+  ok "mine: patterns.tsv has the max, median and wide calls of test files" eq "$(cut -f8-10 <<<"$prow")" $'80\t63\t3'
+  prop=$(sed -n '/^## Proposals/,$p' out6/report.md)
+  ok "mine: 3 wide calls make the pattern a proposal" has "$prop" '**narrow the test command**: pattern `npx vitest run`: 3 calls ran up to 80 test files'
+  ok "mine: the proposal points at run-tooling.md section 4" has "$prop" "run only the tests that depend on the change (run-tooling.md section 4)"
+  ok "mine: narrow runs alone are not a proposal" lacks "$prop" 'pattern `go test P`'
+  MINE_WIDE_TEST_FILES=75 mine --out out7 --min-agents 99 --min-minutes 99999 fx3 >/dev/null 2>&1
+  ok "mine: MINE_WIDE_TEST_FILES raises the bar (only 1 call at 75+)" lacks "$(sed -n '/^## Proposals/,$p' out7/report.md)" "narrow the test command"
+  mine --out out8 --min-agents 99 --min-minutes 99999 --compare out6 fx3 >/dev/null 2>&1
+  prow=$(grep -F $'npx vitest run\tBash' out8/patterns.tsv)
+  ok "mine --compare: the test-file columns follow the comparison columns" eq "$(cut -f4,8,9,10-12 <<<"$prow")" $'4\t1.333\t0\t80\t63\t3'
+
+  printf 'tests\t1\t100\t120.00\t300.00\t2.50\ntests\t1\t300\t120.00\t100.00\t0.83\nlint\t2\t500\t60.00\t90.00\t1.50\n/home/bob/secret-project 12\t1\t900\t30.00\t30.00\t1.00\n' > cpujobs.tsv
+  mine --out out9 --min-agents 99 --min-minutes 99999 --cpu-log cpujobs.tsv fx3 >/dev/null 2>&1
+  ok "mine --cpu-log: per label jobs, wall minutes, width and cores_used" eq "$(grep -F $'tests\t' out9/cpu.tsv | cut -f1-9)" $'tests\t2\t4.0\t1\t6.7\t1.67\t2.50\t1\t3'
+  ok "mine --cpu-log: a label's path and number are normalized away" lacks "$(cat out9/cpu.tsv out9/report.md)" "secret-project"
+  prop=$(sed -n '/^## Proposals/,$p' out9/report.md)
+  ok "mine --cpu-log: a job over 1.5 x width gets the real-width proposal" has "$prop" "label \`tests\`: 1 of 2 jobs used over 1.5 x their width, up to 2.50 cores; the job's real width is 3, not 1"
+  ok "mine --cpu-log: a job within 1.5 x width is not proposed" lacks "$prop" 'label `lint`'
+  ok "mine --cpu-log: the report has the CPU section" has "$(cat out9/report.md)" "## CPU width"
+  mine --out out10 --cpu-log nofile.tsv fx3 >/dev/null 2>&1; ok "mine --cpu-log: a missing file exits 64" eq "$?" 64
 fi
 
 if sel cpu && sel waitfor; then

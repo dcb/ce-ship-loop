@@ -23,6 +23,7 @@ import errno
 import fcntl
 import hashlib
 import json
+import math
 import os
 import posixpath
 import re
@@ -42,6 +43,9 @@ H2_RE = re.compile(r"^##\s+(?!#)(.*?)\s*$")
 H3_RE = re.compile(r"^###\s+")
 TRAILER_UNIT_RE = re.compile(r"^Plan-Unit:[ \t]*(U\d+)[ \t]*$", re.M)
 TRAILER_TOKEN_RE = re.compile(r"^Ship-Token:[ \t]*([0-9a-f]{32})[ \t]*$", re.M)
+# A driver fix that spans units commits under its recorded fix id instead of a
+# unit id (see cmd_fix_commit).
+TRAILER_FIX_RE = re.compile(r"^Plan-Unit:[ \t]*(FIX-\d+)[ \t]*$", re.M)
 UNIT_REF_RE = re.compile(r"\bU\d+\b")
 
 PACKET_SECTIONS = (
@@ -69,6 +73,15 @@ DEFAULT_ROUND_CAP = 4
 # Minutes an open unit at the top of `status --order` may go without a
 # recorded event before it is named in the alerts.
 IDLE_ALERT_KEY, DEFAULT_IDLE_ALERT_MINUTES = "IDLE_ALERT_MINUTES", 20
+# Minutes a job holding CPU tokens (`tools/bin/cpu`) may run before
+# `status --order` names it, and the cores-per-token ratio past which a job is
+# named as wider than the tokens it holds.
+LONG_LEG_KEY, DEFAULT_LONG_LEG_MINUTES = "LONG_LEG_MINUTES", 30
+OVER_WIDTH_FACTOR = 1.5
+# Test-only: a command that stands in for the sibling `tools/bin/cpu`, so the
+# self-test can feed `status --order` a pool with chosen jobs in it.
+CPU_CMD_ENV = "PLAN_GUARD_CPU_CMD"
+CPU_STATUS_TIMEOUT_SECONDS = 30
 # ISO 8601 time that replaces the clock, so tests can fix "now".
 CLOCK_ENV = "PLAN_GUARD_NOW"
 # Comma-separated globs of generated files a unit may regenerate without
@@ -414,12 +427,14 @@ def commit_records(repo: Path, base):
             continue
         sha, subject, body = parts[0].strip(), parts[1], parts[2]
         found = TRAILER_UNIT_RE.findall(body)
+        fixes = TRAILER_FIX_RE.findall(body)
         out.append(
             {
                 "sha": sha,
                 "subject": subject,
                 "body": body,
                 "unit": found[-1] if found else None,
+                "fix": fixes[-1] if fixes and not found else None,
             }
         )
     return out
@@ -1467,6 +1482,10 @@ def review_round_cap(repo: Path):
 
 def idle_alert_minutes(repo: Path):
     return positive_int_conf(repo, IDLE_ALERT_KEY, DEFAULT_IDLE_ALERT_MINUTES)
+
+
+def long_leg_minutes(repo: Path):
+    return positive_int_conf(repo, LONG_LEG_KEY, DEFAULT_LONG_LEG_MINUTES)
 
 
 def auto_allow_globs(repo: Path) -> list:
@@ -3695,14 +3714,132 @@ def status_order(man) -> dict:
                         "idle_minutes": int((now - reference) // 60),
                     }
                 )
+    for alert in alerts:
+        alert["kind"] = "idle"
+    leg_minutes, leg_source = long_leg_minutes(repo)
+    job_alerts, notes = heavy_job_alerts(repo, leg_minutes)
+    alerts.extend(job_alerts)
     return {
         "run_id": man["run_id"],
         "now": epoch_iso(now),
         "idle_alert_minutes": minutes,
         "idle_alert_source": minutes_source,
+        "long_leg_minutes": leg_minutes,
+        "long_leg_source": leg_source,
         "order": rows,
         "alerts": alerts,
+        "notes": notes,
+        "driver_fixes": fix_summaries(man),
     }
+
+
+def cpu_command() -> list:
+    """The `cpu` helper shipped beside this script, or the test-only stand-in."""
+    override = os.environ.get(CPU_CMD_ENV)
+    if override:
+        return [override]
+    return [str(Path(__file__).resolve().parent.parent / "tools" / "bin" / "cpu")]
+
+
+def _is_number(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def read_cpu_jobs(repo: Path):
+    """(jobs, note): the token holders `cpu status --json` reports, or None and
+    why they could not be read. Run in the repository, so the helper reads the
+    same `.plan-guard.conf` (CPU_POOL_DIR and the rest) as every other caller."""
+    cmd = cpu_command() + ["status", "--json"]
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(repo),
+            capture_output=True,
+            text=True,
+            timeout=CPU_STATUS_TIMEOUT_SECONDS,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, "%s could not run (%s)" % (cmd[0], exc)
+    if proc.returncode != 0:
+        why = (proc.stderr.strip().splitlines() or ["no message"])[0]
+        return None, "%s exited %d (%s)" % (" ".join(cmd), proc.returncode, why)
+    try:
+        doc = json.loads(proc.stdout)
+    except ValueError:
+        return None, "%s printed no JSON object" % " ".join(cmd)
+    if not isinstance(doc, dict) or not isinstance(doc.get("jobs"), list):
+        return None, "%s printed no \"jobs\" list" % " ".join(cmd)
+    jobs = []
+    for job in doc["jobs"]:
+        if (
+            isinstance(job, dict)
+            and isinstance(job.get("label"), str)
+            and isinstance(job.get("width"), int)
+            and not isinstance(job.get("width"), bool)
+            and job["width"] >= 1
+            and _is_number(job.get("minutes"))
+            and (job.get("cores_used") is None or _is_number(job.get("cores_used")))
+        ):
+            jobs.append(job)
+        else:
+            return None, "%s printed a job without label, width, minutes or cores_used: %s" % (
+                " ".join(cmd),
+                canonical(job)[:200],
+            )
+    return jobs, None
+
+
+def heavy_job_alerts(repo: Path, leg_minutes: int):
+    """(alerts, notes) for CPU jobs running longer than LONG_LEG_MINUTES or
+    using more than OVER_WIDTH_FACTOR times the cores their tokens allow.
+
+    A pool that cannot be read is never an error here: `status --order` is how
+    the driver sees the run, and losing that view to a missing helper would
+    cost more than one missing alert. It says so in one note instead."""
+    jobs, note = read_cpu_jobs(repo)
+    if jobs is None:
+        return [], ["no long-leg alerts: %s" % note]
+    alerts = []
+    for job in jobs:
+        cores = job.get("cores_used")
+        facts = "width %d, cores used %s" % (
+            job["width"],
+            "%.2f" % cores if cores is not None else "unknown",
+        )
+        base = {
+            "label": job["label"],
+            "pid": job.get("pid"),
+            "minutes": round(job["minutes"], 1),
+            "width": job["width"],
+            "cores_used": cores,
+        }
+        if job["minutes"] > leg_minutes:
+            alerts.append(
+                dict(
+                    base,
+                    kind="long_leg",
+                    text="CPU job '%s' has run %.1f minutes, longer than %s=%d; %s"
+                    % (job["label"], job["minutes"], LONG_LEG_KEY, leg_minutes, facts),
+                )
+            )
+        if cores is not None and cores > OVER_WIDTH_FACTOR * job["width"]:
+            alerts.append(
+                dict(
+                    base,
+                    kind="over_width",
+                    text="CPU job '%s' uses %.2f cores on %d token(s), more than %.1f times "
+                    "its width, after %.1f minutes; its real width is about %d"
+                    % (
+                        job["label"],
+                        cores,
+                        job["width"],
+                        OVER_WIDTH_FACTOR,
+                        job["minutes"],
+                        int(math.ceil(cores)),
+                    ),
+                )
+            )
+    return alerts, []
 
 
 def cmd_verdict(args):
@@ -3941,6 +4078,112 @@ def cmd_override(args):
     }
 
 
+FIX_PUBLIC_KEYS = ("id", "reason", "paths", "units_touched", "proof_sha256", "at", "committed_at")
+
+
+def fix_summaries(man) -> list:
+    """The run's recorded driver fixes as `status` shows them: without the token."""
+    return [{k: fix.get(k) for k in FIX_PUBLIC_KEYS} for fix in man.get("fixes") or []]
+
+
+def find_fix(man, fix_id: str):
+    for fix in man.get("fixes") or []:
+        if fix.get("id") == fix_id:
+            return fix
+    return None
+
+
+def read_fix_paths(paths_from: str, repo: Path) -> list:
+    """The repo-relative paths listed one per line in `paths_from`, normalized
+    and de-duplicated; a refusal for an unreadable or empty list, or a path
+    outside the repository."""
+    try:
+        text = Path(paths_from).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise Operational("REFUSED", "--paths-from %s is not readable text (%s)" % (paths_from, exc))
+    paths = []
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        path = claim_path(line.strip(), repo)
+        if path not in paths:
+            paths.append(path)
+    if not paths:
+        raise Operational(
+            "REFUSED",
+            "--paths-from %s lists no paths; name every file the fix commits, one per line, "
+            "relative to the repository" % paths_from,
+        )
+    return paths
+
+
+def units_touched_by(man, paths) -> list:
+    """Open units whose declared files or active claims overlap any of `paths`."""
+    committed = committed_units(man)
+    units = man.get("units", {})
+    touched = []
+    for unit in sorted(units, key=lambda u: units[u].get("order", 0)):
+        if unit in committed:
+            continue
+        scope = unit_declared(man, unit) + own_claimed(man, unit)
+        if any(files_overlap(p, s) for p in paths for s in scope):
+            touched.append(unit)
+    return touched
+
+
+def cmd_fix_commit(args):
+    """Record a driver fix that spans units and mint its one-time commit token.
+
+    A fix the driver has to make across units is reviewed as no unit's work,
+    so it does not go in under some unit's token, nor around the hook. Here it
+    is a decision on the record, with the exact files it may commit, and the
+    audit lists it to be read like an override."""
+    man = load_manifest(args.run_id)
+    repo = Path(man["repo"])
+    reason = (args.reason or "").strip()
+    if not reason:
+        raise Operational("REFUSED", "--reason is empty; say why this fix cannot wait for a unit")
+    paths = read_fix_paths(args.paths_from, repo)
+    proof_digest = None
+    if args.proof:
+        try:
+            proof_digest = sha256_bytes(Path(args.proof).read_bytes())
+        except OSError as exc:
+            raise Operational("REFUSED", "--proof %s is not readable (%s)" % (args.proof, exc))
+    fixes = man.setdefault("fixes", [])
+    fix_id = "FIX-%d" % (len(fixes) + 1)
+    record = {
+        "id": fix_id,
+        "reason": reason,
+        "paths": paths,
+        "proof_sha256": proof_digest,
+        "at": now_ts(),
+        "units_touched": units_touched_by(man, paths),
+        "committed_at": None,
+    }
+    record["token"] = mint_token(
+        args.run_id, fix_id, man["plan_digest"], None, sha256_text(canonical(record))
+    )
+    fixes.append(record)
+    save_manifest(man)
+    append_log(
+        args.run_id,
+        "decision",
+        "driver fix %s recorded for %s; open units touched: %s"
+        % (fix_id, ", ".join(paths), ", ".join(record["units_touched"]) or "none"),
+        because=reason,
+    )
+    trailers = ["Plan-Unit: %s" % fix_id, "Ship-Token: %s" % record["token"]]
+    return "FIX_TOKEN", {
+        "fix": fix_id,
+        "commit_token": record["token"],
+        "trailers": trailers,
+        "paths": paths,
+        "units_touched": record["units_touched"],
+        "proof_sha256": proof_digest,
+    }, "Commit exactly these paths, with the trailers:\n    " + "\n    ".join(trailers)
+
+
 def cmd_allow_dependency(args):
     """Satisfy the dependency gate for one unit, on the record.
 
@@ -4042,6 +4285,30 @@ def _covered_by_declared(path: str, declared) -> bool:
     return False
 
 
+def driver_fix_findings(man, repo: Path, per_fix) -> list:
+    """Every recorded driver fix, with the commits in history that carry it
+    (found from git, as unit commits are) and any committed file it did not
+    record."""
+    out = []
+    for fix in man.get("fixes") or []:
+        recs = per_fix.get(fix["id"]) or []
+        committed_files = set()
+        for rec in recs:
+            committed_files.update(commit_files(repo, rec["sha"]))
+        out.append(
+            {
+                "fix": fix["id"],
+                "reason": fix.get("reason"),
+                "paths": fix.get("paths"),
+                "units_touched": fix.get("units_touched"),
+                "proof_sha256": fix.get("proof_sha256"),
+                "commits": [rec["sha"][:12] for rec in recs],
+                "files_not_recorded": sorted(committed_files - set(fix.get("paths") or [])),
+            }
+        )
+    return out
+
+
 def cmd_audit(args):
     man = load_manifest(args.run_id)
     repo = Path(man["repo"])
@@ -4056,12 +4323,18 @@ def cmd_audit(args):
     planned = sorted(man.get("units", {}), key=lambda u: man["units"][u]["order"])
     records = commit_records(repo, man.get("base_head"))
     per_unit = {}
+    per_fix = {}
     unattributed = []
     for rec in records:
         if rec["unit"]:
             per_unit.setdefault(rec["unit"], []).append(rec)
+        elif rec.get("fix") and find_fix(man, rec["fix"]) is not None:
+            per_fix.setdefault(rec["fix"], []).append(rec)
         else:
+            # A FIX-<n> trailer no fix-commit recorded is no more accounted for
+            # than a commit with no trailer at all.
             unattributed.append({"sha": rec["sha"][:12], "subject": rec["subject"]})
+    driver_fixes = driver_fix_findings(man, repo, per_fix)
 
     committed = [u for u in planned if u in per_unit]
     extra_units = sorted(u for u in per_unit if u not in man.get("units", {}))
@@ -4147,10 +4420,16 @@ def cmd_audit(args):
             "uncertified_content": uncertified_content,
             "units_overridden": overridden,
             "dependencies_overridden": dependency_overridden,
+            "driver_fixes": driver_fixes,
             "missing_content_baseline": missing_baseline,
             "head_on_remote": head_on_any_remote(repo),
         }
     )
+    if driver_fixes:
+        findings["advisory"].append(
+            "driver_fixes counts as drift by design: a fix the driver committed across "
+            "units was not reviewed as any unit's work, so its reason and paths have to be read"
+        )
     if auto_allowed_files:
         findings["advisory"].append(
             "auto_allowed_files are new tests/fixtures beside declared code or configured "
@@ -4208,6 +4487,7 @@ def cmd_audit(args):
         or uncertified_content
         or overridden
         or dependency_overridden
+        or driver_fixes
         or missing_baseline
         or others_claimed
     )
@@ -4454,15 +4734,22 @@ def cmd_status(args):
                 for key in STAGE_VIEW_KEYS:
                     view[key] = state.get(key)
         body["in_flight"] = sorted(uid for uid, state in states.items() if is_in_flight(state))
+    body["driver_fixes"] = fix_summaries(man)
     return "STATUS", body
 
 
 HOOK_MARKER = "# installed by ship-loop plan-guard"
 
-# Embedded rather than read from a sibling file: the hook is a fixed ten-line
-# shim with no per-run content, so shipping it as a string constant keeps the
-# controller self-contained - there is nothing external for a broken or
-# missing sibling file to fail to find at install time.
+# Embedded rather than read from a sibling file: the hook is a short shim whose
+# only install-time content is two absolute paths (this script and the runs
+# root), so shipping it as a string constant keeps the controller
+# self-contained - there is nothing external for a broken or missing sibling
+# file to fail to find at install time.
+#
+# The runs root is written in because the hook finds the active run through
+# SHIP_LOOP_RUNS_ROOT: a commit made from a shell without that variable would
+# look under the default root, find no run, and pass ungated. The committer's
+# own value still wins when it is set.
 COMMIT_MSG_HOOK_SHIM = """#!/bin/sh
 # installed by ship-loop plan-guard
 #
@@ -4475,9 +4762,26 @@ COMMIT_MSG_HOOK_SHIM = """#!/bin/sh
 # Use that command rather than deleting this file: one hook serves every
 # working tree sharing this git directory, and release is what checks whether
 # another run still needs it before removing it.
+if [ -z "${SHIP_LOOP_RUNS_ROOT:-}" ]; then
+  SHIP_LOOP_RUNS_ROOT=@RUNS_ROOT@
+fi
+export SHIP_LOOP_RUNS_ROOT
 PY=$(command -v python3 2>/dev/null || echo /usr/bin/python3)
-exec "$PY" "@PLAN_GUARD@" hook-check --msg-file "$1"
+exec "$PY" @PLAN_GUARD@ hook-check --msg-file "$1"
 """
+
+
+def sh_quote(text: str) -> str:
+    """`text` as one POSIX sh word: single-quoted, any single quote spliced in."""
+    return "'" + text.replace("'", "'\\''") + "'"
+
+
+def hook_body() -> str:
+    values = {
+        "PLAN_GUARD": sh_quote(str(Path(__file__).resolve())),
+        "RUNS_ROOT": sh_quote(os.path.abspath(str(runs_root()))),
+    }
+    return re.sub(r"@(PLAN_GUARD|RUNS_ROOT)@", lambda m: values[m.group(1)], COMMIT_MSG_HOOK_SHIM)
 
 
 def hook_target(man) -> Path:
@@ -4496,7 +4800,7 @@ def cmd_install_hook(args):
     target = hook_target(man)
     secure_dir_parent = target.parent
     secure_dir_parent.mkdir(parents=True, exist_ok=True)
-    body = COMMIT_MSG_HOOK_SHIM.replace("@PLAN_GUARD@", str(Path(__file__).resolve()))
+    body = hook_body()
 
     backup = target.parent / "commit-msg.pre-ship-loop"
     if target.exists():
@@ -5286,6 +5590,15 @@ def cmd_hook_check(args):
     message = Path(args.msg_file).read_text(encoding="utf-8", errors="replace")
     units = TRAILER_UNIT_RE.findall(message)
     tokens = TRAILER_TOKEN_RE.findall(message)
+    fixes = TRAILER_FIX_RE.findall(message)
+    if fixes:
+        if units:
+            sys.stderr.write(
+                "plan-guard: this commit names both a unit (%s) and a driver fix (%s); a "
+                "commit carries exactly one Plan-Unit trailer\n" % (units[-1], fixes[-1])
+            )
+            return 1
+        return check_fix_commit(run_id, fixes[-1], tokens, repo)
     if not units or not tokens:
         sys.stderr.write(
             "plan-guard: run '%s' is active, so this commit needs both trailers:\n"
@@ -5294,7 +5607,9 @@ def cmd_hook_check(args):
             "    plan-guard.py verdict --run-id %s --unit <U-ID> --file <json>\n"
             "or record a deliberate exception:\n"
             "    plan-guard.py override --run-id %s --unit <U-ID> --reason \"<why>\"\n"
-            % (run_id, run_id, run_id)
+            "or, for a driver fix that spans units:\n"
+            "    plan-guard.py fix-commit --run-id %s --reason \"<why>\" --paths-from <file>\n"
+            % (run_id, run_id, run_id, run_id)
         )
         return 1
     unit, token = units[-1], tokens[-1]
@@ -5314,6 +5629,65 @@ def cmd_hook_check(args):
         )
         return 1
     if staged_claim_refusal(man, unit, repo, run_id):
+        return 1
+    return 0
+
+
+def check_fix_commit(run_id: str, fix_id: str, tokens, repo: Path) -> int:
+    """Accept a `Plan-Unit: FIX-<n>` commit only with that fix's token, used
+    once, staging exactly the paths `fix-commit` recorded."""
+    if not tokens:
+        sys.stderr.write(
+            "plan-guard: Plan-Unit: %s needs its Ship-Token; print a fix's token with:\n"
+            "    plan-guard.py fix-commit --run-id %s --reason \"<why>\" --paths-from <file>\n"
+            % (fix_id, run_id)
+        )
+        return 1
+    try:
+        # Read, check and mark used under one run lock, so two commits racing
+        # on the same token cannot both see it unused.
+        with run_lock(run_id):
+            man = load_manifest(run_id)
+            fix = find_fix(man, fix_id)
+            if fix is None:
+                sys.stderr.write(
+                    "plan-guard: run '%s' has no driver fix %s on record; record one with:\n"
+                    "    plan-guard.py fix-commit --run-id %s --reason \"<why>\" --paths-from <file>\n"
+                    % (run_id, fix_id, run_id)
+                )
+                return 1
+            if tokens[-1] != fix.get("token"):
+                sys.stderr.write(
+                    "plan-guard: Ship-Token does not match the token recorded for %s\n" % fix_id
+                )
+                return 1
+            if fix.get("committed_at"):
+                sys.stderr.write(
+                    "plan-guard: the token of %s was already used by a commit at %s; a fix "
+                    "token commits once. Record the further change as a new fix: "
+                    "plan-guard.py fix-commit --run-id %s ...\n"
+                    % (fix_id, fix["committed_at"], run_id)
+                )
+                return 1
+            staged = set(staged_paths(repo))
+            recorded = set(fix.get("paths") or [])
+            missing = sorted(recorded - staged)
+            extra = sorted(staged - recorded)
+            if missing or extra:
+                sys.stderr.write(
+                    "plan-guard: %s commits exactly the paths it recorded (%s);%s%s\n"
+                    % (
+                        fix_id,
+                        ", ".join(sorted(recorded)),
+                        " staged but not recorded: %s;" % ", ".join(extra) if extra else "",
+                        " recorded but not staged: %s;" % ", ".join(missing) if missing else "",
+                    )
+                )
+                return 1
+            fix["committed_at"] = now_ts()
+            save_manifest(man)
+    except (Operational, TrustFailure) as exc:
+        sys.stderr.write("plan-guard: active run '%s' is unusable: %s\n" % (run_id, exc))
         return 1
     return 0
 
@@ -5484,9 +5858,28 @@ def build_parser():
         action="store_true",
         help="the uncommitted units by fan-out (dependents, transitive), most first, with "
         "state, waits_on, since, spawn counts, and alerts for idle top units "
-        "(IDLE_ALERT_MINUTES; PLAN_GUARD_NOW fixes the clock)",
+        "(IDLE_ALERT_MINUTES; PLAN_GUARD_NOW fixes the clock) and for CPU jobs of "
+        "tools/bin/cpu running past LONG_LEG_MINUTES or using over 1.5 times their width "
+        "(PLAN_GUARD_CPU_CMD replaces that command, for tests only)",
     )
     p.set_defaults(func=cmd_status)
+
+    fix_help = (
+        "record a driver fix that spans units (reason, exact paths, optional proof digest), "
+        "log it as a decision, and print FIX_TOKEN with the trailers "
+        "'Plan-Unit: FIX-<n>' and 'Ship-Token: <token>'; the token commits once, exactly "
+        "those paths, and the audit lists the fix under driver_fixes"
+    )
+    p = sub.add_parser("fix-commit", help=fix_help, description=fix_help)
+    p.add_argument("--run-id", required=True)
+    p.add_argument("--reason", required=True)
+    p.add_argument(
+        "--paths-from",
+        required=True,
+        help="file listing the repo-relative paths the fix commits, one per line",
+    )
+    p.add_argument("--proof", help="file whose sha256 is recorded (e.g. a fresh-build check's output)")
+    p.set_defaults(func=cmd_fix_commit)
 
     p = sub.add_parser("install-hook", help="install the commit-msg gate")
     p.add_argument("--run-id", required=True)

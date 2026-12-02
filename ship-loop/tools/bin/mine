@@ -3,13 +3,18 @@
 #
 # Usage:
 #   mine [--since ISO8601] [--out DIR] [--min-agents N] [--min-minutes M]
-#        [--top K] [--compare DIR] PATH...
+#        [--top K] [--compare DIR] [--cpu-log FILE] PATH...
 #   PATH is a directory (searched recursively for *.jsonl) or a transcript file.
 #   --out         default ./mine-<UTC date-time>
 #   --min-agents  default MINE_MIN_AGENTS or 5
 #   --min-minutes default MINE_MIN_MINUTES or 30
 #   --top         rows per table in report.md, default 25
 #   --since       ignore events before this time
+#   --cpu-log FILE a jobs.tsv written by `cpu` (label width start_epoch
+#                 wall_seconds cpu_seconds cores_used): cpu.tsv and a report
+#                 section list per label the jobs, wall minutes and cores_used
+#                 against width; a job using over 1.5 x its width is proposed
+#                 for a corrected width.
 #   --compare DIR an earlier --out: patterns.tsv gets the previous calls per
 #                 agent and the change in %, so a pattern turned into a tool
 #                 shows a fall.
@@ -19,7 +24,14 @@
 # agents.tsv, rereads.tsv, totals.tsv and report.md (with a Proposals section).
 # Quoted strings, paths, ids, numbers and values of credential-like flags are
 # normalized away, so no output holds the text of a command's strings.
-# Configuration: MINE_MIN_AGENTS, MINE_MIN_MINUTES, MINE_REFUSAL_RE (default
+# Test files: for Bash calls whose result shows a test summary (vitest, jest,
+# go, cargo: files or packages; pytest, PHPUnit print tests only: column
+# `tests`), calls.tsv has test_files and tests; patterns.tsv has the max and
+# median test files per call. A pattern with MINE_WIDE_TEST_CALLS (default 3)
+# calls of at least MINE_WIDE_TEST_FILES (default 50) test files is proposed
+# for a narrower test command.
+# Configuration: MINE_MIN_AGENTS, MINE_MIN_MINUTES, MINE_WIDE_TEST_FILES,
+# MINE_WIDE_TEST_CALLS, MINE_REFUSAL_RE (default
 # (?i)hook|blocked|denied|not allowed|refus), MINE_TIMEOUT_RE (default
 # (?i)timed out|timeout|exceeded.*limit). Each file is read in one streaming
 # jq pass; nothing is held in memory across files.
@@ -28,7 +40,8 @@ export LC_ALL=C
 here=$(dirname "$(readlink -f "$0")")
 . "$here/_conf.sh"
 
-since=0; out=; min_agents="${MINE_MIN_AGENTS:-5}"; min_minutes="${MINE_MIN_MINUTES:-30}"; top=25; compare=
+since=0; out=; min_agents="${MINE_MIN_AGENTS:-5}"; min_minutes="${MINE_MIN_MINUTES:-30}"; top=25; compare=; cpu_log=
+wide_files="${MINE_WIDE_TEST_FILES:-50}"; wide_calls="${MINE_WIDE_TEST_CALLS:-3}"
 paths=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -39,13 +52,16 @@ while [ $# -gt 0 ]; do
     --min-minutes) [ $# -ge 2 ] || usage_exit "$0"; min_minutes="$2"; shift 2 ;;
     --top) [ $# -ge 2 ] || usage_exit "$0"; top="$2"; shift 2 ;;
     --compare) [ $# -ge 2 ] || usage_exit "$0"; compare="$2"; shift 2 ;;
+    --cpu-log) [ $# -ge 2 ] || usage_exit "$0"; cpu_log="$2"; shift 2 ;;
     -*) usage_exit "$0" ;;
     *) paths+=("$1"); shift ;;
   esac
 done
 [ "${#paths[@]}" -ge 1 ] || usage_exit "$0"
+[[ "$wide_files" =~ ^[0-9]+$ ]] && [[ "$wide_calls" =~ ^[0-9]+$ ]] || usage_exit "$0"
 [[ "$min_agents" =~ ^[0-9]+$ ]] && [[ "$min_minutes" =~ ^[0-9]+$ ]] && [[ "$top" =~ ^[0-9]+$ ]] || usage_exit "$0"
 if [ -n "$compare" ] && [ ! -f "$compare/patterns.tsv" ]; then echo "mine: $compare/patterns.tsv not found" >&2; exit 64; fi
+if [ -n "$cpu_log" ] && [ ! -f "$cpu_log" ]; then echo "mine: $cpu_log not found" >&2; exit 64; fi
 refusal_re="${MINE_REFUSAL_RE:-(?i)hook|blocked|denied|not allowed|refus}"
 timeout_re="${MINE_TIMEOUT_RE:-(?i)timed out|timeout|exceeded.*limit}"
 [ -n "$out" ] || out="./mine-$(date -u +%Y%m%dT%H%M%SZ)"
@@ -59,7 +75,7 @@ nfiles=$(wc -l < "$list")
 [ "$nfiles" -gt 0 ] || { echo "mine: no transcripts found" >&2; exit 1; }
 
 printf 'agent\tcalls\tfailures\trefusals\ttokens\twall_seconds\tidle_gaps\tidle_minutes\n' > "$out/agents.tsv"
-printf 'agent\tid\ttool\tpattern\thead\tstart\tend\terror\trefusal\ttimeout\tfile\toffset\tlimit\ttokens\tcontext\trefusal_message\tpolled_file\n' > "$out/calls.tsv"
+printf 'agent\tid\ttool\tpattern\thead\tstart\tend\terror\trefusal\ttimeout\tfile\toffset\tlimit\ttokens\tcontext\trefusal_message\tpolled_file\ttest_files\ttests\n' > "$out/calls.tsv"
 while IFS= read -r f; do
   a=$(basename "$f" .jsonl)
   jq -n -R -r --arg agent "$a" --argjson since "$since" --arg refusal_re "$refusal_re" --arg timeout_re "$timeout_re" \
@@ -125,26 +141,40 @@ END {
 }' "$out/calls.tsv"
 for f in patterns sequences refusals rereads; do [ -f "$out/$f.raw" ] || : > "$out/$f.raw"; done
 
+# test files per call of each pattern: max, median, and the calls that ran at
+# least MINE_WIDE_TEST_FILES; joined to patterns.raw as three more columns
+awk -F'\t' 'NR > 1 && $18 != "" { print $4 "\t" $18 }' "$out/calls.tsv" | sort -t$'\t' -k1,1 -k2,2n | awk -F'\t' -v wide="$wide_files" '
+  function flush() { if (n) printf "%s\t%d\t%d\t%d\n", p, mx, v[int((n + 1) / 2)], w }
+  $1 != p { flush(); p = $1; n = 0; w = 0; mx = 0 }
+  { n++; v[n] = $2; mx = $2; if ($2 >= wide) w++ }
+  END { flush() }' > "$out/testfiles.raw"
+awk -F'\t' -v OFS='\t' 'FILENAME == ARGV[1] { m[$1] = $2 OFS $3 OFS $4; next } { print $0, (($1 in m) ? m[$1] : OFS) OFS }' "$out/testfiles.raw" "$out/patterns.raw" > "$out/patterns.joined"
+mv "$out/patterns.joined" "$out/patterns.raw"
+
 awk -F'\t' 'NR>1{t+=$5; w+=$6; g+=$7; gm+=$8} END{printf "tokens\t%d\nwall_hours\t%.1f\nidle_gaps\t%d\nidle_minutes\t%d\n", t, w/3600, g, gm}' "$out/agents.tsv" >> "$out/totals.tsv"
 echo "median_context_tokens	$median" >> "$out/totals.tsv"
 
 # patterns.tsv, with the comparison columns when --compare is given
 if [ -n "$compare" ]; then
-  printf 'pattern\ttool\tagents\tcalls\tcalls_per_agent\tminutes\tfailures\tprev_calls_per_agent\tchange_pct\n' > "$out/patterns.tsv"
+  printf 'pattern\ttool\tagents\tcalls\tcalls_per_agent\tminutes\tfailures\tprev_calls_per_agent\tchange_pct\tmax_test_files\tmedian_test_files\twide_calls\n' > "$out/patterns.tsv"
   prevn=$(( $(wc -l < "$compare/agents.tsv" 2>/dev/null || echo 1) - 1 ))
   awk -F'\t' -v OFS='\t' -v prevn="$prevn" -v prevfile="$compare/patterns.tsv" '
     BEGIN { while ((getline line < prevfile) > 0) { split(line, c, "\t"); if (c[1] != "pattern") { prev[c[1]] = c[4]; ptl[c[1]] = c[2] } } }
-    function pct(cur, pv) { if (pv == 0) return (cur > 0 ? "new" : "0"); return sprintf("%.0f", (cur - pv) / pv * 100) }
-    { seen[$1] = 1; pv = (prevn > 0 && ($1 in prev)) ? prev[$1] / prevn : 0; print $0, sprintf("%.3f", pv), pct($5, pv) }
-    END { for (p in prev) if (!(p in seen)) { pv = prevn > 0 ? prev[p] / prevn : 0; print p, ptl[p], 0, 0, "0.000", "0.0", 0, sprintf("%.3f", pv), "-100" } }' "$out/patterns.raw" \
+    function pct(cur, pv,    r) { if (pv == 0) return (cur > 0 ? "new" : "0"); r = sprintf("%.0f", (cur - pv) / pv * 100); return (r == "-0") ? "0" : r }
+    { seen[$1] = 1; pv = (prevn > 0 && ($1 in prev)) ? prev[$1] / prevn : 0; print $1, $2, $3, $4, $5, $6, $7, sprintf("%.3f", pv), pct($5, pv), $8, $9, $10 }
+    END { for (p in prev) if (!(p in seen)) { pv = prevn > 0 ? prev[p] / prevn : 0; print p, ptl[p], 0, 0, "0.000", "0.0", 0, sprintf("%.3f", pv), "-100", "", "", "" } }' "$out/patterns.raw" \
     | sort -t"$(printf '\t')" -k4,4nr -k1,1 >> "$out/patterns.tsv"
 else
-  printf 'pattern\ttool\tagents\tcalls\tcalls_per_agent\tminutes\tfailures\n' > "$out/patterns.tsv"
+  printf 'pattern\ttool\tagents\tcalls\tcalls_per_agent\tminutes\tfailures\tmax_test_files\tmedian_test_files\twide_calls\n' > "$out/patterns.tsv"
   sort -t"$(printf '\t')" -k4,4nr -k1,1 "$out/patterns.raw" >> "$out/patterns.tsv"
 fi
 { printf 'sequence\tsteps\tagents\tcalls\tminutes\n'; sort -t$'\t' -k4,4nr -k1,1 "$out/sequences.raw"; } > "$out/sequences.tsv"
 { printf 'message\tagents\tcalls\n'; sort -t$'\t' -k2,2nr -k3,3nr "$out/refusals.raw"; } > "$out/refusals.tsv"
 { printf 'file\textra_reads\tagents\n'; sort -t$'\t' -k2,2nr "$out/rereads.raw"; } > "$out/rereads.tsv"
+if [ -n "$cpu_log" ]; then
+  { printf 'label\tjobs\twall_minutes\twidth\tcpu_minutes\tcores_used\tmax_cores_used\tover_jobs\treal_width\n'
+    awk -f "$here/_mine_norm.awk" -f "$here/_mine_cpu.awk" "$cpu_log" | sort -t$'\t' -k3,3nr -k1,1; } > "$out/cpu.tsv"
+fi
 rm -f "$out"/*.raw
 
 source_report() { . "$here/_mine_report.sh"; }

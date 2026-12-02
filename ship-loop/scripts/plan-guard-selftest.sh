@@ -48,6 +48,10 @@ fi
 PY=/usr/bin/python3
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/plan-guard-selftest.XXXXXX")"
 export SHIP_LOOP_RUNS_ROOT="$WORK/runs"
+# status --order reads the CPU token pool through tools/bin/cpu; point it at a
+# pool of our own, never at the pool of a build running on this machine.
+export CPU_POOL_DIR="$WORK/cpu-pool"
+unset PLAN_GUARD_CPU_CMD
 ERR="$WORK/stderr"
 REPO="$WORK/repo"
 RUN="selftest-run"
@@ -4241,6 +4245,269 @@ grep -q rpr-b "$RPR_POINTER" || fail "reap: packet's own run should stay registe
 expect PREPARED 0 -- "$PY" "$GUARD" packet --run-id rpr-b --unit U1
 if grep -q rpr-a "$RPR_POINTER"; then fail "reap: packet should reap the stale record once its lock is free"; fi
 expect RELEASED 0 -- "$PY" "$GUARD" release --all --repo "$RPR"
+
+# ===== Long-leg alarm: status --order names CPU jobs that run long or use more cores than their tokens
+LL="$WORK/longleg"
+new_fixture_repo "$LL"
+cat >"$LL/plan.md" <<'PLAN'
+## Implementation Units
+
+### U1. Only unit
+
+**Goal** - g
+**Dependencies** - none
+**Files** - `l1.txt`
+**Approach** - straight-line
+PLAN
+expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id ll-run --plan "$LL/plan.md" --repo "$LL"
+FAKE_CPU="$WORK/fake-cpu"
+export FAKE_CPU_OUT="$WORK/fake-cpu.json" FAKE_CPU_RC=0
+cat >"$FAKE_CPU" <<'SH'
+#!/bin/sh
+[ "$1 $2" = "status --json" ] || { echo "fake cpu: unexpected arguments: $*" >&2; exit 64; }
+[ "$FAKE_CPU_RC" = 0 ] || { echo "fake cpu: pool broken" >&2; exit "$FAKE_CPU_RC"; }
+cat "$FAKE_CPU_OUT"
+SH
+chmod +x "$FAKE_CPU"
+# Two jobs sit exactly on the limits (30 minutes; 3.0 cores on width 2), which are not over them.
+printf '%s\n' '{"pool":20,"held":9,"jobs":[{"label":"mutation U3","width":4,"pid":11,"since":1,"minutes":45.5,"cores_used":3.1},{"label":"coverage U4","width":2,"pid":12,"since":1,"minutes":5,"cores_used":7.25},{"label":"unit tests U5","width":1,"pid":13,"since":1,"minutes":12,"cores_used":null},{"label":"edge","width":2,"pid":14,"since":1,"minutes":30,"cores_used":3.0}]}' >"$FAKE_CPU_OUT"
+ll_alerts() {  # $1 = kind: the labels of that kind's alerts, in order
+  printf '%s\n' "$LAST_OUT" | sed -n '2p' | "$PY" -c 'import json,sys;print(" | ".join(a["label"] for a in json.load(sys.stdin)["alerts"] if a.get("kind")==sys.argv[1]))' "$1"
+}
+PLAN_GUARD_CPU_CMD="$FAKE_CPU" expect STATUS 0 -- "$PY" "$GUARD" status --run-id ll-run --order
+[ "$(ll_alerts long_leg)" = "mutation U3" ] || fail "long leg: only the 45.5-minute job is past 30 minutes (got '$(ll_alerts long_leg)')"
+[ "$(ll_alerts over_width)" = "coverage U4" ] || fail "long leg: only 7.25 cores on width 2 is over 1.5 times (got '$(ll_alerts over_width)')"
+[ "$(jget '["notes"]')" = "[]" ] || fail "long leg: a readable pool leaves no note"
+[ "$(jget '["long_leg_minutes"]')" = "30" ] || fail "long leg: the default is 30 minutes"
+LL_TEXT="$(printf '%s\n' "$LAST_OUT" | sed -n '2p' | "$PY" -c 'import json,sys;print("\n".join(a["text"] for a in json.load(sys.stdin)["alerts"]))')"
+printf '%s\n' "$LL_TEXT" | grep "mutation U3" | grep "45.5 minutes" | grep "width 4" | grep -q "cores used 3.10" \
+  || fail "long leg: the alert names label, minutes, width and cores used (got: $LL_TEXT)"
+printf '%s\n' "$LL_TEXT" | grep "coverage U4" | grep "7.25 cores" | grep "2 token" | grep -q "5.0 minutes" \
+  || fail "long leg: the width alert names label, cores used, width and minutes (got: $LL_TEXT)"
+printf 'LONG_LEG_MINUTES=10\n' >"$LL/.plan-guard.conf"
+PLAN_GUARD_CPU_CMD="$FAKE_CPU" expect STATUS 0 -- "$PY" "$GUARD" status --run-id ll-run --order
+[ "$(ll_alerts long_leg)" = "mutation U3 | unit tests U5 | edge" ] || fail "long leg: LONG_LEG_MINUTES is read from the config (got '$(ll_alerts long_leg)')"
+printf 'LONG_LEG_MINUTES=60\n' >"$LL/.plan-guard.conf"
+PLAN_GUARD_CPU_CMD="$FAKE_CPU" expect STATUS 0 -- "$PY" "$GUARD" status --run-id ll-run --order
+[ -z "$(ll_alerts long_leg)" ] || fail "long leg: nothing runs past 60 minutes"
+rm "$LL/.plan-guard.conf"
+# A pool that cannot be read costs the alerts, never the status: one note says why.
+FAKE_CPU_RC=3 PLAN_GUARD_CPU_CMD="$FAKE_CPU" expect STATUS 0 -- "$PY" "$GUARD" status --run-id ll-run --order
+[ -z "$(ll_alerts long_leg)$(ll_alerts over_width)" ] || fail "long leg: a failing cpu command raises no alert"
+[ "$(jget '["notes"].__len__()')" = "1" ] && jget '["notes"][0]' | grep -q "exited 3" \
+  || fail "long leg: a failing cpu command leaves one note naming its exit (got $(jget '["notes"]'))"
+PLAN_GUARD_CPU_CMD="$WORK/no-such-cpu" expect STATUS 0 -- "$PY" "$GUARD" status --run-id ll-run --order
+[ "$(jget '["notes"].__len__()')" = "1" ] && jget '["notes"][0]' | grep -q "could not run" \
+  || fail "long leg: a missing cpu command leaves one note (got $(jget '["notes"]'))"
+printf 'pool 20 tokens\n' >"$FAKE_CPU_OUT"
+PLAN_GUARD_CPU_CMD="$FAKE_CPU" expect STATUS 0 -- "$PY" "$GUARD" status --run-id ll-run --order
+jget '["notes"][0]' | grep -q "no JSON" || fail "long leg: text instead of JSON leaves a note"
+# The real helper beside the script, on a pool directory that does not exist yet.
+CPU_POOL_DIR="$WORK/cpu-pool-empty" expect STATUS 0 -- "$PY" "$GUARD" status --run-id ll-run --order
+[ -z "$(ll_alerts long_leg)$(ll_alerts over_width)" ] || fail "long leg: an empty pool raises no alert"
+[ "$(jget '["notes"]')" = "[]" ] || fail "long leg: the real cpu status --json on an empty pool should read cleanly (got $(jget '["notes"]'))"
+expect RELEASED 0 -- "$PY" "$GUARD" release --all --repo "$LL"
+
+# ===== The installed hook carries the runs root: a commit without SHIP_LOOP_RUNS_ROOT is still gated
+HR="$WORK/hookroot"
+new_fixture_repo "$HR"
+cat >"$HR/plan.md" <<'PLAN'
+## Implementation Units
+
+### U1. Only unit
+
+**Goal** - g
+**Dependencies** - none
+**Files** - `hr.txt`
+**Approach** - straight-line
+PLAN
+HR_ROOT="$WORK/runs custom 'root'"   # a space and a single quote: the hook must quote it
+SHIP_LOOP_RUNS_ROOT="$HR_ROOT" expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id hr-run --plan "$HR/plan.md" --repo "$HR"
+SHIP_LOOP_RUNS_ROOT="$HR_ROOT" expect HOOK_INSTALLED 0 -- "$PY" "$GUARD" install-hook --run-id hr-run
+printf 'x\n' >"$HR/hr.txt"
+git -C "$HR" add hr.txt
+set +e
+(cd "$HR" && env -u SHIP_LOOP_RUNS_ROOT git commit -qm "uncertified" >"$WORK/hr-commit.log" 2>&1)
+HR_RC=$?
+set -e
+[ "$HR_RC" != "0" ] || fail "hook root: with SHIP_LOOP_RUNS_ROOT unset, the installed hook let an uncertified commit through"
+grep -q "needs both trailers" "$WORK/hr-commit.log" || fail "hook root: the refusal should be the gate's own ($(cat "$WORK/hr-commit.log"))"
+# The committer's own value still wins: a root with no run in it lets the commit pass.
+(cd "$HR" && SHIP_LOOP_RUNS_ROOT="$WORK/runs-none" git commit -qm "outside any run" >/dev/null 2>&1) \
+  || fail "hook root: the committer's SHIP_LOOP_RUNS_ROOT should win over the installed one"
+SHIP_LOOP_RUNS_ROOT="$HR_ROOT" expect RELEASED 0 -- "$PY" "$GUARD" release --all --repo "$HR"
+
+# ===== fix-commit: a recorded driver fix that spans units, one token, exactly its paths
+FX="$WORK/fixcommit"
+new_fixture_repo "$FX"
+cat >"$FX/plan.md" <<'PLAN'
+## Implementation Units
+
+### U1. First
+
+**Goal** - g
+**Dependencies** - none
+**Files** - `fx/a.txt`
+**Approach** - straight-line
+
+### U2. Second
+
+**Goal** - g
+**Dependencies** - none
+**Files** - `fx/b.txt`
+**Approach** - straight-line
+
+### U3. Third
+
+**Goal** - g
+**Dependencies** - none
+**Files** - `fx/c.txt`
+**Approach** - straight-line
+PLAN
+expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id fx-run --plan "$FX/plan.md" --repo "$FX"
+expect PREPARED 0 -- "$PY" "$GUARD" packet --run-id fx-run --unit U2
+expect CLAIMED 0 -- "$PY" "$GUARD" claim --run-id fx-run --unit U2 --file shared.txt
+expect HOOK_INSTALLED 0 -- "$PY" "$GUARD" install-hook --run-id fx-run
+printf 'fx/a.txt\nshared.txt\n\nfx/a.txt\n' >"$WORK/fx-paths"
+printf 'build ok\n' >"$WORK/fx-proof"
+: >"$WORK/fx-empty"
+printf '../outside.txt\n' >"$WORK/fx-outside"
+printf '/etc/hostname\n' >"$WORK/fx-absolute"
+expect REFUSED 1 -- "$PY" "$GUARD" fix-commit --run-id fx-run --reason "   " --paths-from "$WORK/fx-paths"
+grep -q "reason" "$ERR" || fail "fix-commit: the empty-reason refusal says so"
+expect REFUSED 1 -- "$PY" "$GUARD" fix-commit --run-id fx-run --reason r --paths-from "$WORK/fx-empty"
+grep -q "lists no paths" "$ERR" || fail "fix-commit: the empty-list refusal says so"
+expect REFUSED 1 -- "$PY" "$GUARD" fix-commit --run-id fx-run --reason r --paths-from "$WORK/fx-missing"
+grep -q "not readable" "$ERR" || fail "fix-commit: the unreadable-list refusal says so"
+expect REFUSED 1 -- "$PY" "$GUARD" fix-commit --run-id fx-run --reason r --paths-from "$WORK/fx-outside"
+grep -q "not a path inside the repository" "$ERR" || fail "fix-commit: a path outside the repository is refused"
+expect REFUSED 1 -- "$PY" "$GUARD" fix-commit --run-id fx-run --reason r --paths-from "$WORK/fx-absolute"
+expect REFUSED 1 -- "$PY" "$GUARD" fix-commit --run-id fx-run --reason r --paths-from "$WORK/fx-paths" --proof "$WORK/fx-no-proof"
+expect STATUS 0 -- "$PY" "$GUARD" status --run-id fx-run
+[ "$(jget '["driver_fixes"]')" = "[]" ] || fail "fix-commit: a refusal records nothing"
+expect FIX_TOKEN 0 -- "$PY" "$GUARD" fix-commit --run-id fx-run --reason "the shared helper broke U1 and U2" \
+  --paths-from "$WORK/fx-paths" --proof "$WORK/fx-proof"
+[ "$(jget '["fix"]')" = "FIX-1" ] || fail "fix-commit: the first fix is FIX-1"
+[ "$(jget '["paths"]')" = "['fx/a.txt', 'shared.txt']" ] || fail "fix-commit: paths normalized, blank lines and repeats dropped (got $(jget '["paths"]'))"
+[ "$(jget '["units_touched"]')" = "['U1', 'U2']" ] || fail "fix-commit: U1 by declared file, U2 by claim (got $(jget '["units_touched"]'))"
+[ "$(jget '["proof_sha256"]')" = "$(sha256sum "$WORK/fx-proof" | cut -d' ' -f1)" ] || fail "fix-commit: the proof's sha256 is recorded"
+FX_TOKEN="$(jget '["commit_token"]')"
+[ "$(jget '["trailers"]')" = "['Plan-Unit: FIX-1', 'Ship-Token: $FX_TOKEN']" ] || fail "fix-commit: prints the trailers to use"
+grep '"kind":"decision"' "$SHIP_LOOP_RUNS_ROOT/fx-run/log.jsonl" | grep "FIX-1" | grep -q "the shared helper broke" \
+  || fail "fix-commit: the fix is logged as a decision with its reason"
+expect STATUS 0 -- "$PY" "$GUARD" status --run-id fx-run
+[ "$(jget '["driver_fixes"][0]["id"]')" = "FIX-1" ] || fail "fix-commit: status shows the fix"
+printf '%s\n' "$LAST_OUT" | grep -q "$FX_TOKEN" && fail "fix-commit: status must not print the fix's token"
+expect STATUS 0 -- "$PY" "$GUARD" status --run-id fx-run --order
+[ "$(jget '["driver_fixes"][0]["reason"]')" = "the shared helper broke U1 and U2" ] || fail "fix-commit: status --order shows the fix"
+fx_commit() {  # $1 = log name, then the trailer lines
+  _fx_log="$WORK/fx-$1.log"; shift
+  set +e
+  (cd "$FX" && git commit -q -m "fix: shared helper
+
+$*" >"$_fx_log" 2>&1)
+  FX_RC=$?
+  set -e
+}
+mkdir -p "$FX/fx"
+printf 'a\n' >"$FX/fx/a.txt"; printf 's\n' >"$FX/shared.txt"; printf 'e\n' >"$FX/extra.txt"
+git -C "$FX" add fx/a.txt
+fx_commit missing "Plan-Unit: FIX-1
+Ship-Token: $FX_TOKEN"
+[ "$FX_RC" != "0" ] && grep -q "recorded but not staged: shared.txt" "$WORK/fx-missing.log" \
+  || fail "fix hook: a recorded path left unstaged is refused by name ($(cat "$WORK/fx-missing.log"))"
+git -C "$FX" add shared.txt extra.txt
+fx_commit extra "Plan-Unit: FIX-1
+Ship-Token: $FX_TOKEN"
+[ "$FX_RC" != "0" ] && grep -q "staged but not recorded: extra.txt" "$WORK/fx-extra.log" \
+  || fail "fix hook: a staged extra file is refused by name ($(cat "$WORK/fx-extra.log"))"
+git -C "$FX" reset -q extra.txt
+fx_commit notoken "Plan-Unit: FIX-1"
+[ "$FX_RC" != "0" ] && grep -q "needs its Ship-Token" "$WORK/fx-notoken.log" || fail "fix hook: no token is refused"
+fx_commit wrongtoken "Plan-Unit: FIX-1
+Ship-Token: 0123456789abcdef0123456789abcdef"
+[ "$FX_RC" != "0" ] && grep -q "does not match" "$WORK/fx-wrongtoken.log" || fail "fix hook: a wrong token is refused"
+fx_commit unrecorded "Plan-Unit: FIX-9
+Ship-Token: $FX_TOKEN"
+[ "$FX_RC" != "0" ] && grep -q "no driver fix FIX-9" "$WORK/fx-unrecorded.log" || fail "fix hook: an unrecorded fix id is refused"
+fx_commit both "Plan-Unit: FIX-1
+Plan-Unit: U1
+Ship-Token: $FX_TOKEN"
+[ "$FX_RC" != "0" ] && grep -q "exactly one Plan-Unit" "$WORK/fx-both.log" || fail "fix hook: a unit and a fix in one commit is refused"
+fx_commit ok "Plan-Unit: FIX-1
+Ship-Token: $FX_TOKEN"
+[ "$FX_RC" = "0" ] || fail "fix hook: the recorded paths with the fix's token are accepted ($(cat "$WORK/fx-ok.log"))"
+FX_SHA="$(git -C "$FX" rev-parse --short=12 HEAD)"
+printf 'a2\n' >"$FX/fx/a.txt"; printf 's2\n' >"$FX/shared.txt"
+git -C "$FX" add fx/a.txt shared.txt
+fx_commit reuse "Plan-Unit: FIX-1
+Ship-Token: $FX_TOKEN"
+[ "$FX_RC" != "0" ] && grep -q "already used" "$WORK/fx-reuse.log" || fail "fix hook: a fix token commits once ($(cat "$WORK/fx-reuse.log"))"
+git -C "$FX" reset -q --hard HEAD
+expect STATUS 0 -- "$PY" "$GUARD" status --run-id fx-run
+[ "$(jget '["driver_fixes"][0]["committed_at"]')" != "None" ] || fail "fix hook: an accepted commit marks the fix committed"
+# A FIX trailer committed around the hook names no recorded fix: it is unattributed, not a driver fix.
+printf 'f\n' >"$FX/forged.txt"; git -C "$FX" add forged.txt
+git -C "$FX" commit -q --no-verify -m "forged
+
+Plan-Unit: FIX-7
+Ship-Token: $FX_TOKEN"
+expect AUDIT_DRIFT 1 -- "$PY" "$GUARD" audit --run-id fx-run
+[ "$(jget '["driver_fixes"][0]["fix"]')" = "FIX-1" ] || fail "fix audit: the fix is listed under driver_fixes"
+[ "$(jget '["driver_fixes"][0]["commits"]')" = "['$FX_SHA']" ] || fail "fix audit: the fix's commit is found from git (got $(jget '["driver_fixes"][0]["commits"]'))"
+[ "$(jget '["driver_fixes"][0]["reason"]')" = "the shared helper broke U1 and U2" ] || fail "fix audit: the reason is listed"
+[ "$(jget '["driver_fixes"][0]["units_touched"]')" = "['U1', 'U2']" ] || fail "fix audit: the units touched are listed"
+[ "$(jget '["driver_fixes"][0]["files_not_recorded"]')" = "[]" ] || fail "fix audit: the commit held only recorded paths"
+FX_UNATTR="$(printf '%s\n' "$LAST_OUT" | sed -n '2p' | "$PY" -c 'import json,sys;print(" ".join(c["subject"] for c in json.load(sys.stdin)["unattributed_commits"]))')"
+[ "$FX_UNATTR" = "forged" ] || fail "fix audit: only the forged FIX commit is unattributed (got '$FX_UNATTR')"
+printf '%s\n' "$LAST_OUT" | sed -n '2p' | grep -q "driver_fixes counts as drift" || fail "fix audit: an advisory says why driver fixes are drift"
+"$PY" "$GUARD" fix-commit --help | grep -q -- "--paths-from" || fail "help: fix-commit shows --paths-from"
+expect RELEASED 0 -- "$PY" "$GUARD" release --all --repo "$FX"
+
+# A run that is otherwise clean drifts on a driver fix alone: it has to be read, like an override.
+FXA="$WORK/fixaudit"
+new_fixture_repo "$FXA"
+cat >"$FXA/plan.md" <<'PLAN'
+## Implementation Units
+
+### U1. Only unit
+
+**Goal** - g
+**Dependencies** - none
+**Files** - `fa.txt`
+**Approach** - straight-line
+PLAN
+expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id fxa-run --plan "$FXA/plan.md" --repo "$FXA"
+FXA_DIGEST="$("$PY" "$GUARD" status --run-id fxa-run | sed -n '2p' | "$PY" -c 'import json,sys;print(json.load(sys.stdin)["plan_digest"])')"
+expect HOOK_INSTALLED 0 -- "$PY" "$GUARD" install-hook --run-id fxa-run
+expect PREPARED 0 -- "$PY" "$GUARD" packet --run-id fxa-run --unit U1
+printf 'a\n' >"$FXA/fa.txt"
+git -C "$FXA" add fa.txt
+printf '{"terminal_status":"completed","summary":"fa","changed_files":["fa.txt"],"evidence":["ok"],"scope_expansion":null}\n' >"$WORK/fxa-r.json"
+expect RESULT_RECORDED 0 -- "$PY" "$GUARD" result --run-id fxa-run --unit U1 --file "$WORK/fxa-r.json"
+printf '{"unit":"U1","plan_digest":"%s","verdict":"conforms","extra_work":[],"missing_work":[]}\n' "$FXA_DIGEST" >"$WORK/fxa-v.json"
+expect VERDICT_CLEAN 0 -- "$PY" "$GUARD" verdict --run-id fxa-run --unit U1 --file "$WORK/fxa-v.json"
+FXA_TOK="$(jget '["commit_token"]')"
+(cd "$FXA" && git commit -q -m "feat: fa
+
+Plan-Unit: U1
+Ship-Token: $FXA_TOK") || fail "fix audit: the certified unit commit was refused"
+expect AUDIT_CLEAN 0 -- "$PY" "$GUARD" audit --run-id fxa-run
+[ "$(jget '["driver_fixes"]')" = "[]" ] || fail "fix audit: a clean run reports driver_fixes as an empty list"
+printf 'helper.txt\nfa.txt\n' >"$WORK/fxa-paths"
+expect FIX_TOKEN 0 -- "$PY" "$GUARD" fix-commit --run-id fxa-run --reason "shared helper" --paths-from "$WORK/fxa-paths"
+FXA_FIX="$(jget '["commit_token"]')"
+[ "$(jget '["units_touched"]')" = "[]" ] || fail "fix audit: U1 is committed, so its file fa.txt touches no open unit"
+printf 'h\n' >"$FXA/helper.txt"; printf 'a2\n' >"$FXA/fa.txt"
+git -C "$FXA" add helper.txt fa.txt
+(cd "$FXA" && git commit -q -m "fix: helper
+
+Plan-Unit: FIX-1
+Ship-Token: $FXA_FIX") || fail "fix audit: the recorded fix commit was refused"
+expect AUDIT_DRIFT 1 -- "$PY" "$GUARD" audit --run-id fxa-run
+[ "$(jget '["driver_fixes"][0]["paths"]')" = "['helper.txt', 'fa.txt']" ] || fail "fix audit: the drift is the driver fix"
+[ "$(jget '["unattributed_commits"]')" = "[]" ] || fail "fix audit: a recorded fix commit is not unattributed"
+expect RELEASED 0 -- "$PY" "$GUARD" release --all --repo "$FXA"
 
 if [ "$FAILS" -gt 0 ]; then printf "SELFTEST FAIL: %s failure(s)\n" "$FAILS" >&2; exit 1; fi
 echo "SELFTEST PASS"

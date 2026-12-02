@@ -3,38 +3,80 @@
 #
 # Usage:
 #   cpu cores
-#       Print the cores this process may use: the affinity count (nproc),
-#       capped by the cgroup v2 cpu.max quota, capped by CPU_BUDGET.
+#       Print the cores this process may use: the affinity count (nproc, or
+#       the CPU_AFFINITY list when set), capped by the cgroup v2 cpu.max
+#       quota, capped by CPU_BUDGET.
 #   cpu run --width N [--label TEXT] [--heavy] -- CMD [ARGS...]
 #       Wait until N tokens are free, take them all at once (or none), run
-#       CMD under nice/ionice, release them when CMD ends (also on a signal).
+#       CMD under nice/ionice (and taskset when CPU_AFFINITY is set), release
+#       the tokens when CMD ends (also on a signal), and append one line to
+#       jobs.tsv in the pool directory.
 #       The outer job's width must already count the width of anything it
 #       starts inside: a nested `cpu run` (SHIP_CPU_HELD is set) runs at once,
-#       inside its parent's tokens, and takes none of its own.
-#   cpu status
-#       List live token holders: label, width, pid, since.
+#       inside its parent's tokens and pinning, and takes none of its own.
+#   cpu status [--json]
+#       List live token holders: label, width, pid, since, cores_used (the
+#       CPU seconds of the job's whole process tree divided by its age) and
+#       minutes. OVER marks a job whose cores_used exceeds 1.5 x its width;
+#       LONG a job older than CPU_LONG_MINUTES. --json prints one object:
+#       {"pool":N,"held":N,"jobs":[{"label","width","pid","since","minutes",
+#       "cores_used" (null when it cannot be read)}]}.
+#   cpu reset
+#       Recreate the pool with the size and CPU_AFFINITY of this caller.
+#       Refused (exit 1, holders named) while any job holds tokens.
+#
+# The pool size is fixed when the pool is created (the first `cpu run`, or
+# `cpu reset`): it is written to size in the pool directory with the
+# CPU_AFFINITY used, and every later caller uses those, whatever its own
+# environment computes (one stderr note says so when its own differs).
+# Queue: jobs are served in order of arrival. A job behind the head may take
+# its tokens at once when enough are free right now, as long as the head has
+# waited less than CPU_BACKFILL_MAX seconds; after that nobody passes it.
 #
 # Configuration (environment or .plan-guard.conf):
 #   CPU_BUDGET       pool size; default is `cpu cores` minus CPU_MARGIN
 #   CPU_MARGIN       cores left to others (default 2; the pool is at least 1)
+#   CPU_AFFINITY     taskset list such as 24-47 or 0-3,8: cores counts that
+#                    list and CMD runs under `taskset -c LIST`
 #   CPU_POOL_DIR     token files (default ${XDG_RUNTIME_DIR:-/tmp}/ship-cpu-UID)
 #   CPU_WAIT_MAX     seconds to wait for tokens, 0 = forever; on expiry exit 75
+#   CPU_BACKFILL_MAX seconds a head job may be passed by narrower jobs (default 60)
+#   CPU_LONG_MINUTES minutes after which status marks a job LONG (default 30)
 #   CPU_NICE         nice level for CMD (default 19)
 #   HOST_HEALTH_CMD  with --heavy: run before admission; exit 0 = healthy,
 #                    anything else = hold and check again
 #   HOST_HEALTH_POLL seconds between health checks (default 15)
 # CMD gets SHIP_CPU_WIDTH=N and SHIP_INNER_WORKERS=1 in its environment.
+# jobs.tsv columns: label width start_epoch wall_seconds cpu_seconds cores_used.
 # Exit codes: CMD's own; 64 usage; 75 gave up waiting.
 
 . "$(dirname "$(readlink -f "$0")")/_conf.sh"
+export LC_ALL=C
 
 usage() { usage_exit "$0"; }
 
 pool_dir="${CPU_POOL_DIR:-${XDG_RUNTIME_DIR:-/tmp}/ship-cpu-$(id -u)}"
 
+# the number of cores in a taskset list such as 0-3,8
+affinity_count() {
+  awk -v l="$1" 'BEGIN {
+    n = split(l, a, ","); c = 0
+    for (i = 1; i <= n; i++) {
+      if (a[i] ~ /^[0-9]+$/) c++
+      else if (a[i] ~ /^[0-9]+-[0-9]+$/) { split(a[i], r, "-"); if (r[2] < r[1]) exit 1; c += r[2] - r[1] + 1 }
+      else exit 1
+    }
+    if (c < 1) exit 1
+    print c }'
+}
+
 cores() {
   local n q p line cg
-  n=$(nproc 2>/dev/null || echo 1)
+  if [ -n "${CPU_AFFINITY:-}" ]; then
+    n=$(affinity_count "$CPU_AFFINITY") || { echo "cpu: bad CPU_AFFINITY: $CPU_AFFINITY" >&2; exit 64; }
+  else
+    n=$(nproc 2>/dev/null || echo 1)
+  fi
   cg="${CPU_CGROUP_FILE:-}"
   if [ -z "$cg" ]; then
     local rel
@@ -53,6 +95,7 @@ cores() {
   echo "$n"
 }
 
+
 pool_size() {
   local c m
   if [[ "${CPU_BUDGET:-}" =~ ^[0-9]+$ ]] && [ "$CPU_BUDGET" -ge 1 ]; then echo "$CPU_BUDGET"; return; fi
@@ -63,19 +106,133 @@ pool_size() {
 }
 
 now() { date +%s; }
+now_f() { date +%s.%N; }
+
+# the size fixed in the pool directory, else the size this caller would give it
+stored_size() {
+  local s
+  s=$(cat "$pool_dir/size" 2>/dev/null)
+  if [[ "$s" =~ ^[0-9]+$ ]] && [ "$s" -ge 1 ]; then echo "$s"; else pool_size; fi
+}
+
+# create the pool's size and affinity files when missing (under create.lock)
+ensure_pool() {
+  local cfd
+  mkdir -p "$pool_dir/rec" "$pool_dir/wait" || { echo "cpu: cannot create $pool_dir" >&2; exit 1; }
+  exec {cfd}>"$pool_dir/create.lock"
+  flock -x "$cfd"
+  if ! [[ "$(cat "$pool_dir/size" 2>/dev/null)" =~ ^[0-9]+$ ]]; then
+    write_pool_files
+  fi
+  exec {cfd}>&-
+}
+
+write_pool_files() {
+  pool_size > "$pool_dir/size.new" && mv -f "$pool_dir/size.new" "$pool_dir/size"
+  printf '%s\n' "${CPU_AFFINITY:-}" > "$pool_dir/affinity"
+}
+
+# CPU seconds of each given pid's tree (itself and all descendants, living or
+# already waited for): lines "pid seconds"; one pass over /proc
+tree_cpu() {
+  local clk; clk=$(getconf CLK_TCK 2>/dev/null || echo 100)
+  # cat, not awk, reads /proc: a process ending mid-read must not stop the pass
+  awk -v roots="$*" -v clk="$clk" '
+    { pid = $1; sub(/^.*\) /, ""); ppid[pid] = $2; t[pid] = $12 + $13 + $14 + $15 }
+    END {
+      n = split(roots, R, " ")
+      for (i = 1; i <= n; i++) {
+        sum = 0; delete seen; stack[0] = R[i]; sp = 1; seen[R[i]] = 1
+        while (sp > 0) { cur = stack[--sp]; sum += t[cur]
+          for (p in ppid) if (ppid[p] == cur && !(p in seen)) { seen[p] = 1; stack[sp++] = p } }
+        printf "%s %.3f\n", R[i], sum / clk
+      }
+    }' < <(cat /proc/[0-9]*/stat 2>/dev/null)
+}
 
 status() {
-  local rec label width pid since n=0 held=0
-  mkdir -p "$pool_dir/rec" 2>/dev/null
-  printf 'pool %s tokens\n' "$(pool_size)"
+  local json=0 rec label width pid since started n=0 held=0 size now_t age cpu cores mins flags
+  case "${1:-}" in --json) json=1; shift ;; esac
+  [ $# -eq 0 ] || usage
+  size=$(stored_size)
+  local -a recs=() pids=()
   for rec in "$pool_dir"/rec/*; do
     [ -f "$rec" ] || continue
-    IFS=$'\t' read -r label width pid since < "$rec"
+    IFS=$'\t' read -r label width pid since started 2>/dev/null < "$rec" || continue
     if ! kill -0 "$pid" 2>/dev/null; then rm -f "$rec"; continue; fi
-    n=$((n + 1)); held=$((held + width))
-    printf '%s\twidth=%s\tpid=%s\tsince=%s\n' "$label" "$width" "$pid" "$(date -d "@$since" '+%F %T' 2>/dev/null || echo "$since")"
+    recs+=("$rec"); pids+=("$pid")
   done
+  local -A ticks
+  ticks=()
+  if [ "${#pids[@]}" -gt 0 ]; then
+    while read -r pid cpu; do ticks[$pid]=$cpu; done < <(tree_cpu "${pids[@]}")
+  fi
+  now_t=$(now_f)
+  local rows=""
+  for rec in "${recs[@]}"; do
+    IFS=$'\t' read -r label width pid since started 2>/dev/null < "$rec" || continue
+    [ -n "$started" ] || started="$since"
+    n=$((n + 1)); held=$((held + width))
+    age=$(awk -v a="$now_t" -v b="$started" 'BEGIN { printf "%.3f", a - b }')
+    cores=$(awk -v c="${ticks[$pid]:-}" -v a="$age" 'BEGIN { if (c == "" || a < 1) print "-"; else printf "%.2f", c / a }')
+    mins=$(awk -v a="$age" 'BEGIN { printf "%.2f", a / 60 }')
+    rows+="$label"$'\t'"$width"$'\t'"$pid"$'\t'"$since"$'\t'"$cores"$'\t'"$mins"$'\n'
+  done
+  if [ "$json" = 1 ]; then
+    printf '%s' "$rows" | jq -R -n -c --argjson pool "$size" --argjson held "$held" '
+      [inputs | select(length > 0) | split("\t") | {label: .[0], width: (.[1] | tonumber), pid: (.[2] | tonumber),
+        since: (.[3] | tonumber), minutes: (.[5] | tonumber), cores_used: (if .[4] == "-" then null else (.[4] | tonumber) end)}] as $j
+      | {pool: $pool, held: $held, jobs: $j}'
+    return
+  fi
+  printf 'pool %s tokens\n' "$size"
+  local long="${CPU_LONG_MINUTES:-30}"
+  while IFS=$'\t' read -r label width pid since cores mins; do
+    [ -n "$label" ] || continue
+    flags=$(awk -v c="$cores" -v w="$width" -v m="$mins" -v l="$long" 'BEGIN {
+      if (c != "-" && c > 1.5 * w) printf " OVER"; if (m + 0 > l + 0) printf " LONG" }')
+    printf '%s\twidth=%s\tpid=%s\tsince=%s\tcores_used=%s\tminutes=%s%s\n' "$label" "$width" "$pid" \
+      "$(date -d "@$since" '+%F %T' 2>/dev/null || echo "$since")" "$cores" "$mins" "$flags"
+  done <<<"$rows"
   printf 'held %s tokens by %s jobs\n' "$held" "$n"
+}
+
+reset() {
+  local cfd rec label width pid since started holders=""
+  [ $# -eq 0 ] || usage
+  mkdir -p "$pool_dir/rec" "$pool_dir/wait" || { echo "cpu: cannot create $pool_dir" >&2; exit 1; }
+  exec {cfd}>"$pool_dir/create.lock"
+  flock -x "$cfd"
+  for rec in "$pool_dir"/rec/*; do
+    [ -f "$rec" ] || continue
+    IFS=$'\t' read -r label width pid since started 2>/dev/null < "$rec" || continue
+    kill -0 "$pid" 2>/dev/null || { rm -f "$rec"; continue; }
+    holders+=" $label(pid $pid, width $width)"
+  done
+  if [ -n "$holders" ]; then echo "cpu: cannot reset, tokens are held by:$holders" >&2; exit 1; fi
+  write_pool_files
+  echo "cpu: pool reset to $(cat "$pool_dir/size") tokens"
+  exec {cfd}>&-
+}
+
+# the oldest live ticket in the queue (its file name), dead ones removed
+head_ticket() {
+  local t b
+  for t in "$pool_dir"/wait/*; do
+    [ -e "$t" ] || continue
+    b=${t##*/}
+    if kill -0 "${b#*.}" 2>/dev/null; then echo "$b"; return; fi
+    rm -f "$t"
+  done
+}
+
+# Sets cpu_sample to the CPU seconds of this shell's finished children (the
+# `times` builtin; it must run in the shell itself, not in a command substitution).
+sample_cpu() {
+  local f="$pool_dir/.times.$$"
+  times > "$f"
+  cpu_sample=$(awk 'NR == 2 { for (i = 1; i <= NF; i++) { split($i, a, "m"); s += a[1] * 60 + a[2] } printf "%.3f", s }' "$f")
+  rm -f "$f"
 }
 
 run() {
@@ -91,6 +248,7 @@ run() {
   done
   [[ "$width" =~ ^[1-9][0-9]*$ ]] && [ $# -gt 0 ] || usage
   [ -n "$label" ] || label="$1"
+  label=${label//[$'\t\r\n']/ }
 
   local nicecmd=(nice -n "${CPU_NICE:-19}")
   command -v ionice >/dev/null 2>&1 && nicecmd+=(ionice -c 3)
@@ -99,7 +257,19 @@ run() {
     exec "$@"
   fi
 
-  local pool; pool=$(pool_size)
+  ensure_pool
+  local pool aff own
+  pool=$(stored_size); aff=$(cat "$pool_dir/affinity" 2>/dev/null)
+  own=$(pool_size)
+  # Said only when the caller explicitly asked for something else: a caller that
+  # merely lacks the settings (outside the repository) uses the pool quietly.
+  if { [ -n "${CPU_BUDGET:-}" ] && [ "$own" != "$pool" ]; } || { [ -n "${CPU_AFFINITY:-}" ] && [ "$aff" != "$CPU_AFFINITY" ]; }; then
+    echo "cpu: the pool was created with $pool tokens${aff:+ pinned to $aff}; using that, not $own${CPU_AFFINITY:+ pinned to $CPU_AFFINITY} (cpu reset changes it)" >&2
+  fi
+  if [ -n "$aff" ]; then
+    if command -v taskset >/dev/null 2>&1; then nicecmd+=(taskset -c "$aff")
+    else echo "cpu: taskset not found; the job is not pinned to $aff" >&2; fi
+  fi
   if [ "$width" -gt "$pool" ]; then
     echo "cpu: width $width is bigger than the pool ($pool); using $pool" >&2
     width=$pool
@@ -118,55 +288,70 @@ run() {
     done
   fi
 
-  mkdir -p "$pool_dir/rec" || { echo "cpu: cannot create $pool_dir" >&2; exit 1; }
-  # The queue: only the job at its head tries for tokens, so a wide job is not
-  # starved by narrow ones that keep taking the tokens freed one at a time.
-  local qfd; exec {qfd}>"$pool_dir/queue.lock"
-  if [ "$wait_max" -gt 0 ]; then
-    flock -x -w "$wait_max" "$qfd" || { echo "cpu: gave up waiting in the queue" >&2; exit 75; }
-  else
-    flock -x "$qfd"
-  fi
-  local mfd i fd got fds said=0 delay=0.2 free
+  local child= ticket mine
+  mine="$(date +%s%N).$$"; ticket="$pool_dir/wait/$mine"; : > "$ticket"
+  cleanup() { rm -f "$pool_dir/rec/$$" "$ticket"; }
+  trap cleanup EXIT
+  trap 'exit 143' TERM INT HUP
+  # The queue: the oldest ticket is the head. A job behind it may try for
+  # tokens only while the head has waited less than CPU_BACKFILL_MAX seconds,
+  # so a wide job is not starved by narrow ones that keep taking the tokens
+  # freed one at a time.
+  local backfill_ns h age_ns mfd i fd got fds said=0 delay=0.2 free go
+  backfill_ns=$(( ${CPU_BACKFILL_MAX:-60} * 1000000000 ))
   while :; do
-    exec {mfd}>"$pool_dir/master.lock"
-    flock -x "$mfd"
-    got=0; fds=()
-    for ((i = 0; i < pool && got < width; i++)); do
-      exec {fd}>"$pool_dir/token.$i"
-      if flock -n "$fd"; then fds+=("$fd"); got=$((got + 1)); else exec {fd}>&-; fi
-    done
-    if [ "$got" -ge "$width" ]; then
-      printf '%s\t%s\t%s\t%s\n' "$label" "$width" "$$" "$(now)" > "$pool_dir/rec/$$"
-      exec {mfd}>&- {qfd}>&-
-      break
+    go=1; free=queued
+    h=$(head_ticket)
+    if [ -n "$h" ] && [ "$h" != "$mine" ]; then
+      age_ns=$(( $(date +%s%N) - ${h%%.*} ))
+      [ "$age_ns" -lt "$backfill_ns" ] || go=0
     fi
-    free=$got
-    for fd in "${fds[@]}"; do exec {fd}>&-; done
-    exec {mfd}>&-
+    if [ "$go" = 1 ]; then
+      exec {mfd}>"$pool_dir/master.lock"
+      flock -x "$mfd"
+      got=0; fds=()
+      for ((i = 0; i < pool && got < width; i++)); do
+        exec {fd}>"$pool_dir/token.$i"
+        if flock -n "$fd"; then fds+=("$fd"); got=$((got + 1)); else exec {fd}>&-; fi
+      done
+      if [ "$got" -ge "$width" ]; then
+        printf '%s\t%s\t%s\t%s\t%s\n' "$label" "$width" "$$" "$(now)" "$(now_f)" > "$pool_dir/rec/$$"
+        rm -f "$ticket"
+        exec {mfd}>&-
+        break
+      fi
+      free=$got
+      for fd in "${fds[@]}"; do exec {fd}>&-; done
+      exec {mfd}>&-
+    fi
     if [ "$said" = 0 ]; then echo "cpu: waiting for $width tokens ($free free)" >&2; said=1; fi
     timed_out && { echo "cpu: gave up waiting for $width tokens" >&2; exit 75; }
     sleep "$delay"
     case "$delay" in 0.2) delay=0.5 ;; 0.5) delay=1 ;; 1) delay=2 ;; esac
   done
 
-  local child=
-  cleanup() { rm -f "$pool_dir/rec/$$"; }
   on_signal() { [ -n "$child" ] && kill -TERM "$child" 2>/dev/null; }
   trap on_signal TERM INT HUP
-  trap cleanup EXIT
+  local start start_f cpu0 cpu1 end_f wall cpu cores
+  start=$(now); start_f=$(now_f); sample_cpu; cpu0=$cpu_sample
   SHIP_CPU_WIDTH="$width" SHIP_INNER_WORKERS=1 SHIP_CPU_HELD=1 "${nicecmd[@]}" "$@" <&0 &
   child=$!
   local rc
   wait "$child"; rc=$?
   # a signal interrupts the first wait; wait again for the real exit code
   while kill -0 "$child" 2>/dev/null; do wait "$child"; rc=$?; done
+  end_f=$(now_f); sample_cpu; cpu1=$cpu_sample
+  read -r wall cpu cores < <(awk -v s="$start_f" -v e="$end_f" -v a="$cpu0" -v b="$cpu1" 'BEGIN {
+    w = e - s; c = b - a; if (c < 0) c = 0
+    printf "%.2f %.2f %.2f\n", w, c, (w > 0 ? c / w : 0) }')
+  printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$label" "$width" "$start" "$wall" "$cpu" "$cores" >> "$pool_dir/jobs.tsv"
   exit "$rc"
 }
 
 case "${1:-}" in
   cores) cores ;;
-  status) status ;;
+  status) shift; status "$@" ;;
+  reset) shift; reset "$@" ;;
   run) shift; run "$@" ;;
   *) usage ;;
 esac
