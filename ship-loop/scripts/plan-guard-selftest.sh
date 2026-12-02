@@ -52,6 +52,8 @@ export SHIP_LOOP_RUNS_ROOT="$WORK/runs"
 # pool of our own, never at the pool of a build running on this machine.
 export CPU_POOL_DIR="$WORK/cpu-pool"
 unset PLAN_GUARD_CPU_CMD
+# equip-check reads these; a value from the caller's shell must not leak into the fixtures.
+unset PLAN_GUARD_QUALITY_CMD CPU_AFFINITY PLAN_GUARD_NOW
 ERR="$WORK/stderr"
 REPO="$WORK/repo"
 RUN="selftest-run"
@@ -4508,6 +4510,181 @@ expect AUDIT_DRIFT 1 -- "$PY" "$GUARD" audit --run-id fxa-run
 [ "$(jget '["driver_fixes"][0]["paths"]')" = "['helper.txt', 'fa.txt']" ] || fail "fix audit: the drift is the driver fix"
 [ "$(jget '["unattributed_commits"]')" = "[]" ] || fail "fix audit: a recorded fix commit is not unattributed"
 expect RELEASED 0 -- "$PY" "$GUARD" release --all --repo "$FXA"
+# ===== equip-check: every heavy quality leg's real command is judged before `quality` records a round
+EQ="$WORK/equip"
+new_fixture_repo "$EQ"
+cat >"$EQ/plan.md" <<'PLAN'
+## Implementation Units
+
+### U1. Only unit
+
+**Goal** - g
+**Dependencies** - none
+**Files** - `e1.txt`
+**Approach** - straight-line
+PLAN
+printf 'e\n' >"$EQ/e1.txt"
+git -C "$EQ" add -A && git -C "$EQ" commit -qm "e1"
+expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id eq-run --plan "$EQ/plan.md" --repo "$EQ"
+# A stand-in for `quality-run.py commands` (contract: COMMANDS, then one JSON line).
+FAKE_QR="$WORK/fake-quality-run"
+export FAKE_QR_ARGS="$WORK/fake-qr.args" FAKE_QR_RC=0 FAKE_QR_SEL_M=related FAKE_QR_SEL_C=related \
+  FAKE_QR_DIGEST="$(printf 'a%.0s' $(seq 64))" FAKE_QR_MCMD="true e1.txt"
+cat >"$FAKE_QR" <<'SH'
+#!/bin/sh
+printf '%s\n' "$*" >>"$FAKE_QR_ARGS"
+[ "$FAKE_QR_RC" = 0 ] || { echo "fake quality-run: broken" >&2; exit "$FAKE_QR_RC"; }
+printf 'COMMANDS\n{"legs":[{"leg":"mutation","template":"%s","command":"%s","source":"conf","selection":"%s","why":"from the fixture"},{"leg":"coverage","template":"cov {files}","command":"cov e1.txt","source":"conf","selection":"%s","why":"from the fixture"}],"settings_digest":"%s"}\n' \
+  "$FAKE_QR_MCMD" "$FAKE_QR_MCMD" "$FAKE_QR_SEL_M" "$FAKE_QR_SEL_C" "$FAKE_QR_DIGEST"
+SH
+chmod +x "$FAKE_QR"
+export PLAN_GUARD_QUALITY_CMD="$FAKE_QR"
+eq_err_has() { grep -q -- "$1" "$ERR" || fail "equip: $2 (stderr: $(cat "$ERR"))"; }
+expect RIGOR_RECORDED 0 -- "$PY" "$GUARD" rigor --run-id eq-run --unit U1 --level normal --reason "fixture"
+printf '{"sha":null,"equivalents":[],"legs":[{"kind":"crap","status":"skipped","reason":"no tool","findings":[]}]}\n' >"$WORK/eq-quality.json"
+EQ_SHA="$(git -C "$EQ" rev-parse HEAD)"
+eq_quality() { "$PY" "$GUARD" quality --run-id eq-run --unit U1 --sha "$EQ_SHA" --file "$WORK/eq-quality.json"; }
+# The gate: no equip record yet, so `quality` records nothing; the refusal names the equip-check to run.
+expect EQUIP_REQUIRED 1 -- eq_quality
+eq_err_has "plan-guard.py equip-check --run-id eq-run --sample e1.txt" "the refusal names the equip-check with the unit's file"
+[ "$(jget '["recovery"]' | grep -c "equip-check")" = 1 ] || fail "equip: the refusal's JSON carries the recovery"
+# The happy path: both legs related; the real commands are printed, the record is kept.
+expect REFUSED 1 -- "$PY" "$GUARD" equip-check --run-id eq-run --sample nope.txt
+expect EQUIP_OK 0 -- "$PY" "$GUARD" equip-check --run-id eq-run --sample e1.txt
+printf '%s\n' "$LAST_OUT" | sed -n '3p' | grep -q "^mutation: true e1.txt" || fail "equip: line 3 prints the mutation leg's real command (got: $LAST_OUT)"
+printf '%s\n' "$LAST_OUT" | grep -q "^coverage: cov e1.txt" || fail "equip: the coverage leg's real command is printed"
+grep -q -- "commands --repo $EQ --plan $EQ/plan.md --sample e1.txt" "$FAKE_QR_ARGS" || fail "equip: quality-run commands gets repo, plan and sample ($(cat "$FAKE_QR_ARGS"))"
+expect QUALITY_SKIPPED 0 -- eq_quality
+# Settings changed since the record: refused until equip-check runs again.
+FAKE_QR_DIGEST="$(printf 'b%.0s' $(seq 64))" expect EQUIP_REQUIRED 1 -- eq_quality
+eq_err_has "changed since" "a changed settings digest is named"
+FAKE_QR_RC=3 expect EQUIP_REQUIRED 1 -- eq_quality
+eq_err_has "exited 3" "a commands tool that fails during the gate is named"
+expect QUALITY_SKIPPED 0 -- eq_quality
+# Whole suite and unknown selections are refused, naming the leg, its command and the fix.
+FAKE_QR_SEL_M=whole-suite expect EQUIP_REFUSED 1 -- "$PY" "$GUARD" equip-check --run-id eq-run --sample e1.txt
+eq_err_has "the mutation leg runs true e1.txt (selection whole-suite" "the whole-suite leg and its command are named"
+eq_err_has "MUTATION_TEST_COMMAND" "the mutation fix names MUTATION_TEST_COMMAND"
+eq_err_has "WHOLE_SUITE_REASON" "the fix names WHOLE_SUITE_REASON"
+FAKE_QR_SEL_C=unknown expect EQUIP_REFUSED 1 -- "$PY" "$GUARD" equip-check --run-id eq-run --sample e1.txt
+eq_err_has "COVERAGE_COMMAND" "the coverage fix names COVERAGE_COMMAND"
+FAKE_QR_RC=2 expect EQUIP_REFUSED 1 -- "$PY" "$GUARD" equip-check --run-id eq-run --sample e1.txt
+eq_err_has "exited 2" "a failing commands tool is named"
+FAKE_QR_SEL_M=narrow expect EQUIP_REFUSED 1 -- "$PY" "$GUARD" equip-check --run-id eq-run --sample e1.txt
+eq_err_has "malformed" "an unknown selection word is a malformed answer"
+# A logged reason accepts the whole-suite leg, as a decision.
+printf 'WHOLE_SUITE_REASON=the runner has no per-file selection\n' >"$EQ/.plan-guard.conf"
+FAKE_QR_SEL_M=whole-suite expect EQUIP_OK 0 -- "$PY" "$GUARD" equip-check --run-id eq-run --sample e1.txt
+[ "$(jget '["whole_suite_accepted"]')" = "['mutation']" ] || fail "equip: the accepted whole-suite leg is reported"
+grep '"kind":"decision"' "$SHIP_LOOP_RUNS_ROOT/eq-run/log.jsonl" | grep "whole-suite mutation leg accepted" | grep -q "no per-file selection" \
+  || fail "equip: the accepted whole-suite leg is logged as a decision with its reason"
+rm "$EQ/.plan-guard.conf"
+# Pinning: with CPU_AFFINITY set, the pool must be pinned to it (cpu status --json "affinity").
+FAKE_EQ_CPU="$WORK/fake-eq-cpu"
+export FAKE_CPU_STATUS="$WORK/fake-eq-cpu.json" FAKE_CORES=0.95 FAKE_CPU_RAN="$WORK/fake-eq-cpu.ran"
+cat >"$FAKE_EQ_CPU" <<'SH'
+#!/bin/sh
+case "$1" in
+  status) [ "$2" = --json ] || exit 64; cat "$FAKE_CPU_STATUS" ;;
+  run)
+    shift; label=
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --width) [ "$2" = 1 ] || { echo "fake cpu: width $2" >&2; exit 65; }; shift 2 ;;
+        --label) label="$2"; shift 2 ;;
+        --) shift; break ;;
+        *) exit 64 ;;
+      esac
+    done
+    printf '%s\n' "$*" >"$FAKE_CPU_RAN"
+    "$@"; rc=$?
+    mkdir -p "$CPU_POOL_DIR"
+    printf '%s\t1\t0\t1.00\t%s\t%s\n' "$label" "$FAKE_CORES" "$FAKE_CORES" >>"$CPU_POOL_DIR/jobs.tsv"
+    exit "$rc" ;;
+  *) exit 64 ;;
+esac
+SH
+chmod +x "$FAKE_EQ_CPU"
+eq_check() { "$PY" "$GUARD" equip-check --run-id eq-run --sample e1.txt "$@"; }
+printf '{"pool":4,"held":0,"affinity":"","jobs":[]}\n' >"$FAKE_CPU_STATUS"
+CPU_AFFINITY=0-1 PLAN_GUARD_CPU_CMD="$FAKE_EQ_CPU" expect EQUIP_REFUSED 1 -- eq_check
+eq_err_has "CPU pool is not pinned" "an unpinned pool is refused"
+eq_err_has "CPU_AFFINITY=0-1 tools/bin/cpu reset" "the pinning fix is named"
+printf '{"pool":4,"held":0,"jobs":[]}\n' >"$FAKE_CPU_STATUS"
+CPU_AFFINITY=0-1 PLAN_GUARD_CPU_CMD="$FAKE_EQ_CPU" expect EQUIP_REFUSED 1 -- eq_check
+eq_err_has 'reports no "affinity"' "a pool that does not say its pinning is refused"
+printf '{"pool":4,"held":0,"affinity":"2-3","jobs":[]}\n' >"$FAKE_CPU_STATUS"
+printf 'CPU_AFFINITY=0-1\n' >"$EQ/.plan-guard.conf"
+PLAN_GUARD_CPU_CMD="$FAKE_EQ_CPU" expect EQUIP_REFUSED 1 -- eq_check
+eq_err_has "pinned to 2-3" "CPU_AFFINITY from the config is checked too"
+printf '{"pool":4,"held":0,"affinity":"0-1","jobs":[]}\n' >"$FAKE_CPU_STATUS"
+PLAN_GUARD_CPU_CMD="$FAKE_EQ_CPU" expect EQUIP_OK 0 -- eq_check
+[ "$(jget '["affinity"]')" = "0-1" ] || fail "equip: the checked affinity is reported"
+# The environment wins over the config, even when empty (the rule of tools/bin/_conf.sh): nothing to check.
+printf '{"pool":4,"held":0,"affinity":"","jobs":[]}\n' >"$FAKE_CPU_STATUS"
+CPU_AFFINITY= PLAN_GUARD_CPU_CMD="$FAKE_EQ_CPU" expect EQUIP_OK 0 -- eq_check
+rm "$EQ/.plan-guard.conf"
+# --measure: the mutation command runs once under `cpu run --width 1`; its cores come from jobs.tsv.
+PLAN_GUARD_CPU_CMD="$FAKE_EQ_CPU" expect EQUIP_OK 0 -- eq_check --measure
+[ "$(jget '["measured_cores"]')" = "0.95" ] || fail "equip: the measured cores are reported (got $(jget '["measured_cores"]'))"
+[ "$(cat "$FAKE_CPU_RAN")" = "bash -c true e1.txt" ] || fail "equip: --measure runs the mutation leg's bound command (ran: $(cat "$FAKE_CPU_RAN"))"
+[ "$("$PY" -c 'import json,sys;print(json.load(open(sys.argv[1]))["equip"]["measured_cores"])' "$SHIP_LOOP_RUNS_ROOT/eq-run/manifest.json")" = "0.95" ] \
+  || fail "equip: the measured cores are recorded in the manifest"
+FAKE_CORES=3.40 PLAN_GUARD_CPU_CMD="$FAKE_EQ_CPU" expect EQUIP_REFUSED 1 -- eq_check --measure
+eq_err_has "uses 3.40 cores" "an over-wide test command names its real cores"
+eq_err_has "SHIP_INNER_WORKERS" "the width fix names SHIP_INNER_WORKERS"
+eq_err_has "about 4" "the real width is said"
+FAKE_CORES=1.50 PLAN_GUARD_CPU_CMD="$FAKE_EQ_CPU" expect EQUIP_OK 0 -- eq_check --measure
+FAKE_QR_MCMD="false e1.txt" PLAN_GUARD_CPU_CMD="$FAKE_EQ_CPU" expect EQUIP_REFUSED 1 -- eq_check --measure
+eq_err_has "exited 1 on the unchanged tree" "a failing mutation command is refused"
+: >"$FAKE_CPU_RAN"
+FAKE_QR_SEL_M=whole-suite PLAN_GUARD_CPU_CMD="$FAKE_EQ_CPU" expect EQUIP_REFUSED 1 -- eq_check --measure
+eq_err_has "did not run" "--measure does not run a leg already refused"
+[ ! -s "$FAKE_CPU_RAN" ] || fail "equip: a refused leg's command must not be run to measure it"
+# The real tools/bin/cpu beside the script, on a pool of our own.
+CPU_POOL_DIR="$WORK/cpu-pool-equip" expect EQUIP_OK 0 -- eq_check --measure
+EQ_CORES="$(jget '["measured_cores"]')"
+"$PY" -c 'import sys; c=float(sys.argv[1]); sys.exit(0 if 0 <= c <= 1.5 else 1)' "$EQ_CORES" \
+  || fail "equip: the real cpu run measured $EQ_CORES cores for \`true\`"
+grep -q "^equip-check eq-run " "$WORK/cpu-pool-equip/jobs.tsv" || fail "equip: the real cpu pool's jobs.tsv holds the equip-check job"
+# REQUIRE_EQUIP=0: the gate is off, and status and audit say so.
+expect EQUIP_OK 0 -- eq_check
+expect STATUS 0 -- "$PY" "$GUARD" status --run-id eq-run
+[ "$(jget '["equip"]["gate"]')" = "on" ] || fail "equip: status says the gate is on by default"
+printf 'REQUIRE_EQUIP=0\n' >"$EQ/.plan-guard.conf"
+FAKE_QR_DIGEST="$(printf 'c%.0s' $(seq 64))" expect QUALITY_SKIPPED 0 -- eq_quality
+expect STATUS 0 -- "$PY" "$GUARD" status --run-id eq-run
+[ "$(jget '["equip"]["gate"]')" = "off" ] || fail "equip: status says the gate is off"
+expect AUDIT_DRIFT 1 -- "$PY" "$GUARD" audit --run-id eq-run
+jget '["advisory"]' | grep -q "equip gate is off" || fail "equip: audit says the gate is off ($(jget '["advisory"]'))"
+printf 'REQUIRE_EQUIP=maybe\n' >"$EQ/.plan-guard.conf"
+expect REFUSED 1 -- eq_quality
+rm "$EQ/.plan-guard.conf"
+# Stopped work reaches the driver: the last outcome waits DRIVER_ALERT_MINUTES (default 10) with no later event.
+eq_waiting() {
+  printf '%s\n' "$LAST_OUT" | sed -n '2p' | "$PY" -c 'import json,sys;print(" | ".join("%s %s %s" % (a["unit"], a["command"], a["word"]) for a in json.load(sys.stdin)["alerts"] if a["kind"]=="waiting_on_driver"))'
+}
+FAKE_QR_SEL_M=whole-suite PLAN_GUARD_NOW=2030-01-31T12:00:00Z expect EQUIP_REFUSED 1 -- eq_check
+FAKE_QR_DIGEST="$(printf 'c%.0s' $(seq 64))" PLAN_GUARD_NOW=2030-01-31T12:00:00Z expect EQUIP_REQUIRED 1 -- eq_quality
+PLAN_GUARD_NOW=2030-01-31T12:10:00Z expect STATUS 0 -- "$PY" "$GUARD" status --run-id eq-run --order
+[ -z "$(eq_waiting)" ] || fail "equip: ten minutes exactly is not past them ($(eq_waiting))"
+PLAN_GUARD_NOW=2030-01-31T12:11:00Z expect STATUS 0 -- "$PY" "$GUARD" status --run-id eq-run --order
+[ "$(eq_waiting)" = "U1 quality EQUIP_REQUIRED | None equip-check EQUIP_REFUSED" ] \
+  || fail "equip: the stopped unit and the refused equip-check wait on the driver (got '$(eq_waiting)')"
+PLAN_GUARD_NOW=2030-01-31T12:12:00Z expect EQUIP_OK 0 -- eq_check
+PLAN_GUARD_NOW=2030-01-31T12:13:00Z expect QUALITY_SKIPPED 0 -- eq_quality
+PLAN_GUARD_NOW=2030-01-31T13:00:00Z expect STATUS 0 -- "$PY" "$GUARD" status --run-id eq-run --order
+[ -z "$(eq_waiting)" ] || fail "equip: a passing equip-check and quality round leave nothing waiting ($(eq_waiting))"
+printf '{"unit":"U1","findings":[{"title":"bug","severity":"high"}]}\n' >"$WORK/eq-findings.json"
+PLAN_GUARD_NOW=2030-01-31T13:00:00Z expect FINDINGS_RECORDED 0 -- "$PY" "$GUARD" findings --run-id eq-run --unit U1 --file "$WORK/eq-findings.json"
+printf 'DRIVER_ALERT_MINUTES=30\n' >"$EQ/.plan-guard.conf"
+PLAN_GUARD_NOW=2030-01-31T13:20:00Z expect STATUS 0 -- "$PY" "$GUARD" status --run-id eq-run --order
+[ -z "$(eq_waiting)" ] || fail "equip: DRIVER_ALERT_MINUTES=30 is read from the config ($(eq_waiting))"
+PLAN_GUARD_NOW=2030-01-31T13:31:00Z expect STATUS 0 -- "$PY" "$GUARD" status --run-id eq-run --order
+[ "$(eq_waiting)" = "U1 findings FINDINGS_RECORDED" ] || fail "equip: a blocking findings round waits on the driver (got '$(eq_waiting)')"
+rm "$EQ/.plan-guard.conf"
+unset PLAN_GUARD_QUALITY_CMD
+expect RELEASED 0 -- "$PY" "$GUARD" release --all --repo "$EQ"
 
 if [ "$FAILS" -gt 0 ]; then printf "SELFTEST FAIL: %s failure(s)\n" "$FAILS" >&2; exit 1; fi
 echo "SELFTEST PASS"

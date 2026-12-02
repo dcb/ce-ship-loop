@@ -40,3 +40,14 @@ usage_exit() {
   awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "$1" >&2
   exit 64
 }
+
+# Print the path of the tree lock, <git common dir>/ship-tree.lock, or nothing
+# outside a git repository. Whoever changes shared files for a moment (breakred)
+# holds it exclusively; whoever reads the tree for a check holds it shared:
+#   flock -s <lock> CMD
+tree_lock_path() {
+  local d
+  d=$(git rev-parse --git-common-dir 2>/dev/null) || return 0
+  d=$(cd "$d" 2>/dev/null && pwd -P) || return 0
+  printf '%s/ship-tree.lock' "$d"
+}

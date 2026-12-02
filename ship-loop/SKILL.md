@@ -197,7 +197,22 @@ is the list of what to do, not a second copy.
    it. Set `CPU_BUDGET` in `.plan-guard.conf` if the run must leave cores to something
    else on the host. If production shares the host, also set `HOST_HEALTH_CMD` there. From
    now on every multi-process job, yours or an agent's, goes through `cpu run --width N`,
-   with the width counted over every level of parallelism.
+   with the width counted over every level of parallelism. To keep cores free for
+   production, set `CPU_AFFINITY` to the cores the run may use; every job is then pinned
+   to them. The pool's size and pinning are fixed when it is first created (`cpu reset`
+   changes them).
+1b. **Check the heavy legs before any of them runs.** Run `plan-guard.py equip-check
+   --run-id <id> --sample <a source file the plan changes> --measure`. It does three
+   things:
+   - It prints the real command of the mutation and coverage legs.
+   - It refuses any leg that would run the whole test suite, or a selection it cannot
+     classify. The fix is the project's related-tests commands (`MUTATION_TEST_COMMAND`
+     with `{file}`, `COVERAGE_COMMAND` with `{files}`), or a stated `WHOLE_SUITE_REASON`.
+   - It checks the pinning, and measures the cores a leg really uses against its tokens.
+
+   `quality` refuses to record anything until this has passed, and again after those
+   settings change. Read the printed commands yourself: a rule that is only written down
+   is not kept.
 2. **The project's tools.** Build the ones `run-tooling.md` section 2 lists that this
    project lacks: lookup, the impact-aware test runner, finish, the break-to-red helper,
    and a mutation adapter for any language without one. Also build the throwaway database
@@ -264,7 +279,16 @@ What stays yours, between units:
   `waitfor` or a recorded long job is stopped, and restarted with its brief and its diff
   so far. `status --order` raises an alert when one of the three units with the most
   dependents is ready (nothing it waits on) but has had no recorded event for
-  `IDLE_ALERT_MINUTES` (default 20). Read the alerts after each report.
+  `IDLE_ALERT_MINUTES` (default 20).
+
+  It also raises an alert in three other cases:
+  - a unit whose last result needs you (a loop stop, quality findings, a refusal) and that
+    has had nothing done since (`DRIVER_ALERT_MINUTES`, default 10);
+  - a job running longer than `LONG_LEG_MINUTES` (default 30);
+  - a job using more cores than its tokens.
+
+  Read the alerts after each report. Run long legs in the background and `waitfor` their
+  result, so that a stopped certification wakes you instead of waiting unseen.
 - **Fill the free slots.** After every agent report, count the agents still running. If
   work is ready and the CPU budget allows, start the next one in order.
 - **Ambiguity that spans units.** Resolve it the way a careful colleague would — from the

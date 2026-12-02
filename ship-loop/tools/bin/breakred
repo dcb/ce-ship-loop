@@ -1,0 +1,147 @@
+#!/usr/bin/env bash
+# breakred - prove a test goes red when one line is broken, without leaving the
+# shared tree broken.
+#
+# Usage:
+#   breakred FILE --old TEXT --new TEXT [--copy] -- CMD [ARGS...]
+# TEXT is literal and must match exactly once (the same rules as `replace`).
+# Default mode: takes the tree lock <git common dir>/ship-tree.lock exclusively
+#   (flock; waits up to BREAKRED_LOCK_WAIT seconds, default 600), saves FILE,
+#   applies the change, runs CMD, and restores FILE on every exit (normal end,
+#   INT, TERM, HUP). It refuses to restore over a file someone else changed
+#   meanwhile (hash compare), says so, and prints where the saved copy is.
+#   Other tools that read the shared tree for a check should hold the lock
+#   shared while they run: `flock -s <git common dir>/ship-tree.lock CHECK`.
+#   `show` does so itself (it waits up to SHOW_LOCK_WAIT seconds, default 5,
+#   then goes on with a note).
+# --copy: the shared tree is never touched. It makes a temporary worktree
+#   (`git worktree add --detach` at HEAD under BREAKRED_TMP, default <git common dir>/breakred:
+#   the repository's own disk, never a small /tmp, and invisible to git status), copies the working tree's changes into it (tracked diffs and
+#   untracked files that are not ignored), applies the change there, and runs
+#   CMD with that worktree (the same subfolder you are in) as working directory
+#   and BREAKRED_TREE set to its root. It removes the worktree afterwards.
+#   Dependency folders named in BREAKRED_LINK (default "node_modules vendor")
+#   are symlinked from the main tree when present and not in the checkout.
+# Prints the change applied and CMD's exit code, then "red as expected" when
+# CMD failed or "STILL GREEN: the test does not see this line" when it passed.
+# Exit codes: 0 red as expected, 1 still green, 2 error (no unique match, lock
+# timeout, refused restore, not a git repository, a signal), 64 usage.
+
+. "$(dirname "$(readlink -f "$0")")/_conf.sh"
+export LC_ALL=C
+
+[ $# -ge 1 ] && [ "$1" != -h ] && [ "$1" != --help ] || usage_exit "$0"
+file="$1"; shift
+old=; new=; have_old=0; have_new=0; copy=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --old) [ $# -ge 2 ] || usage_exit "$0"; old="$2"; have_old=1; shift 2 ;;
+    --new) [ $# -ge 2 ] || usage_exit "$0"; new="$2"; have_new=1; shift 2 ;;
+    --copy) copy=1; shift ;;
+    --) shift; break ;;
+    *) usage_exit "$0" ;;
+  esac
+done
+[ "$have_old" = 1 ] && [ "$have_new" = 1 ] && [ $# -ge 1 ] || usage_exit "$0"
+[ -f "$file" ] || { echo "breakred: no such file: $file" >&2; exit 2; }
+command -v "$1" >/dev/null 2>&1 || { echo "breakred: command not found: $1" >&2; exit 2; }
+top=$(git rev-parse --show-toplevel 2>/dev/null) || { echo "breakred: not inside a git repository" >&2; exit 2; }
+lock=$(tree_lock_path)
+[ -n "$lock" ] || { echo "breakred: cannot find the git common directory" >&2; exit 2; }
+replace_bin="$(dirname "$(readlink -f "$0")")/replace"
+
+pid=; lockfd=; saved=; applied=0; target=; orig_hash=; mut_hash=; wt=; sub=; restore_failed=0; sig=0
+
+hash_of() { sha256sum < "$1" 2>/dev/null | cut -d' ' -f1; }
+
+stop_child() {
+  [ -n "$pid" ] || return 0
+  kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null
+  wait "$pid" 2>/dev/null
+  pid=
+}
+
+restore() {
+  [ "$applied" = 1 ] || return 0
+  applied=0
+  local now; now=$(hash_of "$target")
+  if [ -z "$mut_hash" ] || [ "$now" = "$mut_hash" ] || [ "$now" = "$orig_hash" ]; then
+    [ "$now" = "$orig_hash" ] || cat -- "$saved" > "$target"
+    rm -f -- "$saved"
+    echo "breakred: $file restored"
+  else
+    restore_failed=1
+    echo "breakred: $file was changed by someone else meanwhile; NOT restored. The original is saved at $saved" >&2
+  fi
+}
+
+cleanup() {
+  stop_child
+  restore
+  if [ -n "$wt" ]; then
+    git -C "$top" worktree remove --force "$wt" >/dev/null 2>&1
+    rm -rf -- "$wt"
+    wt=
+  fi
+  [ -z "$lockfd" ] || { exec {lockfd}>&-; lockfd=; }
+}
+on_signal() { sig=$1; exit 2; }
+on_exit() { local rc=$?; cleanup; [ "$restore_failed" = 1 ] && exit 2; exit "$rc"; }
+trap on_exit EXIT
+trap 'on_signal INT' INT; trap 'on_signal TERM' TERM; trap 'on_signal HUP' HUP
+
+take_lock() { # $1 = -x or -s
+  exec {lockfd}>>"$lock" || { echo "breakred: cannot open $lock" >&2; exit 2; }
+  flock "$1" -w "${BREAKRED_LOCK_WAIT:-600}" "$lockfd" || { echo "breakred: gave up waiting for the tree lock $lock" >&2; exit 2; }
+}
+
+run_cmd() { # $1 = directory; runs in its own process group so a signal reaches its children
+  (
+    cd "$1" || exit 2
+    [ -z "$lockfd" ] || exec {lockfd}>&-
+    exec setsid "${@:2}"
+  ) &
+  pid=$!
+  wait "$pid"; rc=$?
+  pid=
+  return $rc
+}
+
+if [ "$copy" = 0 ]; then
+  take_lock -x
+  target=$(readlink -f -- "$file")
+  saved=$(mktemp "$(dirname "$lock")/breakred-saved.XXXXXX") || { echo "breakred: cannot save the file" >&2; exit 2; }
+  cat -- "$target" > "$saved"
+  orig_hash=$(hash_of "$target")
+  applied=1   # from here on a signal restores the file
+  if ! out=$("$replace_bin" "$file" --old "$old" --new "$new" 2>&1); then
+    applied=0
+    rm -f -- "$saved"; printf '%s\n' "$out" >&2; exit 2
+  fi
+  mut_hash=$(hash_of "$target")
+  printf 'breakred: change applied\n%s\n' "$out"
+  run_cmd "$PWD" "$@"; rc=$?
+  restore
+else
+  take_lock -s
+  rel=$(realpath --relative-to="$top" -- "$file"); sub=$(realpath --relative-to="$top" -- "$PWD")
+  base="${BREAKRED_TMP:-$(git -C "$top" rev-parse --path-format=absolute --git-common-dir)/breakred}"; mkdir -p "$base"
+  wt=$(mktemp -d "$base/breakred.XXXXXX") || { echo "breakred: cannot make a directory in $base" >&2; exit 2; }
+  git -C "$top" worktree add --detach "$wt" HEAD >/dev/null 2>&1 || { echo "breakred: git worktree add failed" >&2; exit 2; }
+  git -C "$top" diff HEAD --quiet || git -C "$top" diff HEAD --binary | git -C "$wt" apply --whitespace=nowarn - || { echo "breakred: could not copy the tracked changes" >&2; exit 2; }
+  git -C "$top" ls-files -z --others --exclude-standard | tar -C "$top" --null -T - -cf - | tar -C "$wt" -xf -
+  for d in ${BREAKRED_LINK-node_modules vendor}; do
+    [ -e "$top/$d" ] && [ ! -e "$wt/$d" ] && ln -s "$top/$d" "$wt/$d"
+  done
+  exec {lockfd}>&-; lockfd=
+  if ! out=$("$replace_bin" "$wt/$rel" --old "$old" --new "$new" 2>&1); then
+    printf '%s\n' "$out" >&2; exit 2
+  fi
+  printf 'breakred: change applied in the copy %s\n%s\n' "$wt" "$out"
+  BREAKRED_TREE="$wt" run_cmd "$wt/$sub" "$@"; rc=$?
+fi
+
+[ "$restore_failed" = 0 ] || exit 2
+echo "breakred: command exit code $rc"
+if [ "$rc" -ne 0 ]; then echo "breakred: red as expected"; exit 0; fi
+echo "breakred: STILL GREEN: the test does not see this line"; exit 1

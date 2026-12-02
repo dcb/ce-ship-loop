@@ -4,12 +4,16 @@
 # No real agent is spawned. The script plays the driver's commands in the order
 # ship-loop/SKILL.md, ship-unit/SKILL.md and references/run-tooling.md give them,
 # and asserts the controller's status word (line 1) and exit code for each one.
-# Seven scenarios, one PASS/FAIL line each; exit status 1 if any failed. Where the
+# Eight scenarios, one PASS/FAIL/SKIP line each; exit status 1 if any failed. Where the
 # skill text and the controller disagree, the script lists it under "FINDINGS".
 #
 # Usage: dry-run.sh            (set TMPDIR to put the throwaway project elsewhere)
 # Needs: bash, git, go, jq, flock, awk, python3; for scenario 4 also `crapper`
-# in the tools venv (see ship-unit/SKILL.md, the quality gauntlet).
+# in the tools venv (see ship-unit/SKILL.md, the quality gauntlet). Scenario 8
+# (related tests only, on a real vitest project) needs `mutator` in the tools venv
+# and vitest with @vitest/coverage-v8: from DRY_RUN_NODE_MODULES (a node_modules
+# folder, only read), else installed once into ${XDG_CACHE_HOME:-$HOME/.cache}/ship-loop/;
+# it exits 77 (SKIP, not a failure) when neither is there.
 set -u
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -40,6 +44,7 @@ T0=$SECONDS
 
 # --------------------------------------------------------------------- helpers
 fail() { printf '    %s\n' "$*" >&2; exit 1; }
+skip() { printf '%s\n' "$*"; exit 77; }
 finding() { printf -- '- %s\n' "$*" >>"$FINDINGS_FILE"; }
 
 # expect <word> <exit> -- <command...>: line 1 of stdout is the word.
@@ -378,6 +383,8 @@ s4_crap_at_build_time() {
   jq -n --arg sha "$sha" --slurpfile leg "$WORK/crap-leg.json" '{sha:$sha,equivalents:[],legs:$leg}' >"$WORK/quality-U5.json"
   # a review round must exist first? record rigor, then the quality round
   expect RIGOR_RECORDED 0 -- "$PY" "$GUARD" rigor --run-id "$RUN" --unit U5 --level normal --reason "plain code"
+  # the quality gate wants the real commands of the heavy legs judged first; on Go both are per package
+  expect EQUIP_OK 0 -- "$PY" "$GUARD" equip-check --run-id "$RUN" --sample grade.go
   expect QUALITY_FINDINGS 0 -- "$PY" "$GUARD" quality --run-id "$RUN" --unit U5 --sha "$sha" --file "$WORK/quality-U5.json"
   rm -f "$REPO/grade.go" "$REPO/grade_test.go"
   expect RELEASED 0 -- "$PY" "$GUARD" release-flight --run-id "$RUN" --unit U5
@@ -527,6 +534,131 @@ s7_mine() {
   grep -q '^#* *Proposals' "$WORK/mine-r2/report.md" || fail "the compared report has no Proposals section"
 }
 
+# Scenario 8: the quality runner runs only the tests related to the mutated file, on a real vitest project.
+VITEST_PIN=5.1.2
+vitest_modules() {  # print a node_modules folder holding vitest and @vitest/coverage-v8; print nothing when there is none
+  local cache="${XDG_CACHE_HOME:-$HOME/.cache}/ship-loop/vitest-$VITEST_PIN"
+  has_vitest() { [ -d "$1/vitest" ] && [ -d "$1/@vitest/coverage-v8" ]; }
+  if [ -n "${DRY_RUN_NODE_MODULES:-}" ] && has_vitest "$DRY_RUN_NODE_MODULES"; then echo "$DRY_RUN_NODE_MODULES"; return; fi
+  if ! has_vitest "$cache/node_modules" && command -v npm >/dev/null 2>&1; then
+    mkdir -p "$cache" \
+      && ( cd "$cache" && printf '{"private":true}\n' >package.json \
+           && nice -n 19 npm install --no-save --no-audit --no-fund "vitest@$VITEST_PIN" "@vitest/coverage-v8@$VITEST_PIN" >/dev/null 2>&1 ) || true
+  fi
+  if has_vitest "$cache/node_modules"; then echo "$cache/node_modules"; fi
+}
+
+vt_project() {  # <dir> <node_modules>: 20 test files, 2 of which import src/grade.ts; every test file logs its name when loaded
+  local vt="$1" i name
+  mkdir -p "$vt/src" "$vt/tests"
+  git -C "$vt" init -q
+  git -C "$vt" config user.email dry@example.com
+  git -C "$vt" config user.name "dry run"
+  git -C "$vt" config commit.gpgsign false
+  ln -s "$2" "$vt/node_modules"
+  printf 'node_modules\ntarget\ncoverage\n.metrics\n.plan-guard.conf\n' >"$vt/.gitignore"
+  printf '{"name":"vt","private":true,"type":"module","scripts":{"test":"vitest run"},"devDependencies":{"vitest":"%s","@vitest/coverage-v8":"%s"}}\n' "$VITEST_PIN" "$VITEST_PIN" >"$vt/package.json"
+  for i in $(seq 1 18); do
+    name="other$i.test.ts"
+    printf 'import { appendFileSync } from "node:fs";\nimport { expect, test } from "vitest";\nappendFileSync(process.env.LOADED_LOG ?? "/dev/null", "%s\\n");\ntest("other %s", () => { expect(%s + 1).toBe(%s); });\n' "$name" "$i" "$i" "$((i + 1))" >"$vt/tests/$name"
+  done
+  # the two related tests; neither checks grade(90, ...) exactly, so ">= -> >" survives; untested() has no test at all
+  printf 'import { appendFileSync } from "node:fs";\nimport { expect, test } from "vitest";\nimport { grade } from "../src/grade";\nappendFileSync(process.env.LOADED_LOG ?? "/dev/null", "grade.test.ts\\n");\ntest("grade", () => { expect(grade(-1, false)).toBe("?"); expect(grade(95, false)).toBe("A"); expect(grade(5, false)).toBe("F"); expect(grade(0, false)).toBe("F"); });\n' >"$vt/tests/grade.test.ts"
+  printf 'import { appendFileSync } from "node:fs";\nimport { expect, test } from "vitest";\nimport { grade } from "../src/grade";\nappendFileSync(process.env.LOADED_LOG ?? "/dev/null", "grade2.test.ts\\n");\ntest("grade2", () => { expect(grade(99, true)).toBe("A+"); });\n' >"$vt/tests/grade2.test.ts"
+  cat >"$vt/plan.md" <<'VTPLAN'
+## Implementation Units
+
+### U1. Grade
+**Goal** - grade a score
+**Dependencies** - none
+**Files** - `src/`
+**Approach** - x
+VTPLAN
+  git -C "$vt" add -A
+  git -C "$vt" commit -qm seed
+  cat >"$vt/src/grade.ts" <<'GRADE'
+export function grade(score: number, bonus: boolean): string {
+  if (score < 0) {
+    return "?";
+  }
+  if (score >= 90) {
+    return bonus ? "A+" : "A";
+  }
+  return "F";
+}
+
+export function untested(n: number): number {
+  if (n > 10) {
+    return n * 2;
+  }
+  return n;
+}
+GRADE
+}
+
+vt_run() {  # <scripts folder> <log file> <conf text> <leg out>: the mutation leg of the project; its answer's JSON line goes to <leg out>
+  local scripts="$1" log="$2" conf="$3" leg="$4" word
+  rm -f "$log"
+  printf '%s' "$conf" >"$VT/.plan-guard.conf"
+  set +e
+  LOADED_LOG="$log" SHIP_CPU_WIDTH=2 nice -n 19 "$PY" "$scripts/quality-run.py" mutation --repo "$VT" --unit U1 --plan "$VT/plan.md" \
+    --tools-dir "$VT_TOOLS" --budget-seconds 600 >"$WORK/vt-out" 2>"$ERR"
+  set -e
+  word="$(sed -n 1p "$WORK/vt-out")"
+  [ "$word" = RAN ] || fail "the mutation leg answered '$word': $(sed -n 2p "$WORK/vt-out" | head -c 400) $(head -c 300 "$ERR")"
+  sed -n 2p "$WORK/vt-out" >"$leg"
+}
+only_related() {  # <log>: every test file that was loaded is one of the two that import the module, and some were
+  [ -s "$1" ] && ! grep -qvx -e 'grade.test.ts' -e 'grade2.test.ts' "$1"
+}
+survivors() { jq -r '[.data.survived[] | "\(.file):\(.line) \(.description)"] | sort | .[]' "$1"; }
+
+s8_related_tests_only() {
+  VT_TOOLS="${QUALITY_TOOLS_DIR:-$(dirname "$SKILL").ship-loop-tools}"
+  [ -x "$VT_TOOLS/venv/bin/mutator" ] || skip "mutator is not installed at $VT_TOOLS; run the tools sync"
+  local modules; modules="$(vitest_modules)"
+  [ -n "$modules" ] || skip "no vitest with @vitest/coverage-v8: set DRY_RUN_NODE_MODULES, or allow npm to install vitest@$VITEST_PIN into the cache"
+  VT="$WORK/vt"
+  vt_project "$VT" "$modules"
+  local default_leg="$WORK/vt-default.json" suite_leg="$WORK/vt-suite.json" broken_leg="$WORK/vt-broken.json"
+
+  # the coverage command `commands` prints, run as it stands, loads only the two related test files and writes LCOV
+  "$PY" "$QRUN" commands --repo "$VT" --plan "$VT/plan.md" --sample src/grade.ts >"$WORK/vt-commands" 2>"$ERR" || fail "commands failed: $(head -c 300 "$ERR")"
+  [ "$(jq -r '.legs[0].source + " " + .legs[0].selection' <(sed -n 2p "$WORK/vt-commands"))" = "default:vitest related" ] \
+    || fail "commands should report the vitest default: $(sed -n 2p "$WORK/vt-commands" | head -c 400)"
+  local cover; cover="$(jq -r '.legs[1].command' <(sed -n 2p "$WORK/vt-commands"))"
+  rm -f "$WORK/vt-cover.log"
+  ( cd "$VT" && LOADED_LOG="$WORK/vt-cover.log" nice -n 19 sh -c "$cover" >/dev/null 2>&1 ) || fail "the coverage command failed: $cover"
+  only_related "$WORK/vt-cover.log" || fail "the coverage command loaded other tests: $(sort -u "$WORK/vt-cover.log" | tr '\n' ' ')"
+  grep -q '^SF:src/grade.ts$' "$VT/target/coverage/typescript/lcov.info" || fail "the coverage command wrote no LCOV for src/grade.ts"
+  rm -rf "$VT/target" "$VT/coverage"
+
+  # no settings: the default. Every baseline and mutant run, and the coverage run, loads only the related tests.
+  vt_run "$SKILL/scripts" "$WORK/vt-default.log" "" "$default_leg"
+  [ "$(jq -r '.test_command.source + " " + .test_command.selection' "$default_leg")" = "default:vitest related" ] || fail "the leg should report the vitest default: $(head -c 300 "$default_leg")"
+  only_related "$WORK/vt-default.log" || fail "the default run loaded unrelated tests: $(sort -u "$WORK/vt-default.log" | tr '\n' ' ')"
+  [ "$(sort -u "$WORK/vt-default.log" | wc -l)" = 2 ] || fail "both related test files should have run: $(sort -u "$WORK/vt-default.log" | tr '\n' ' ')"
+  local killed survived runs
+  killed="$(jq -r '.data.killed' "$default_leg")"; survived="$(survivors "$default_leg" | wc -l)"
+  [ "$survived" -ge 1 ] && [ "$killed" -ge 1 ] || fail "the module should have a survivor and a kill: killed=$killed survivors=$survived: $(head -c 700 "$default_leg")"
+  runs="$(wc -l <"$WORK/vt-default.log")"
+  [ "$runs" -ge $(( 2 * (killed + survived) )) ] || fail "every mutant run should have loaded the 2 related tests: $runs loads for $((killed + survived)) mutants"
+
+  # the same leg on the whole suite (the project says so): same kills, same survivors, and 20 test files load
+  vt_run "$SKILL/scripts" "$WORK/vt-suite.log" $'WHOLE_SUITE_REASON=dry-run equivalence check\n' "$suite_leg"
+  [ "$(jq -r '.whole_suite_reason' "$suite_leg")" = "dry-run equivalence check" ] || fail "the leg should carry the reason: $(head -c 300 "$suite_leg")"
+  [ "$(sort -u "$WORK/vt-suite.log" | wc -l)" = 20 ] || fail "the whole suite is 20 test files: $(sort -u "$WORK/vt-suite.log" | wc -l) loaded"
+  [ "$(jq -r '.data.killed' "$suite_leg")" = "$killed" ] || fail "killed differs: related=$killed whole suite=$(jq -r '.data.killed' "$suite_leg")"
+  [ "$(survivors "$suite_leg")" = "$(survivors "$default_leg")" ] || fail "survivors differ: related=[$(survivors "$default_leg" | tr '\n' ';')] whole suite=[$(survivors "$suite_leg" | tr '\n' ';')]"
+
+  # shown failing: a copy of the runner whose default is switched off runs the whole suite, and only_related goes red
+  rm -rf "$WORK/vt-broken"; mkdir -p "$WORK/vt-broken"; cp -r "$SKILL/scripts" "$WORK/vt-broken/scripts"
+  sed -i 's/return chosen(RELATED_DEFAULTS\[runner\]\[leg\], "default:" + runner, "related", /return chosen(None, "tool-default", "whole-suite", /' "$WORK/vt-broken/scripts/quality-run.py"
+  ! cmp -s "$SKILL/scripts/quality-run.py" "$WORK/vt-broken/scripts/quality-run.py" || fail "the broken copy is identical: the sed no longer matches quality-run.py"
+  vt_run "$WORK/vt-broken/scripts" "$WORK/vt-broken.log" "" "$broken_leg"
+  ! only_related "$WORK/vt-broken.log" || fail "with the default switched off the related-only check should fail, and it passed"
+}
+
 # ------------------------------------------------------------------------- run
 setup_project
 scenario 1 "lock and order (idle alert on a fixed clock)" s1_lock_and_order
@@ -536,6 +668,7 @@ scenario 4 "a too-complex function bounced at build time" s4_crap_at_build_time
 scenario 5 "a loop sent up the ladder by itself" s5_loop_ladder
 scenario 6 "the CPU budget" s6_cpu_budget
 scenario 7 "mine on the run" s7_mine
+scenario 8 "mutation runs only the related tests (real vitest)" s8_related_tests_only
 
 [ -s "$WORK/s5.notes" ] && { printf '\nNOTES (scenario 5):\n'; cat "$WORK/s5.notes"; }
 printf '\nFINDINGS (skill text vs controller):\n'

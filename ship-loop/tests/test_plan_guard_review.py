@@ -79,9 +79,12 @@ class Harness(unittest.TestCase):
                 "GIT_COMMITTER_NAME": "Test",
                 "GIT_COMMITTER_EMAIL": "test@example.invalid",
                 "SHIP_LOOP_RUNS_ROOT": str(self.runs),
+                # status --order reads a CPU pool: our own, never a live build's.
+                "CPU_POOL_DIR": str(self.tmp / "cpu-pool"),
             }
         )
-        self.env.pop("GIT_DIR", None)
+        for name in ("GIT_DIR", "PLAN_GUARD_NOW", "PLAN_GUARD_CPU_CMD", "PLAN_GUARD_QUALITY_CMD", "CPU_AFFINITY"):
+            self.env.pop(name, None)
         self.git("init", "-q")
         self.write("pkg/foo.go", "package pkg\n")
         self.write("pkg/existing_test.go", "package pkg\n")
@@ -175,6 +178,37 @@ class Harness(unittest.TestCase):
         if out[0] == "BLOCKED":
             self.skipTest("Compound Engineering result schema is not installed here")
         return out
+
+    def fake_commands(self, mutation="related", coverage="related", digest="a" * 64, rc=0):
+        """Stand in for `quality-run.py commands` (PLAN_GUARD_QUALITY_CMD): print
+        COMMANDS and the given legs; every call's arguments land in commands.args."""
+        out = self.tmp / "commands.out"
+        legs = [
+            {"leg": "mutation", "template": "runner related {file}", "command": "runner related pkg/foo.go",
+             "source": "conf", "selection": mutation, "why": "the fixture says so"},
+            {"leg": "coverage", "template": "runner cover {files}", "command": "runner cover pkg/foo.go",
+             "source": "conf", "selection": coverage, "why": "the fixture says so"},
+        ]
+        out.write_text("COMMANDS\n" + json.dumps({"legs": legs, "settings_digest": digest}) + "\n", encoding="utf-8")
+        script = self.tmp / "fake-quality-run"
+        script.write_text(
+            '#!/bin/sh\nprintf "%%s\\n" "$*" >>"%s"\ncat "%s"\nexit %d\n' % (self.tmp / "commands.args", out, rc),
+            encoding="utf-8",
+        )
+        script.chmod(0o755)
+        self.env["PLAN_GUARD_QUALITY_CMD"] = str(script)
+
+    def equip(self, *extra):
+        return self.guard("equip-check", "--run-id", RUN, "--sample", "pkg/foo.go", *extra)
+
+    def at(self, moment):
+        """Fix the controller's clock (PLAN_GUARD_NOW) for the calls that follow."""
+        self.env["PLAN_GUARD_NOW"] = moment
+
+    def alerts(self, kind="waiting_on_driver"):
+        out = self.guard("status", "--run-id", RUN, "--order")
+        self.assertEqual(out[0], "STATUS", out)
+        return [a for a in out[1]["alerts"] if a.get("kind") == kind]
 
     def manifest_file(self):
         return self.runs / RUN / "manifest.json"
@@ -577,6 +611,63 @@ class AutoAllowAudit(Harness):
         _, body, _, _ = self.guard("audit", "--run-id", RUN)
         self.assertEqual(body["auto_allowed_files"], {})
         self.assertFalse([a for a in body["advisory"] if "auto_allowed_files" in a])
+
+
+class WaitingOnDriver(Harness):
+    """status --order names a unit whose last outcome needs the driver and has
+    had no later event for DRIVER_ALERT_MINUTES (default 10). The fixed times
+    lie after the real time of setUp's lock and packet, which are events too."""
+
+    T0 = "2030-01-31T12:00:00Z"
+
+    def test_blocking_round_alerts_after_ten_quiet_minutes(self):
+        self.at(self.T0)
+        self.assertEqual(self.findings([blocking("bug")])[0], "FINDINGS_RECORDED")
+        outcome = self.manifest()["unit_state"][UNIT]["last_outcome"]
+        self.assertEqual(outcome, {"command": "findings", "word": "FINDINGS_RECORDED", "ts": self.T0})
+        self.at("2030-01-31T12:10:00Z")
+        self.assertEqual(self.alerts(), [])  # exactly ten minutes is not past them
+        self.at("2030-01-31T12:11:00Z")
+        alerts = self.alerts()
+        self.assertEqual(len(alerts), 1, alerts)
+        self.assertEqual(
+            {k: alerts[0][k] for k in ("unit", "command", "word", "since", "waiting_minutes")},
+            {"unit": UNIT, "command": "findings", "word": "FINDINGS_RECORDED", "since": self.T0, "waiting_minutes": 11},
+        )
+
+    def test_a_later_event_clears_the_alert(self):
+        self.at(self.T0)
+        self.findings([blocking("bug")])
+        self.at("2030-01-31T12:05:00Z")
+        self.assertEqual(self.guard("spawn", "--run-id", RUN, "--unit", UNIT, "--role", "review")[0], "SPAWNED")
+        self.at("2030-01-31T13:00:00Z")
+        self.assertEqual(self.alerts(), [])
+
+    def test_a_clean_outcome_never_alerts(self):
+        self.at(self.T0)
+        self.assertEqual(self.findings([])[0], "FINDINGS_CLEAR")
+        self.at("2030-01-31T15:00:00Z")
+        self.assertEqual(self.alerts(), [])
+
+    def test_a_refusal_is_recorded_with_its_word(self):
+        self.at(self.T0)
+        word, _, rc, _ = self.verdict()  # no review round yet: refused
+        self.assertEqual((word, rc), ("REFUSED", 1))
+        self.assertEqual(self.manifest()["unit_state"][UNIT]["last_outcome"]["word"], "REFUSED")
+        self.at("2030-01-31T12:11:00Z")
+        self.assertEqual([(a["command"], a["word"]) for a in self.alerts()], [("verdict", "REFUSED")])
+        status = self.guard("status", "--run-id", RUN)[1]
+        self.assertEqual(status["units"][UNIT]["last_outcome"]["word"], "REFUSED")
+
+    def test_minutes_come_from_the_config(self):
+        self.conf("DRIVER_ALERT_MINUTES=30\n")
+        self.at(self.T0)
+        self.findings([blocking("bug")])
+        self.at("2030-01-31T12:11:00Z")
+        self.assertEqual(self.alerts(), [])
+        self.at("2030-01-31T12:31:00Z")
+        self.assertEqual(len(self.alerts()), 1)
+        self.assertEqual(self.guard("status", "--run-id", RUN, "--order")[1]["driver_alert_minutes"], 30)
 
 
 class Cli(unittest.TestCase):

@@ -7,6 +7,7 @@ normalized JSON. The runner applies no thresholds; plan-guard does.
     quality-run.py crap     --repo <worktree> --unit <U> --plan <plan.md> [options]
     quality-run.py removal  --repo <worktree> --unit <U> --plan <plan.md>
                             --baseline <mutation leg> --candidate <test id> [...]
+    quality-run.py commands --repo <worktree> --plan <plan.md> [--sample FILE ...]
 
 Output follows plan-guard.py: the status WORD on line 1 (RAN, PARTIAL, SKIPPED,
 ERROR), one line of JSON on line 2. For RAN, PARTIAL and SKIPPED the JSON is a
@@ -22,6 +23,37 @@ When the runner itself is started with SHIP_CPU_WIDTH=W in its environment (as `
 ignored. Every tool the runner starts gets SHIP_CPU_WIDTH=<workers> and SHIP_INNER_WORKERS=1:
 the project's own test command, run once per mutation worker, is expected to read
 SHIP_INNER_WORKERS and use that many test workers, so the levels do not multiply.
+
+Related tests only. A --test-command (mutation) that holds the placeholder {file} is run with
+it replaced, once per file mutated, by that file's path as the tool gets it (shell-quoted):
+`--test-command "npx vitest related --run {file}"` makes the baseline and every mutant run only
+the tests that depend on the file. --coverage-command is the coverage step, with {file} or {files} replaced
+by shell-quoted paths: crap hands it to crapper, with all the changed source files; mutation
+runs it ONCE for all the files it will mutate, then calls mutator once per file with
+--reuse-coverage (read from disk), so coverage is neither collected per file nor by the whole suite;
+the command must write LCOV where the tool reads it (target/coverage/**/lcov.info or
+coverage/**/lcov.info). A mutation adapter gets all the files of its run, so there {file}
+becomes all of them, space-separated. When an option is not given, the repo's .plan-guard.conf
+keys MUTATION_TEST_COMMAND and COVERAGE_COMMAND stand in for it: the project's setting. A
+command without a placeholder is passed on as it is. (The removal leg takes only a plain
+pytest command and does not read the placeholders.)
+
+Defaults. With neither flag nor key, a TypeScript/JavaScript file whose package.json (at the repo
+root) names vitest or jest gets that runner's related-tests test and coverage commands
+(`npx vitest related --run {file}`, `npx jest --passWithNoTests --findRelatedTests {file}`, and the
+coverage forms, which write LCOV under target/coverage/); the legs report them as source
+"default:vitest" or "default:jest". Go and Rust keep the tool's own per-package default. A project
+that wants the whole suite writes WHOLE_SUITE_REASON=<text> in .plan-guard.conf: the tool's default
+runs and the leg carries the text (whole_suite_reason). An explicit flag or key always wins.
+
+    quality-run.py commands --repo <worktree> --plan <plan.md> [--unit U] [--sample FILE ...]
+                            [--test-command T] [--coverage-command C]
+
+prints COMMANDS and one JSON line: for the mutation and the coverage leg the template, the command
+bound to the samples, its source ("cli", "conf", "default:<runner>", "tool-default"), its selection
+("related", "package", "whole-suite", "unknown"), and why; plus settings_digest, a sha256 of the
+effective templates and of CPU_AFFINITY and CPU_BUDGET. It shares its code with the legs, so it
+prints what they run.
 
 Mutation adapters. Files mutator has no language for may be claimed by a module in
 mutation_adapters/ (NAME, language_of, is_test, problem(tools, repo), command(repo, files,
@@ -564,6 +596,212 @@ def mutation_adapters() -> list:
     return [m for folder in folders if folder.is_dir() for m in load_adapters(folder, "mutation_adapter")]
 
 
+def bind_file(command, files):
+    """The command with {file} and {files} replaced by the shell-quoted path(s); no placeholder: unchanged."""
+    if not command:
+        return command
+    joined = " ".join(shlex.quote(f) for f in files)
+    return command.replace("{files}", joined).replace("{file}", joined)
+
+
+def project_setting(given, pg, repo: Path, key: str):
+    """The option as given on the command line, else the repo's .plan-guard.conf key, else None."""
+    return given or pg.read_repo_config(repo).get(key) or None
+
+
+JS_SUFFIXES = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
+LANGUAGE_SUFFIXES = (("js", JS_SUFFIXES), ("go", (".go",)), ("rust", (".rs",)), ("python", (".py",)))
+LEG_KEYS = {"mutation": "MUTATION_TEST_COMMAND", "coverage": "COVERAGE_COMMAND"}
+PLACEHOLDER_RE = re.compile(r"\{files?\}")
+# The related-tests form of each JavaScript runner the runner knows: the mutation test command ({file}
+# is the file mutated) and the coverage command ({files} are all the files). Coverage goes where the
+# tools read LCOV from (target/coverage/**/lcov.info). vitest exits 0 when nothing is related;
+# jest needs --passWithNoTests for that.
+RELATED_DEFAULTS = {
+    "vitest": {
+        "mutation": "npx vitest related --run {file}",
+        "coverage": "npx vitest related --run --coverage --coverage.reporter=lcov"
+                    " --coverage.reportsDirectory=target/coverage/typescript --coverage.reportOnFailure=true {files}",
+    },
+    "jest": {
+        "mutation": "npx jest --passWithNoTests --findRelatedTests {file}",
+        "coverage": "npx jest --passWithNoTests --coverage --coverageReporters=lcov"
+                    " --coverageDirectory=target/coverage/javascript --findRelatedTests {files}",
+    },
+}
+WHOLE_SUITE_HEADS = (
+    ("npm", "test"), ("npm", "t"), ("npm", "run", "test"), ("yarn", "test"), ("yarn", "run", "test"),
+    ("pnpm", "test"), ("pnpm", "run", "test"), ("bun", "test"), ("vitest",), ("vitest", "run"),
+    ("jest",), ("pytest",), ("python", "pytest"), ("python3", "pytest"), ("phpunit",), ("go", "test", "./..."),
+)
+
+
+def suffix_language(path: str):
+    suffix = os.path.splitext(path)[1].lower()
+    return next((name for name, suffixes in LANGUAGE_SUFFIXES if suffix in suffixes), None)
+
+
+def looks_like_test(path: str) -> bool:
+    name = os.path.basename(path)
+    return bool(re.search(r"(\.|_)(test|spec)\.\w+$|^test_|_test\.\w+$", name)) or \
+        any(part in ("test", "tests", "__tests__", "spec") for part in Path(path).parts[:-1])
+
+
+def package_runner(data) -> str:
+    """'vitest' or 'jest' when package.json's test script runs it, else when it is a dependency (vitest first)."""
+    scripts = data.get("scripts") if isinstance(data.get("scripts"), dict) else {}
+    script = str(scripts.get("test", ""))
+    for name in RELATED_DEFAULTS:
+        if re.search(r"\b%s\b" % name, script):
+            return name
+    deps = {}
+    for key in ("dependencies", "devDependencies", "peerDependencies"):
+        if isinstance(data.get(key), dict):
+            deps.update(data[key])
+    return next((name for name in RELATED_DEFAULTS if name in deps), "")
+
+
+def nearest_package(repo: Path, rel):
+    """(runner, directory) of the nearest package.json at or above `rel` (the repo root when rel is None),
+    never above the repo; runner is '' when it names neither vitest nor jest; directory None without a package.json."""
+    directory = (repo / rel).parent if rel else repo
+    while True:
+        manifest = directory / "package.json"
+        if manifest.is_file():
+            try:
+                data = json.loads(manifest.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise Stop("ERROR", "%s is not valid JSON: %s" % (manifest, exc))
+            return (package_runner(data) if isinstance(data, dict) else ""), directory
+        if directory == repo or repo not in directory.parents:
+            return "", None
+        directory = directory.parent
+
+
+def root_language(repo: Path):
+    for marker, language in (("package.json", "js"), ("go.mod", "go"), ("Cargo.toml", "rust")):
+        if (repo / marker).is_file():
+            return language
+    return None
+
+
+def default_for(repo: Path, rel, leg: str, reason: str) -> dict:
+    """The built-in choice for one file (rel None: the repo's own runner): its related-tests command,
+    or the tool's own default (template None) with what that runs."""
+    def chosen(template, source, selection, why):
+        return {"template": template, "source": source, "selection": selection, "why": why}
+    language = suffix_language(rel) if rel else root_language(repo)
+    if language == "js":
+        runner, directory = nearest_package(repo, rel)
+        if directory is None:
+            return chosen(None, "tool-default", "unknown", "no package.json at or above the file: the tool cannot run its tests")
+        if not runner:
+            return chosen(None, "tool-default", "whole-suite", "package.json names neither vitest nor jest: the tool runs npm test")
+        if directory != repo:
+            return chosen(None, "tool-default", "whole-suite", "the related-tests default is for a package.json at the repo root; this package is %s: the tool runs npm test" % directory.relative_to(repo).as_posix())
+        if reason:
+            return chosen(None, "tool-default", "whole-suite", "WHOLE_SUITE_REASON: " + reason)
+        return chosen(RELATED_DEFAULTS[runner][leg], "default:" + runner, "related", "%s related runs only the tests that import the file" % runner)
+    if language in ("go", "rust"):
+        return chosen(None, "tool-default", "package", "the tool runs the tests of the file's own %s" % ("module" if language == "go" else "crate"))
+    if language == "python":
+        return chosen(None, "tool-default", "whole-suite", "the tool runs pytest over the whole project")
+    return chosen(None, "tool-default", "unknown", "no related-tests default for this language")
+
+
+def classify_command(command: str):
+    """(selection, why) for a command given by a flag or a conf key."""
+    if PLACEHOLDER_RE.search(command):
+        return "related", "the command carries {file} or {files}, so it is narrowed to the files"
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return "unknown", "the command could not be split into words"
+    words = [os.path.basename(w) if "/" in w and not w.startswith(".") else w for w in words if not re.match(r"^\w+=", w)]
+    positional = tuple(w for w in words if not w.startswith("-"))
+    if positional[:1] == ("npx",):
+        positional = positional[1:]
+    if positional in WHOLE_SUITE_HEADS:
+        return "whole-suite", "'%s' with no file filter runs every test" % " ".join(positional)
+    if positional == ("go", "test") or positional == ("cargo", "test"):
+        return "package", "'%s' runs the tests of the package it is started in" % " ".join(positional)
+    return "unknown", "the command has no file placeholder and is not a known whole-suite command"
+
+
+def leg_plan(repo: Path, conf: dict, leg: str, given, files: list) -> dict:
+    """What one leg runs, as groups of files that share a template. The flag wins over the conf key,
+    the conf key over the built-in default; WHOLE_SUITE_REASON switches the built-in default off.
+    One code path for `commands`, mutation and crap."""
+    explicit, source = (given, "cli") if given else (conf.get(LEG_KEYS[leg]) or None, "conf")
+    if explicit:
+        selection, why = classify_command(explicit)
+        return {"leg": leg, "groups": [{"template": explicit, "source": source, "selection": selection, "why": why, "files": list(files)}]}
+    reason = (conf.get("WHOLE_SUITE_REASON") or "").strip()
+    groups, index = [], {}
+    for rel in files or [None]:
+        choice = default_for(repo, rel, leg, reason)
+        key = (choice["template"], choice["source"], choice["selection"], choice["why"])
+        if key not in index:
+            index[key] = dict(choice, files=[])
+            groups.append(index[key])
+        if rel:
+            index[key]["files"].append(rel)
+    return {"leg": leg, "groups": groups}
+
+
+def template_for(plan: dict, path: str):
+    return next((g["template"] for g in plan["groups"] if path in g["files"]), None)
+
+
+def plan_summary(plan: dict) -> dict:
+    """The leg's extra fields: where its command came from and how much it runs."""
+    return {k: ",".join(dict.fromkeys(g[k] for g in plan["groups"])) for k in ("source", "selection")}
+
+
+def conf_setting(conf: dict, key: str) -> str:
+    return os.environ.get(key) or conf.get(key) or ""
+
+
+SELECTION_RANK = {"whole-suite": 0, "unknown": 1, "package": 2, "related": 3}
+
+
+def describe(plan: dict, per_file: bool) -> dict:
+    """One leg of the `commands` answer, from the BROADEST group of its plan: when the
+    samples fall into several groups (two languages, two packages), the leg is only as
+    narrow as its widest group, so equip-check must see that one. per_file binds the
+    group's first file ({file}); otherwise all its files ({files})."""
+    group = min(plan["groups"], key=lambda g: SELECTION_RANK.get(g["selection"], 1))
+    others = [g["selection"] for g in plan["groups"] if g is not group]
+    why = group["why"] + ("; the other group(s) of the samples: %s" % ", ".join(others) if others else "")
+    bind = group["files"][:1] if per_file else group["files"]
+    command = bind_file(group["template"], bind) if group["template"] and bind else group["template"]
+    return {"leg": plan["leg"], "template": group["template"], "command": command,
+            "source": group["source"], "selection": group["selection"], "why": why}
+
+
+def unit_samples(pg, repo: Path, args) -> list:
+    """No --sample given: the unit's changed files that are source code of a known language."""
+    return [p for p in declared_changes(pg, repo, args) if suffix_language(p) and not looks_like_test(p)]
+
+
+def commands(args) -> int:
+    pg = load_plan_guard()
+    repo = Path(args.repo).resolve()
+    if not repo.is_dir():
+        raise Stop("ERROR", "--repo %s is not a directory" % args.repo)
+    conf = pg.read_repo_config(repo)
+    samples = [os.path.relpath(s, str(repo)) if os.path.isabs(s) else os.path.normpath(s) for s in args.sample or []]
+    if not samples and args.unit:
+        samples = unit_samples(pg, repo, args)
+    plans = [leg_plan(repo, conf, leg, given, samples)
+             for leg, given in (("mutation", args.test_command), ("coverage", args.coverage_command))]
+    legs = [describe(plans[0], per_file=True), describe(plans[1], per_file=False)]
+    effective = {p["leg"]: sorted({g["template"] or "" for g in p["groups"]}) for p in plans}
+    effective.update(affinity=conf_setting(conf, "CPU_AFFINITY"), budget=conf_setting(conf, "CPU_BUDGET"))
+    digest = hashlib.sha256(json.dumps(effective, sort_keys=True).encode("utf-8")).hexdigest()
+    return emit("COMMANDS", {"legs": legs, "settings_digest": digest})
+
+
 def run_adapter_mutation(adapter, repo: Path, env: dict, files: list, changed: dict, workers: int, remaining: float, test_command):
     """(report, exit code or None, output lines). The adapter writes its report to a
     directory outside the worktree."""
@@ -585,6 +823,8 @@ def mutation(args) -> int:
     repo = Path(args.repo).resolve()
     if not repo.is_dir():
         raise Stop("ERROR", "--repo %s is not a directory" % args.repo)
+    conf = pg.read_repo_config(repo)
+    adapter_test_command = project_setting(args.test_command, pg, repo, "MUTATION_TEST_COMMAND")
     state = state_dir(repo, args.unit)
     restored = restore_from(state, repo)
     shutil.rmtree(str(state), ignore_errors=True)
@@ -647,6 +887,8 @@ def mutation(args) -> int:
     if not targets and not any(changed[f] for f in adapter_files):
         return finish("skipped", "no changed lines in the declared source files", files=everything, unchanged=unchanged)
     line_sets = {f: set(changed[f]) for f in everything}
+    test_plan = leg_plan(repo, conf, "mutation", args.test_command, targets)
+    cover_plan = leg_plan(repo, conf, "coverage", args.coverage_command, targets)
 
     budget = args.budget_seconds if args.budget_seconds else pg.mutation_budget(repo)[0]
     plan = width_plan(pg, repo, args)
@@ -660,7 +902,25 @@ def mutation(args) -> int:
     bad_run, exhausted = None, False
     started = time.time()
     try:
-        for index, path in enumerate(targets):
+        reuse = set()
+        targets_to_run = targets
+        # one coverage run per group of files that share a command (all targets, when the flag or the conf
+        # gives the command); each per-file mutator call then reads that coverage from disk
+        for group in cover_plan["groups"] if targets else []:
+            if not group["template"]:
+                continue
+            lines, code, _elapsed = run_tool(["sh", "-c", bind_file(group["template"], group["files"])], repo, env, budget)
+            if code is None:
+                exhausted = True
+                unreached += unreached_sites(str(mutator), repo, env, targets, set(), line_sets)
+                targets_to_run = []
+                break
+            if code != 0:
+                bad_run = (code, lines, "the coverage command exited %d" % code)
+                targets_to_run = []
+                break
+            reuse.update(group["files"])
+        for index, path in enumerate(targets_to_run):
             remaining = budget - (time.time() - started)
             if remaining <= 0:
                 exhausted = True
@@ -668,8 +928,10 @@ def mutation(args) -> int:
                     unreached += unreached_sites(str(mutator), repo, env, [rest], set(), line_sets)
                 break
             command = [str(mutator), "--root", str(repo), "--mutate-all", "--max-workers", str(workers)]
-            if args.test_command:
-                command += ["--test-command", args.test_command]
+            if template_for(test_plan, path):
+                command += ["--test-command", bind_file(template_for(test_plan, path), [path])]
+            if path in reuse:
+                command += ["--reuse-coverage"]
             command += ["--lines", ",".join(str(n) for n in changed[path]), path]
             run_lines, code, _elapsed = run_tool(command, repo, env, remaining)
             k, sv, un, seen = parse_results(run_lines, only=path)
@@ -693,7 +955,7 @@ def mutation(args) -> int:
                 exhausted = True
                 unreached += ["%s:%d not mutated: budget exhausted" % (f, changed[f][0]) for f in files]
                 continue
-            report, code, run_lines = run_adapter_mutation(adapter, repo, env, files, changed, workers, remaining, args.test_command)
+            report, code, run_lines = run_adapter_mutation(adapter, repo, env, files, changed, workers, remaining, bind_file(adapter_test_command, files))
             killed += report["killed"]
             survived += report["survived"]
             uncovered += report["uncovered"]
@@ -725,7 +987,10 @@ def mutation(args) -> int:
         raise Stop("ERROR", "%s: %s" % (why, " | ".join(failed + lines[-5:])))
     overrun = round(max(0.0, elapsed - budget), 1) if exhausted else 0
     extra = {"files": everything, "max_workers": workers, "changed_lines": changed,
-             "allowed_cores": plan["allowed_cores"], "width_source": plan["width_source"]}
+             "allowed_cores": plan["allowed_cores"], "width_source": plan["width_source"],
+             "test_command": plan_summary(test_plan), "coverage_command": plan_summary(cover_plan)}
+    if conf.get("WHOLE_SUITE_REASON"):
+        extra["whole_suite_reason"] = conf["WHOLE_SUITE_REASON"]
     if adapter_files:
         extra["adapter_files"] = adapter_files
     if unsupported:
@@ -1377,6 +1642,7 @@ def crap(args) -> int:
     repo = Path(args.repo).resolve()
     if not repo.is_dir():
         raise Stop("ERROR", "--repo %s is not a directory" % args.repo)
+    conf = pg.read_repo_config(repo)
 
     state = state_dir(repo, args.unit)
     restored = restore_from(state, repo)
@@ -1405,7 +1671,12 @@ def crap(args) -> int:
         return finish("skipped", "no changed source files in the declared set", files=[])
     env = dict(os.environ, PATH=tool_path(repo))
     problems = coverage_problems(repo, registry["packages"], env)
-    extra = {"files": source}
+    cover_plan = leg_plan(repo, conf, "coverage", args.coverage_command, source)
+    # crapper takes one coverage command for all its files: the one every file shares, else its own per-language steps
+    cover_group = cover_plan["groups"][0] if len(cover_plan["groups"]) == 1 else None
+    extra = {"files": source, "coverage_command": plan_summary(cover_plan)}
+    if conf.get("WHOLE_SUITE_REASON"):
+        extra["whole_suite_reason"] = conf["WHOLE_SUITE_REASON"]
     if unsupported:
         extra["excluded"] = unsupported
     if problems:
@@ -1419,7 +1690,8 @@ def crap(args) -> int:
     report = None
     save_copies(state, repo, source)
     try:
-        lines, code, _elapsed = run_tool([str(crapper), "--root", str(repo)] + source, repo, env, CRAP_TIMEOUT_SECONDS)
+        cover = ["--coverage-command", bind_file(cover_group["template"], source)] if cover_group and cover_group["template"] else []
+        lines, code, _elapsed = run_tool([str(crapper), "--root", str(repo)] + cover + source, repo, env, CRAP_TIMEOUT_SECONDS)
         if code == 0 and metrics.is_file():
             report = metrics.read_text(encoding="utf-8")
     except WorkloadStuck:
@@ -1458,7 +1730,8 @@ def main(argv=None) -> int:
     p.add_argument("--rigor", choices=("critical", "normal", "trivial"))
     p.add_argument("--budget-seconds", type=int)
     p.add_argument("--width", type=int, help="parallel units sharing the cores; default MAX_PARALLEL_UNITS")
-    p.add_argument("--test-command")
+    p.add_argument("--test-command", help="the tests run for the baseline and every mutant; {file} is the file being mutated")
+    p.add_argument("--coverage-command", help="run once for all the files to mutate ({files}), before the per-file mutator calls, which then reuse its coverage")
     p.add_argument("--tools-dir")
     p.add_argument("--base", help="diff against this SHA instead of HEAD")
     p.add_argument("--run-head", help="diff against its merge-base with HEAD")
@@ -1486,12 +1759,22 @@ def main(argv=None) -> int:
     c.add_argument("--repo", required=True, help="the unit's worktree")
     c.add_argument("--unit", required=True)
     c.add_argument("--plan", required=True)
+    c.add_argument("--coverage-command", help="the tool's coverage step; {files} are the changed source files")
     c.add_argument("--tools-dir")
     c.add_argument("--base", help="diff against this SHA instead of HEAD")
     c.add_argument("--run-head", help="diff against its merge-base with HEAD")
+    m = sub.add_parser("commands", help="print the test and coverage commands the mutation and crap legs would run, and where they come from")
+    m.add_argument("--repo", required=True, help="the unit's worktree")
+    m.add_argument("--plan", required=True)
+    m.add_argument("--unit", help="without --sample: the unit's changed source files are the samples")
+    m.add_argument("--sample", action="append", help="a source file the legs would work on; repeat for several (the mutation command is bound to the first)")
+    m.add_argument("--test-command", help="as for mutation")
+    m.add_argument("--coverage-command", help="as for mutation and crap")
+    m.add_argument("--base", help="diff against this SHA instead of HEAD")
+    m.add_argument("--run-head", help="diff against its merge-base with HEAD")
     args = parser.parse_args(argv)
     try:
-        return {"mutation": mutation, "removal": removal, "dry": dry, "crap": crap}[args.mode](args)
+        return {"mutation": mutation, "removal": removal, "dry": dry, "crap": crap, "commands": commands}[args.mode](args)
     except Stop as stop:
         return emit(stop.word, {"error": stop.message}, 1)
     except Exception as exc:  # pg.Operational and unexpected failures read the same to the caller

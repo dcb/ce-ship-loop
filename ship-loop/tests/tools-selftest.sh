@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Self-test of the generic helpers in ship-loop/tools/bin: cpu, waitfor, show,
-# replace, mine. Self-contained: temp dirs and synthetic fixtures only.
-# Usage: tools-selftest.sh [cpu|waitfor|show|replace|mine ...]   (default: all)
+# replace, mine, breakred. Self-contained: temp dirs and synthetic fixtures only.
+# Usage: tools-selftest.sh [cpu|waitfor|show|replace|mine|breakred ...]   (default: all)
 # TOOLS_BIN points the test at another copy of the commands (used to check
 # that every case can fail: break a copy, run the test against it).
 set -u
@@ -9,7 +9,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 BIN="${TOOLS_BIN:-$here/../tools/bin}"
 BIN=$(cd "$BIN" && pwd)
 tmp=$(mktemp -d); trap 'jobs -p | xargs -r kill 2>/dev/null; [ -n "${KEEP_TMP:-}" ] && echo "kept: $tmp" || rm -rf "$tmp"' EXIT
-unset CPU_BUDGET CPU_MARGIN CPU_WAIT_MAX HOST_HEALTH_CMD HOST_HEALTH_POLL SHIP_CPU_HELD SHOW_DENY SHOW_MAX WAITFOR_MAX
+unset CPU_BUDGET CPU_MARGIN CPU_WAIT_MAX HOST_HEALTH_CMD HOST_HEALTH_POLL SHIP_CPU_HELD SHOW_DENY SHOW_MAX WAITFOR_MAX BREAKRED_LOCK_WAIT BREAKRED_LINK BREAKRED_TMP SHOW_LOCK_WAIT
 export PATH="$BIN:$PATH"
 cd "$tmp" || exit 1   # not a git repository: no .plan-guard.conf is read
 pass=0; fail=0
@@ -20,7 +20,7 @@ ok() { # name, then a command that must succeed
 eq() { [ "$1" = "$2" ]; }
 has() { grep -qF -- "$2" <<<"$1"; }
 lacks() { ! grep -qF -- "$2" <<<"$1"; }
-want="${*:-cpu waitfor show replace mine}"
+want="${*:-cpu waitfor show replace mine breakred}"
 sel() { case " $want " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 
 # ---------------------------------------------------------------- conf
@@ -123,7 +123,7 @@ J
   CPU_BUDGET=3 cpu reset >/dev/null
 
   # ---- status --json and LONG
-  ok "cpu status --json: a missing pool directory prints the size it would have" eq "$(CPU_POOL_DIR="$tmp/nopool" cpu status --json)" '{"pool":3,"held":0,"jobs":[]}'
+  ok "cpu status --json: a missing pool directory prints the size it would have" eq "$(CPU_POOL_DIR="$tmp/nopool" cpu status --json)" '{"pool":3,"held":0,"affinity":"","jobs":[]}'
   ok "cpu status --json: asking does not create the pool directory" test ! -e "$tmp/nopool"
   ( cpu run --width 1 --label js-job -- sleep 3 ) &
   for _ in $(seq 1 30); do cpu status | grep -q js-job && break; sleep 0.2; done
@@ -132,6 +132,7 @@ J
   ok "cpu status --json: the object has the contract's keys and types" jq -e '.pool == 3 and .held == 1 and (.jobs | length) == 1
     and (.jobs[0] | (.label | type) == "string" and (.width | type) == "number" and (.pid | type) == "number"
     and (.since | type) == "number" and (.minutes | type) == "number" and (.cores_used | type) == "number")' <<<"$js"
+  ok "cpu status --json: an unpinned pool has an empty affinity" eq "$(jq -c .affinity <<<"$js")" '""'
   st=$(CPU_LONG_MINUTES=0.01 cpu status); ok "cpu status: a job older than CPU_LONG_MINUTES is marked LONG" has "$st" LONG
   st=$(cpu status); ok "cpu status: a young job is not marked LONG" lacks "$st" LONG
   wait
@@ -159,6 +160,7 @@ J
     ok "cpu: a nested run keeps the parent's pinning" eq "$v" "$first"
     v=$(CPU_POOL_DIR="$tmp/pool-pin" CPU_BUDGET=1 CPU_AFFINITY= pin_out 2>/dev/null | sed 's/.*: //')
     ok "cpu: a later caller without CPU_AFFINITY gets the pool's pinning" eq "$v" "$first"
+    ok "cpu status --json: affinity is the pinning stored with the pool" eq "$(CPU_POOL_DIR="$tmp/pool-pin" CPU_AFFINITY= cpu status --json | jq -r .affinity)" "$first"
   else
     echo "skip cpu pinning cases: taskset is not installed"
   fi
@@ -405,8 +407,102 @@ if sel mine; then
   mine --out out10 --cpu-log nofile.tsv fx3 >/dev/null 2>&1; ok "mine --cpu-log: a missing file exits 64" eq "$?" 64
 fi
 
+
+# ---------------------------------------------------------------- breakred
+if sel breakred; then
+  mkdir -p brrepo && cd brrepo || exit 1
+  git init -q . && git config user.email t@t && git config user.name t
+  printf 'value=1\n' > src.txt; printf 'other=1\n' > other.txt; mkdir -p sub node_modules; printf 'x\n' > sub/inner.txt
+  printf 'node_modules/\n' > .gitignore
+  git add -A && git commit -q -m init
+  lock=$(cd . && git rev-parse --git-common-dir)/ship-tree.lock
+  chk() { grep -q 'value=1' src.txt; }   # the "test": green only while the line is intact
+  cat > chk.sh <<'C'
+#!/bin/sh
+grep -q 'value=1' "${1:-src.txt}"
+C
+  chmod +x chk.sh; git add chk.sh; git commit -q -m chk
+
+  out=$(breakred src.txt --old value=1 --new value=2 -- ./chk.sh); rc=$?
+  ok "breakred: a test that sees the line is red as expected (exit 0)" eq "$rc" 0
+  ok "breakred: it prints the change, the exit code and the verdict" has "$out" "red as expected"
+  ok "breakred: the change is shown with the replaced line" has "$out" "value=2"
+  ok "breakred: the file is restored after a red run" eq "$(cat src.txt)" "value=1"
+  out=$(breakred src.txt --old value=1 --new 'value=1 ' -- true); rc=$?
+  ok "breakred: a test that does not see the line is STILL GREEN (exit 1)" eq "$rc" 1
+  ok "breakred: the STILL GREEN text" has "$out" "STILL GREEN: the test does not see this line"
+  ok "breakred: the file is restored after a green run" eq "$(cat src.txt)" "value=1"
+  breakred src.txt --old nothere --new x -- true >/dev/null 2>&1; ok "breakred: no unique match exits 2" eq "$?" 2
+  ok "breakred: no match leaves the file alone" eq "$(cat src.txt)" "value=1"
+  breakred src.txt --old value=1 --new x -- no-such-cmd-zz >/dev/null 2>&1; ok "breakred: an unknown command exits 2 without touching the file" eq "$?:$(cat src.txt)" "2:value=1"
+  ok "breakred: no saved copy is left after a normal run" eq "$(ls "$(dirname "$lock")" | grep -c '^breakred-saved')" 0
+
+  # the file is changed while CMD runs: the saved copy is kept, nothing is overwritten
+  err=$(breakred src.txt --old value=1 --new value=2 -- sh -c 'echo foreign > src.txt' 2>&1 >/dev/null); rc=$?
+  ok "breakred: a foreign change exits 2" eq "$rc" 2
+  ok "breakred: the foreign change is not overwritten" eq "$(cat src.txt)" foreign
+  ok "breakred: it says where the original is saved" has "$err" "NOT restored. The original is saved at"
+  saved=$(sed -n 's/.*saved at //p' <<<"$err")
+  ok "breakred: the saved copy holds the original" eq "$(cat "$saved")" "value=1"
+  printf 'value=1\n' > src.txt; rm -f "$saved"
+
+  # a signal restores the file and frees the lock
+  breakred src.txt --old value=1 --new value=2 -- sleep 30 >/dev/null 2>&1 &
+  bp=$!
+  for _ in $(seq 1 50); do grep -q value=2 src.txt && break; sleep 0.1; done
+  ok "breakred: while CMD runs, the file is broken" eq "$(cat src.txt)" "value=2"
+  kill -TERM "$bp"; wait "$bp" 2>/dev/null
+  ok "breakred: a TERM restores the file" eq "$(cat src.txt)" "value=1"
+  ok "breakred: a TERM frees the tree lock" flock -x -n "$lock" true
+  set -m; breakred src.txt --old value=1 --new value=2 -- sleep 30 >/dev/null 2>&1 &   # job control: a background job keeps SIGINT
+  bp=$!; set +m
+  for _ in $(seq 1 50); do grep -q value=2 src.txt && break; sleep 0.1; done
+  kill -INT "$bp"; wait "$bp" 2>/dev/null
+  ok "breakred: an INT restores the file" eq "$(cat src.txt)" "value=1"
+
+  # lock exclusion: a shared reader waits while the file is broken
+  breakred src.txt --old value=1 --new value=2 -- sleep 3 >/dev/null 2>&1 &
+  bp=$!
+  for _ in $(seq 1 50); do grep -q value=2 src.txt && break; sleep 0.1; done
+  ok "breakred: a shared-lock reader waits while the file is broken" test "$(flock -s -w 0.3 "$lock" true; echo $?)" -ne 0
+  note=$(SHOW_LOCK_WAIT=0.3 show src.txt); ok "breakred: show waits briefly, then goes on with a note" has "$note" "the tree is locked by a break-to-red in progress"
+  ok "breakred: show still prints the lines after the note" has "$note" "value=2"
+  wait "$bp"
+  ok "breakred: after the run a shared reader gets the lock" flock -s -w 2 "$lock" true
+  ok "breakred: show has no note when the tree is not locked" lacks "$(show src.txt)" "locked"
+
+  # --copy: the shared tree stays untouched while CMD runs
+  printf 'other=2\n' > other.txt; printf 'fresh\n' > new.txt
+  shared="$PWD"
+  cat > cpcheck.sh <<'C'
+#!/bin/sh
+# exit 1 (red) only when every condition of the copy holds
+[ "$(cat "$SHARED/src.txt")" = value=1 ] || { echo "shared file was touched" >&2; exit 0; }
+[ "$(cat src.txt)" = value=2 ] || { echo "the copy was not changed" >&2; exit 0; }
+[ "$BREAKRED_TREE" != "$SHARED" ] && [ "$(pwd -P)" = "$(cd "$BREAKRED_TREE" && pwd -P)" ] || { echo "wrong tree" >&2; exit 0; }
+[ "$(cat other.txt)" = other=2 ] || { echo "tracked change not copied" >&2; exit 0; }
+[ "$(cat new.txt)" = fresh ] || { echo "untracked file not copied" >&2; exit 0; }
+[ -L node_modules ] || { echo "dependency folder not linked" >&2; exit 0; }
+exit 1
+C
+  chmod +x cpcheck.sh; git add cpcheck.sh; git commit -q -m cp
+  out=$(SHARED="$shared" BREAKRED_TMP="$tmp" breakred src.txt --old value=1 --new value=2 --copy -- ./cpcheck.sh 2>&1); rc=$?
+  ok "breakred --copy: the copy sees the change, the changes of the tree and the links (red)" eq "$rc" 0
+  ok "breakred --copy: the verdict" has "$out" "red as expected"
+  ok "breakred --copy: the shared file is untouched afterwards" eq "$(cat src.txt)" "value=1"
+  ok "breakred --copy: the temporary worktree is removed" eq "$(git worktree list | wc -l)" 1
+  ok "breakred --copy: no temporary directory is left" eq "$(ls "$tmp" | grep -c '^breakred\.')" 0
+  out=$(SHARED="$shared" BREAKRED_TMP="$tmp" breakred sub/inner.txt --old x --new y --copy -- sh -c 'cd ..; true' 2>&1); rc=$?
+  ok "breakred --copy: STILL GREEN works too, from a subfolder path" eq "$rc" 1
+  (cd sub && SHARED="$shared" BREAKRED_TMP="$tmp" breakred inner.txt --old x --new y --copy -- sh -c 'test "$(cat inner.txt)" = y && test "$(basename "$PWD")" = sub && exit 1; exit 0' >/dev/null 2>&1)
+  ok "breakred --copy: CMD runs in the same subfolder of the copy" eq "$?" 0
+  breakred src.txt --old nothere --new x --copy -- true >/dev/null 2>&1; ok "breakred --copy: no unique match exits 2" eq "$?" 2
+  ok "breakred --copy: a failed run leaves no worktree" eq "$(git worktree list | wc -l)" 1
+  cd "$tmp" || exit 1
+fi
+
 if sel cpu && sel waitfor; then
-  for c in cpu waitfor show replace mine; do "$BIN/$c" -h >/dev/null 2>&1; ok "$c -h exits 64" eq "$?" 64; done
+  for c in cpu waitfor show replace mine breakred; do "$BIN/$c" -h >/dev/null 2>&1; ok "$c -h exits 64" eq "$?" 64; done
 fi
 echo "tools-selftest: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

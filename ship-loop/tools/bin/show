@@ -10,12 +10,23 @@
 # line numbers. Names that usually hold secrets are refused with one line
 # each: .env, .env.*, *.pem, *.key, id_rsa*, id_ed25519*, *secret*,
 # *credential*, *.p12, *.pfx, plus the globs in SHOW_DENY (space or comma
-# separated). Binary files are refused. Exit 0, or 1 if any argument was
+# separated). Binary files are refused. It reads under the shared tree lock
+# (<git common dir>/ship-tree.lock, held exclusively by breakred): it waits
+# SHOW_LOCK_WAIT seconds (default 5), then goes on with a note.
+# Exit 0, or 1 if any argument was
 # refused or missing, 64 on usage errors.
 
 . "$(dirname "$(readlink -f "$0")")/_conf.sh"
 
 [ $# -ge 1 ] && [ "$1" != -h ] && [ "$1" != --help ] || usage_exit "$0"
+
+# Read the tree under the shared tree lock, so a break-to-red in progress
+# (breakred holds it exclusively) is never shown. Waits a short time, then goes on.
+lock=$(tree_lock_path)
+if [ -n "$lock" ] && ( : >>"$lock" ) 2>/dev/null; then
+  exec {lockfd}>>"$lock"
+  flock -s -w "${SHOW_LOCK_WAIT:-5}" "$lockfd" || echo "show: note: the tree is locked by a break-to-red in progress ($lock); the lines below may show the broken line"
+fi
 max="${SHOW_MAX:-300}"; [[ "$max" =~ ^[0-9]+$ ]] || max=300
 
 denied() {

@@ -36,8 +36,10 @@ Written for Claude Code.
   - a file belongs to one open unit;
   - conflicts are refused when the claim is made, not at commit;
   - the commit hook refuses another unit's files.
-- **Status:** `status --order` lists units by fan-out, with what each waits on, since when, and idle alerts.
+- **Status:** `status --order` lists units by fan-out, with what each waits on, since when, idle alerts, and alerts for a unit whose last result has waited on the driver longer than `DRIVER_ALERT_MINUTES`.
 - **Audit:** an append-only, hash-chained decision log, and a final audit of plan against git.
+
+**Equip-check and related tests.** Before any quality round, `plan-guard.py equip-check --run-id <id> --sample <changed file> [--measure]` prints the real command of the mutation and coverage legs and refuses one that would run the whole test suite. When `CPU_AFFINITY` is set, it also checks that the CPU pool is pinned to it, and with `--measure` it checks the cores the mutation command really uses. `quality` records nothing (`EQUIP_REQUIRED`) until it has passed, and again after the leg settings change. Without project settings, `quality-run.py` runs only the related tests: vitest `related --run {file}`, jest `--findRelatedTests {file}`. A project overrides them with `MUTATION_TEST_COMMAND` (`{file}`) and `COVERAGE_COMMAND` (`{files}`) in `.plan-guard.conf`. A project that really must run its whole suite writes why in `WHOLE_SUITE_REASON`, and the run logs it as a decision. `REQUIRE_EQUIP=0` turns the gate off, and status and audit say so.
 
 ## Helpers (`ship-loop/tools/bin/`, bash)
 
@@ -47,6 +49,7 @@ Written for Claude Code.
 | `waitfor` | One blocking wait on a file pattern, a process or a file's removal, instead of polling. |
 | `show` | Several file ranges in one call. It refuses files that usually hold secrets. |
 | `replace` | Exact, literal replacement that fails unless it matches exactly once. |
+| `breakred` | Proves a test goes red: changes one line, runs the test command and always restores the file, under the repository's tree lock, or in a temporary worktree with `--copy`. |
 | `mine` | Measures a round of agent transcripts: repeated commands and sequences, hook refusals, waits, timeouts, re-reads, idle gaps, tokens. It proposes tools and brief fixes. |
 
 `ship-loop/references/run-tooling.md` holds the rules for the project-specific tools the driver builds for each project:

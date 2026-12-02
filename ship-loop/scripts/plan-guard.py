@@ -28,7 +28,9 @@ import os
 import posixpath
 import re
 import secrets
+import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -84,6 +86,47 @@ CPU_CMD_ENV = "PLAN_GUARD_CPU_CMD"
 CPU_STATUS_TIMEOUT_SECONDS = 30
 # ISO 8601 time that replaces the clock, so tests can fix "now".
 CLOCK_ENV = "PLAN_GUARD_NOW"
+# Equip-check (cmd_equip_check): before `quality` records a round, the real
+# command of every heavy quality leg is printed and judged once for the run,
+# and the gate re-reads the settings digest at every `quality` call.
+# REQUIRE_EQUIP=0 turns the gate off, and status and audit then say so.
+REQUIRE_EQUIP_KEY, DEFAULT_REQUIRE_EQUIP = "REQUIRE_EQUIP", True
+# A project whose test runner cannot select tests per changed file accepts a
+# whole-suite leg by writing why in .plan-guard.conf; equip-check logs it.
+WHOLE_SUITE_REASON_KEY = "WHOLE_SUITE_REASON"
+CPU_AFFINITY_KEY = "CPU_AFFINITY"
+CPU_POOL_DIR_KEY = "CPU_POOL_DIR"
+# Test selections of `quality-run.py commands` that run fewer tests than the suite.
+NARROW_SELECTIONS = ("related", "package")
+LEG_SELECTIONS = ("related", "package", "whole-suite", "unknown")
+# The template key that narrows each leg to the given files, for the refusal's fix.
+LEG_TEMPLATE_KEYS = {"mutation": ("MUTATION_TEST_COMMAND", "{file}"), "coverage": ("COVERAGE_COMMAND", "{files}")}
+# Test-only: a command that stands in for the sibling `quality-run.py`, so the
+# tests can feed equip-check and the gate a chosen `commands` output.
+QUALITY_CMD_ENV = "PLAN_GUARD_QUALITY_CMD"
+QUALITY_COMMANDS_TIMEOUT_SECONDS = 120
+EQUIP_LABEL = "equip-check"
+# Minutes a unit may sit on an outcome that needs the driver (LOOP_STOP,
+# REPEATING, a refusal, ...) with no later event before `status --order`
+# names it.
+DRIVER_ALERT_KEY, DEFAULT_DRIVER_ALERT_MINUTES = "DRIVER_ALERT_MINUTES", 10
+# Commands whose last outcome word is recorded per unit (equip-check's is
+# recorded for the run: it names no unit).
+OUTCOME_COMMANDS = ("findings", "quality", "verdict", "result")
+# Outcome words after which nothing moves until the driver acts; any word
+# containing REFUSED counts as well.
+DRIVER_WORDS = (
+    "LOOP_STOP",
+    "REPEATING",
+    "QUALITY_FINDINGS",
+    "ESCALATE",
+    "VERDICT_DRIFT",
+    "FINDINGS_RECORDED",
+    "SCOPE_EXPANSION",
+    "CLAIM_CONFLICT",
+    "EQUIP_REFUSED",
+    "EQUIP_REQUIRED",
+)
 # Comma-separated globs of generated files a unit may regenerate without
 # declaring them (lockfiles, snapshots, codegen output). Empty by default:
 # which files are generated is a fact about the repo, not about this tool.
@@ -3666,6 +3709,58 @@ def last_event_epoch(state):
     return max(times) if times else None
 
 
+def needs_driver(word) -> bool:
+    return word in DRIVER_WORDS or "REFUSED" in str(word or "")
+
+
+def record_outcome(args, word: str) -> None:
+    """Record the word a `findings`, `quality`, `verdict` or `result` call ended
+    with (a refusal's too) on its unit, and equip-check's on the run, with the
+    time, so `status --order` can name work that stopped and waits on the
+    driver. A run or unit that does not exist has nothing to record it on; a
+    manifest that cannot be read is said on stderr, never in place of the
+    command's own word."""
+    if args.command not in OUTCOME_COMMANDS and args.command != "equip-check":
+        return
+    run_id = getattr(args, "run_id", None)
+    if not run_id or not manifest_path(run_id).exists():
+        return
+    try:
+        man = load_manifest(run_id, touch=False)
+        entry = {"command": args.command, "word": word, "ts": now_ts()}
+        if args.command == "equip-check":
+            man["equip_outcome"] = entry
+        elif getattr(args, "unit", None) in man.get("units", {}):
+            unit_state(man, args.unit)["last_outcome"] = entry
+        else:
+            return
+        save_manifest(man)
+    except (Operational, TrustFailure, OSError) as exc:
+        sys.stderr.write("plan-guard: the outcome %s of %s was not recorded: %s\n" % (word, args.command, exc))
+
+
+def waiting_alert(outcome, last_event, now: float, minutes: int, unit):
+    """A waiting_on_driver alert for `outcome`, or None: the word needs the
+    driver, nothing happened to the unit after it, and it is older than
+    DRIVER_ALERT_MINUTES."""
+    if not outcome or not needs_driver(outcome.get("word")):
+        return None
+    at = ts_epoch(outcome.get("ts"))
+    if not at or (last_event is not None and last_event > at) or now - at <= minutes * 60:
+        return None
+    waited = int((now - at) // 60)
+    return {
+        "kind": "waiting_on_driver",
+        "unit": unit,
+        "command": outcome.get("command"),
+        "word": outcome.get("word"),
+        "since": epoch_iso(at),
+        "waiting_minutes": waited,
+        "text": "%s has waited %d minutes on the driver: `%s` ended with %s and nothing happened since"
+        % (unit or "the run", waited, outcome.get("command"), outcome.get("word")),
+    }
+
+
 def status_order(man) -> dict:
     repo = Path(man["repo"])
     states = man.get("unit_state") or {}
@@ -3716,6 +3811,18 @@ def status_order(man) -> dict:
                 )
     for alert in alerts:
         alert["kind"] = "idle"
+    # Work that stopped on an outcome only the driver can act on, on any open
+    # unit (not only the top three: a stopped unit far down the order waits too).
+    waiting_minutes, waiting_source = driver_alert_minutes(repo)
+    for row in rows:
+        state = states.get(row["unit"]) or {}
+        row["last_outcome"] = state.get("last_outcome")
+        alert = waiting_alert(state.get("last_outcome"), last_event_epoch(state), now, waiting_minutes, row["unit"])
+        if alert:
+            alerts.append(alert)
+    alert = waiting_alert(man.get("equip_outcome"), None, now, waiting_minutes, None)
+    if alert:
+        alerts.append(alert)
     leg_minutes, leg_source = long_leg_minutes(repo)
     job_alerts, notes = heavy_job_alerts(repo, leg_minutes)
     alerts.extend(job_alerts)
@@ -3724,11 +3831,14 @@ def status_order(man) -> dict:
         "now": epoch_iso(now),
         "idle_alert_minutes": minutes,
         "idle_alert_source": minutes_source,
+        "driver_alert_minutes": waiting_minutes,
+        "driver_alert_source": waiting_source,
         "long_leg_minutes": leg_minutes,
         "long_leg_source": leg_source,
         "order": rows,
         "alerts": alerts,
         "notes": notes,
+        "equip": equip_view(man),
         "driver_fixes": fix_summaries(man),
     }
 
@@ -3745,10 +3855,10 @@ def _is_number(value) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
-def read_cpu_jobs(repo: Path):
-    """(jobs, note): the token holders `cpu status --json` reports, or None and
-    why they could not be read. Run in the repository, so the helper reads the
-    same `.plan-guard.conf` (CPU_POOL_DIR and the rest) as every other caller."""
+def cpu_status_doc(repo: Path):
+    """(doc, note): the object `cpu status --json` prints, or None and why it
+    could not be read. Run in the repository, so the helper reads the same
+    `.plan-guard.conf` (CPU_POOL_DIR and the rest) as every other caller."""
     cmd = cpu_command() + ["status", "--json"]
     try:
         proc = subprocess.run(
@@ -3767,7 +3877,19 @@ def read_cpu_jobs(repo: Path):
         doc = json.loads(proc.stdout)
     except ValueError:
         return None, "%s printed no JSON object" % " ".join(cmd)
-    if not isinstance(doc, dict) or not isinstance(doc.get("jobs"), list):
+    if not isinstance(doc, dict):
+        return None, "%s printed no JSON object" % " ".join(cmd)
+    return doc, None
+
+
+def read_cpu_jobs(repo: Path):
+    """(jobs, note): the token holders `cpu status --json` reports, or None and
+    why they could not be read."""
+    doc, note = cpu_status_doc(repo)
+    if doc is None:
+        return None, note
+    cmd = cpu_command() + ["status", "--json"]
+    if not isinstance(doc.get("jobs"), list):
         return None, "%s printed no \"jobs\" list" % " ".join(cmd)
     jobs = []
     for job in doc["jobs"]:
@@ -4466,6 +4588,9 @@ def cmd_audit(args):
             "head_on_remote: this run's HEAD is already present on a remote; nothing "
             "here pushes, so a human did"
         )
+    findings["equip"] = equip_view(man)
+    if findings["equip"]["gate"] == "off":
+        findings["advisory"].append("equip: " + findings["equip"]["note"])
 
     dirty = bool(
         [
@@ -4719,6 +4844,7 @@ def cmd_status(args):
                 "spawns": spawn_counts(states.get(uid, {})),
                 "loop_state": loop_state(states.get(uid, {})),
                 "design_review_done_at_round": design_review_round(states.get(uid, {})),
+                "last_outcome": states.get(uid, {}).get("last_outcome"),
                 # The attempt `packet` will accept next, so a driver never has
                 # to guess it back from the refusal.
                 "next_attempt": drifts[uid] + 1,
@@ -4734,6 +4860,7 @@ def cmd_status(args):
                 for key in STAGE_VIEW_KEYS:
                     view[key] = state.get(key)
         body["in_flight"] = sorted(uid for uid, state in states.items() if is_in_flight(state))
+    body["equip"] = equip_view(man)
     body["driver_fixes"] = fix_summaries(man)
     return "STATUS", body
 
@@ -5299,17 +5426,323 @@ def cmd_rigor(args):
     return "RIGOR_RECORDED", {"unit": args.unit, "level": args.level, "previous": previous}
 
 
+def require_equip(repo: Path):
+    return boolean_conf(repo, REQUIRE_EQUIP_KEY, DEFAULT_REQUIRE_EQUIP)
+
+
+def driver_alert_minutes(repo: Path):
+    return positive_int_conf(repo, DRIVER_ALERT_KEY, DEFAULT_DRIVER_ALERT_MINUTES)
+
+
+def tool_setting(repo: Path, key: str) -> str:
+    """A setting the `tools/bin` helpers read: the environment wins, even when
+    set to empty, else .plan-guard.conf (the rule of tools/bin/_conf.sh)."""
+    if key in os.environ:
+        return os.environ[key].strip()
+    return (read_repo_config(repo).get(key) or "").strip()
+
+
+def cpu_pool_dir(repo: Path) -> Path:
+    """The pool directory `tools/bin/cpu` uses when run in `repo`."""
+    configured = tool_setting(repo, CPU_POOL_DIR_KEY)
+    if configured:
+        return Path(configured)
+    return Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / ("ship-cpu-%d" % os.getuid())
+
+
+def quality_run_command() -> list:
+    """The `quality-run.py` shipped beside this script, or the test-only stand-in."""
+    override = os.environ.get(QUALITY_CMD_ENV)
+    if override:
+        return [override]
+    return [sys.executable, str(Path(__file__).resolve().parent / "quality-run.py")]
+
+
+def _leg_errors(leg) -> list:
+    if not isinstance(leg, dict):
+        return ["a leg is not an object"]
+    errors = []
+    if not isinstance(leg.get("leg"), str) or not leg["leg"]:
+        errors.append("a leg has no name")
+    for key in ("template", "command"):
+        if leg.get(key) is not None and not isinstance(leg.get(key), str):
+            errors.append("leg %s: %s is neither text nor null" % (leg.get("leg"), key))
+    for key in ("source", "why"):
+        if not isinstance(leg.get(key), str):
+            errors.append("leg %s: %s is not text" % (leg.get("leg"), key))
+    if leg.get("selection") not in LEG_SELECTIONS:
+        errors.append("leg %s: selection %r is not one of %s" % (leg.get("leg"), leg.get("selection"), ", ".join(LEG_SELECTIONS)))
+    return errors
+
+
+def read_quality_commands(man, samples):
+    """(doc, None) from `quality-run.py commands` for the run's repo and plan,
+    or (None, why it could not be read)."""
+    repo = Path(man["repo"])
+    cmd = quality_run_command() + ["commands", "--repo", str(repo), "--plan", str(plan_abs(man))]
+    for sample in samples:
+        cmd += ["--sample", sample]
+    shown = " ".join(shlex.quote(part) for part in cmd)
+    try:
+        proc = subprocess.run(
+            cmd, cwd=str(repo), capture_output=True, text=True,
+            timeout=QUALITY_COMMANDS_TIMEOUT_SECONDS, stdin=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, "%s could not run (%s)" % (shown, exc)
+    lines = proc.stdout.splitlines()
+    if proc.returncode != 0 or not lines or lines[0].strip() != "COMMANDS":
+        why = (proc.stderr.strip().splitlines() or lines or ["no message"])[-1]
+        return None, "%s exited %d with %r instead of COMMANDS (%s)" % (
+            shown, proc.returncode, (lines or [""])[0][:80], why[:300])
+    try:
+        doc = json.loads(lines[1]) if len(lines) > 1 else None
+    except ValueError:
+        doc = None
+    if not isinstance(doc, dict) or not isinstance(doc.get("legs"), list) or not doc["legs"]:
+        return None, "%s printed no JSON object with a non-empty \"legs\" list after COMMANDS" % shown
+    errors = [e for leg in doc["legs"] for e in _leg_errors(leg)]
+    if not re.match(r"^[0-9a-f]{64}$", str(doc.get("settings_digest") or "")):
+        errors.append("settings_digest is not a sha256 hex digest")
+    if errors:
+        return None, "%s printed a malformed answer: %s" % (shown, "; ".join(errors[:4]))
+    return doc, None
+
+
+def _leg_line(leg) -> str:
+    return "%s: %s   [selection %s, source %s]" % (
+        leg["leg"], leg["command"] if leg["command"] is not None else "(no command)",
+        leg["selection"], leg["source"])
+
+
+def narrow_leg_fix(leg) -> str:
+    key, placeholder = LEG_TEMPLATE_KEYS.get(leg["leg"], ("the leg's test command key", "{file}"))
+    return ("set %s in %s to a command that runs only the tests related to %s, or write %s=<why this "
+            "project must run the whole suite> there" % (key, CONFIG_REL, placeholder, WHOLE_SUITE_REASON_KEY))
+
+
+def measure_leg_cores(man, command: str, budget: int):
+    """(cores_used, None) of one run of `command` under `cpu run --width 1`, read
+    back from the pool's jobs.tsv, or (None, why it could not be measured)."""
+    repo = Path(man["repo"])
+    label = "%s %s %s" % (EQUIP_LABEL, man["run_id"], secrets.token_hex(4))
+    logs = secure_dir(run_dir(man["run_id"]) / "equip")
+    log = logs / ("measure-%s.log" % label.rsplit(" ", 1)[-1])
+    cmd = cpu_command() + ["run", "--width", "1", "--label", label, "--", "bash", "-c", command]
+    try:
+        with open(str(log), "wb") as out:
+            proc = subprocess.Popen(cmd, cwd=str(repo), stdout=out, stderr=subprocess.STDOUT,
+                                    stdin=subprocess.DEVNULL, start_new_session=True)
+            try:
+                rc = proc.wait(timeout=budget)
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid, signal.SIGTERM)
+                proc.wait()
+                return None, "the mutation leg's command did not end within %ds (%s); its output is in %s" % (
+                    budget, MUTATION_BUDGET_KEY, log)
+    except OSError as exc:
+        return None, "%s could not run (%s)" % (cmd[0], exc)
+    if rc != 0:
+        return None, ("the mutation leg's command exited %d on the unchanged tree; it must pass before it can "
+                      "judge mutants. Its output is in %s" % (rc, log))
+    jobs = cpu_pool_dir(repo) / "jobs.tsv"
+    cores = None
+    try:
+        for row in jobs.read_text(encoding="utf-8").splitlines():
+            cols = row.split("\t")
+            if len(cols) >= 6 and cols[0] == label:
+                cores = cols[5]
+    except OSError as exc:
+        return None, "%s could not be read (%s)" % (jobs, exc)
+    try:
+        return float(cores), None
+    except (TypeError, ValueError):
+        return None, "%s holds no cores_used for the job labelled %r" % (jobs, label)
+
+
+def pinning_problems(repo: Path, affinity: str) -> list:
+    """With CPU_AFFINITY set, the `cpu` pool must be pinned to it (`cpu status
+    --json` "affinity"); otherwise every heavy job may take the whole machine."""
+    if not affinity:
+        return []
+    status, note = cpu_status_doc(repo)
+    if status is None:
+        return ["%s=%s is set but the CPU pool could not be read: %s" % (CPU_AFFINITY_KEY, affinity, note)]
+    pool = status.get("affinity")
+    if not isinstance(pool, str):
+        return ["%s=%s is set but `cpu status --json` reports no \"affinity\"; update tools/bin/cpu"
+                % (CPU_AFFINITY_KEY, affinity)]
+    if pool.strip() != affinity:
+        return ["%s=%s is set but the CPU pool is %s; while no job holds tokens, recreate it pinned: "
+                "CPU_AFFINITY=%s tools/bin/cpu reset"
+                % (CPU_AFFINITY_KEY, affinity, "pinned to %s" % pool.strip() if pool.strip() else "not pinned",
+                   shlex.quote(affinity))]
+    return []
+
+
+def cmd_equip_check(args):
+    """Print the real command of every heavy quality leg, judge its test
+    selection, the CPU pinning and (with --measure) its real width, and record
+    the result for the `quality` gate."""
+    man = load_manifest(args.run_id)
+    repo = Path(man["repo"])
+    samples = list(args.sample)
+    missing = [s for s in samples if not (repo / s).is_file()]
+    if missing:
+        raise Operational(
+            "REFUSED",
+            "--sample must name files of %s (a file the unit changes); not found: %s" % (repo, ", ".join(missing)),
+            {"missing": missing},
+        )
+    whole_reason = (read_repo_config(repo).get(WHOLE_SUITE_REASON_KEY) or "").strip()
+    recovery = "plan-guard.py equip-check --run-id %s %s%s" % (
+        args.run_id, " ".join("--sample " + shlex.quote(s) for s in samples), " --measure" if args.measure else "")
+    doc, why = read_quality_commands(man, samples)
+    if doc is None:
+        raise Operational(
+            "EQUIP_REFUSED",
+            "the quality legs' commands could not be read: %s; fix it, then re-run: %s" % (why, recovery),
+            {"problems": [why]},
+        )
+    legs = [{k: leg[k] for k in ("leg", "template", "command", "source", "selection", "why")} for leg in doc["legs"]]
+    problems, accepted = [], []
+    for leg in legs:
+        if leg["selection"] in NARROW_SELECTIONS:
+            continue
+        if whole_reason:
+            accepted.append(leg["leg"])
+            continue
+        problems.append(
+            "the %s leg runs %s (selection %s: %s); %s"
+            % (leg["leg"], leg["command"] if leg["command"] is not None else "its tool's default",
+               leg["selection"], leg["why"], narrow_leg_fix(leg))
+        )
+    affinity = tool_setting(repo, CPU_AFFINITY_KEY)
+    problems += pinning_problems(repo, affinity)
+    measured = None
+    if args.measure:
+        mutation = next((leg for leg in legs if leg["leg"] == "mutation"), None)
+        if problems:
+            problems.append("--measure did not run: the problems above come first")
+        elif mutation is None or not mutation["command"]:
+            problems.append("--measure needs the mutation leg's command, and `quality-run.py commands` printed none")
+        else:
+            measured, why = measure_leg_cores(man, mutation["command"], mutation_budget(repo)[0])
+            if why:
+                problems.append(why)
+            elif measured > OVER_WIDTH_FACTOR:
+                problems.append(
+                    "the test command uses %.2f cores on 1 token (more than %.1f): lower its workers with "
+                    "SHIP_INNER_WORKERS or count them in the job width; its real width is about %d"
+                    % (measured, OVER_WIDTH_FACTOR, int(math.ceil(measured))))
+    detail = {"legs": legs, "settings_digest": doc["settings_digest"], "samples": samples,
+              "affinity": affinity or None, "measured_cores": measured, "whole_suite_accepted": accepted}
+    lines = "\n".join(_leg_line(leg) for leg in legs)
+    if problems:
+        detail["problems"] = problems
+        raise Operational(
+            "EQUIP_REFUSED",
+            "equip-check refused:\n  %s\nthe legs as they will run:\n  %s\nfix each, then re-run: %s"
+            % ("\n  ".join(problems), lines.replace("\n", "\n  "), recovery),
+            detail,
+        )
+    for name in accepted:
+        leg = next(leg for leg in legs if leg["leg"] == name)
+        append_log(args.run_id, "decision", "whole-suite %s leg accepted: %s" % (name, leg["command"] or "its tool's default"),
+                   because="%s in %s: %s" % (WHOLE_SUITE_REASON_KEY, CONFIG_REL, whole_reason))
+    man["equip"] = dict(detail, ts=now_ts())
+    save_manifest(man)
+    append_log(args.run_id, "note", "equip-check passed: %s" % "; ".join(_leg_line(leg) for leg in legs),
+               because="settings digest %s" % doc["settings_digest"][:12])
+    return "EQUIP_OK", detail, lines
+
+
+def equip_view(man) -> dict:
+    """What status and audit say about the equip gate."""
+    on, source = require_equip(Path(man["repo"]))
+    record = man.get("equip") or {}
+    view = {"gate": "on" if on else "off", "gate_source": source,
+            "recorded_ts": record.get("ts"), "settings_digest": record.get("settings_digest"),
+            "measured_cores": record.get("measured_cores")}
+    if not on:
+        view["note"] = ("%s=0 in %s: the equip gate is off; `quality` records rounds without an equip-check"
+                        % (REQUIRE_EQUIP_KEY, CONFIG_REL))
+    return view
+
+
+def equip_gate(man, unit: str) -> None:
+    """REQUIRE_EQUIP (default on): `quality` records nothing until equip-check
+    passed for the run and the leg settings have not changed since."""
+    repo = Path(man["repo"])
+    if not require_equip(repo)[0]:
+        return
+    record = man.get("equip")
+    samples = (record or {}).get("samples") or unit_declared(man, unit)[:1] or ["<a file the unit changes>"]
+    recovery = "plan-guard.py equip-check --run-id %s %s --measure" % (
+        man["run_id"], " ".join("--sample " + shlex.quote(s) for s in samples))
+    if not record:
+        raise Operational(
+            "EQUIP_REQUIRED",
+            "no equip-check is recorded for run %s: the real command of each heavy quality leg has not been "
+            "printed and judged; run: %s (or set %s=0 in %s to turn the gate off)"
+            % (man["run_id"], recovery, REQUIRE_EQUIP_KEY, CONFIG_REL),
+            {"unit": unit, "recovery": recovery},
+        )
+    doc, why = read_quality_commands(man, record.get("samples") or [])
+    if doc is None:
+        raise Operational(
+            "EQUIP_REQUIRED",
+            "the quality legs' commands could not be read to compare them with the equip-check of %s: %s; fix it, "
+            "then run: %s" % (record.get("ts"), why, recovery),
+            {"unit": unit, "recovery": recovery},
+        )
+    if doc["settings_digest"] != record.get("settings_digest"):
+        raise Operational(
+            "EQUIP_REQUIRED",
+            "the quality leg settings changed since the equip-check of %s (settings digest %s, now %s); run it "
+            "again: %s" % (record.get("ts"), str(record.get("settings_digest"))[:12], doc["settings_digest"][:12], recovery),
+            {"unit": unit, "recovery": recovery, "recorded_digest": record.get("settings_digest"),
+             "current_digest": doc["settings_digest"]},
+        )
+    # The equip-check judged its samples; this unit's own files may be of another
+    # language or package, whose default runs the whole suite. Judge them too.
+    own = [p for p in unit_declared(man, unit) if (repo / p).is_file()]
+    if own and not (read_repo_config(repo).get(WHOLE_SUITE_REASON_KEY) or "").strip():
+        unit_doc, why = read_quality_commands(man, own)
+        if unit_doc is None:
+            raise Operational(
+                "EQUIP_REQUIRED",
+                "the quality legs' commands for %s's files could not be read: %s; fix it, then run: %s"
+                % (unit, why, recovery),
+                {"unit": unit, "recovery": recovery},
+            )
+        broad = [leg for leg in unit_doc["legs"] if leg["selection"] not in NARROW_SELECTIONS]
+        if broad:
+            raise Operational(
+                "EQUIP_REQUIRED",
+                "for %s's own files, %s; %s"
+                % (unit, "; ".join("%s would run %s (%s)" % (leg["leg"], leg["command"] or "the tool's default",
+                                                             leg["selection"]) for leg in broad),
+                   narrow_leg_fix(broad[0])),
+                {"unit": unit, "legs": [_leg_line(leg) for leg in broad]},
+            )
+
+
+
+
 def cmd_quality(args):
     """Record quality rounds for a unit's SHA; gate on blocking findings as `findings` does.
 
     Words: QUALITY_CLEAR, QUALITY_SKIPPED (no leg evaluated the code),
     QUALITY_FINDINGS, REPEATING (same-kind blocking findings repeat the previous round of
-    that kind), ESCALATE (a blocking round beyond MAX_QUALITY_ROUNDS).
+    that kind), ESCALATE (a blocking round beyond MAX_QUALITY_ROUNDS), EQUIP_REQUIRED (no
+    equip-check for the run, or the leg settings changed since; see equip_gate).
     """
     man = load_manifest(args.run_id)
     if args.unit not in (man.get("unit_state") or {}) and args.unit not in man.get("units", {}):
         raise Operational("NOT_FOUND", "%s is not a unit in %s" % (args.unit, man["plan_rel"]))
     state = unit_state(man, args.unit)
+    equip_gate(man, args.unit)
     if not state.get("rigor"):
         raise Operational(
             "NOT_FOUND",
@@ -5782,6 +6215,22 @@ def build_parser():
     p.add_argument("--file", required=True)
     p.set_defaults(func=cmd_quality)
 
+    equip_help = (
+        "print the real command of every heavy quality leg (from quality-run.py commands, bound to the "
+        "samples) and judge it: EQUIP_REFUSED for a leg that runs the whole suite or an unknown selection "
+        "(unless WHOLE_SUITE_REASON is in .plan-guard.conf, logged as a decision), for a CPU pool not "
+        "pinned to CPU_AFFINITY when that is set, and with --measure for a mutation command that uses "
+        "over 1.5 cores under `cpu run --width 1`; EQUIP_OK records it for the `quality` gate "
+        "(REQUIRE_EQUIP). PLAN_GUARD_QUALITY_CMD replaces quality-run.py, for tests only"
+    )
+    p = sub.add_parser("equip-check", help=equip_help, description=equip_help)
+    p.add_argument("--run-id", required=True)
+    p.add_argument("--sample", action="append", required=True,
+                   help="a repo file the unit changes; repeat for more (the first binds {file})")
+    p.add_argument("--measure", action="store_true",
+                   help="run the mutation leg's command once and measure the cores it uses")
+    p.set_defaults(func=cmd_equip_check)
+
     p = sub.add_parser("release-flight", help="abandon an in-flight unit so another may be briefed")
     p.add_argument("--run-id", required=True)
     p.add_argument("--unit", required=True)
@@ -5860,7 +6309,9 @@ def build_parser():
         "state, waits_on, since, spawn counts, and alerts for idle top units "
         "(IDLE_ALERT_MINUTES; PLAN_GUARD_NOW fixes the clock) and for CPU jobs of "
         "tools/bin/cpu running past LONG_LEG_MINUTES or using over 1.5 times their width "
-        "(PLAN_GUARD_CPU_CMD replaces that command, for tests only)",
+        "(PLAN_GUARD_CPU_CMD replaces that command, for tests only), and waiting_on_driver "
+        "alerts for units whose last findings/quality/verdict/result outcome (or the run's "
+        "last equip-check) needs the driver and has had no later event for DRIVER_ALERT_MINUTES",
     )
     p.set_defaults(func=cmd_status)
 
@@ -5920,7 +6371,14 @@ def main(argv) -> int:
             and args.command not in UNLOCKED_COMMANDS
         )
         with run_lock(run_id, create=args.command == "lock") if locked else contextlib.nullcontext():
-            outcome = args.func(args)
+            try:
+                outcome = args.func(args)
+            except Operational as exc:
+                if locked:
+                    record_outcome(args, exc.word)
+                raise
+            if locked and not isinstance(outcome, int):
+                record_outcome(args, outcome[0])
     except Operational as exc:
         print(exc.word)
         if exc.detail is not None:

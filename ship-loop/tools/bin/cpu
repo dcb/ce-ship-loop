@@ -19,7 +19,7 @@
 #       CPU seconds of the job's whole process tree divided by its age) and
 #       minutes. OVER marks a job whose cores_used exceeds 1.5 x its width;
 #       LONG a job older than CPU_LONG_MINUTES. --json prints one object:
-#       {"pool":N,"held":N,"jobs":[{"label","width","pid","since","minutes",
+#       {"pool":N,"held":N,"affinity" (the pinning stored with the pool, "" when unpinned),"jobs":[{"label","width","pid","since","minutes",
 #       "cores_used" (null when it cannot be read)}]}.
 #   cpu reset
 #       Recreate the pool with the size and CPU_AFFINITY of this caller.
@@ -179,10 +179,10 @@ status() {
     rows+="$label"$'\t'"$width"$'\t'"$pid"$'\t'"$since"$'\t'"$cores"$'\t'"$mins"$'\n'
   done
   if [ "$json" = 1 ]; then
-    printf '%s' "$rows" | jq -R -n -c --argjson pool "$size" --argjson held "$held" '
+    printf '%s' "$rows" | jq -R -n -c --argjson pool "$size" --argjson held "$held" --arg affinity "$(cat "$pool_dir/affinity" 2>/dev/null)" '
       [inputs | select(length > 0) | split("\t") | {label: .[0], width: (.[1] | tonumber), pid: (.[2] | tonumber),
         since: (.[3] | tonumber), minutes: (.[5] | tonumber), cores_used: (if .[4] == "-" then null else (.[4] | tonumber) end)}] as $j
-      | {pool: $pool, held: $held, jobs: $j}'
+      | {pool: $pool, held: $held, affinity: $affinity, jobs: $j}'
     return
   fi
   printf 'pool %s tokens\n' "$size"

@@ -8,9 +8,11 @@ or a CRAP breach; low for duplication, undecided removals and N/A scores).
 Run: python3 -m unittest discover -s ~/.claude/skills/ship-loop/tests -v
 """
 import json
+import subprocess
+import sys
 import unittest
 
-from test_plan_guard_review import RUN, UNIT, Harness
+from test_plan_guard_review import RUN, SCRIPT, UNIT, Harness
 
 SHA = "0" * 40
 
@@ -71,6 +73,17 @@ def skipped(kind, reason="tool not installed"):
 
 
 class QualityHarness(Harness):
+    # `quality` records nothing before an equip-check (REQUIRE_EQUIP, on by
+    # default); the harness passes one against a stand-in `quality-run.py commands`.
+    equipped = True
+
+    def setUp(self):
+        super().setUp()
+        self.fake_commands()
+        if self.equipped:
+            word, body, rc, err = self.equip()
+            self.assertEqual((word, rc), ("EQUIP_OK", 0), err)
+
     def rigor(self, level, reason="the fixture says so"):
         args = ["rigor", "--run-id", RUN, "--unit", UNIT, "--level", level]
         if reason is not None:
@@ -208,6 +221,128 @@ class HardGateTests(QualityHarness):
         word, _, rc, err = self.verdict()
         self.assertEqual((word, rc), ("REFUSED", 1))
         self.assertIn("mutation quality round still has blocking findings", err)
+
+
+class EquipCheckTests(QualityHarness):
+    equipped = False
+
+    def test_ok_records_the_legs_and_prints_each_real_command(self):
+        word, body, rc, err = self.equip()
+        self.assertEqual((word, rc), ("EQUIP_OK", 0), err)
+        self.assertEqual([leg["command"] for leg in body["legs"]], ["runner related pkg/foo.go", "runner cover pkg/foo.go"])
+        record = self.manifest()["equip"]
+        self.assertEqual(record["settings_digest"], "a" * 64)
+        self.assertEqual(record["samples"], ["pkg/foo.go"])
+        args = (self.tmp / "commands.args").read_text(encoding="utf-8")
+        self.assertIn("commands --repo %s --plan %s --sample pkg/foo.go" % (self.repo, self.repo / "docs/plan.md"), args)
+        out = subprocess.run(
+            [sys.executable, str(SCRIPT), "equip-check", "--run-id", RUN, "--sample", "pkg/foo.go"],
+            env=self.env, cwd=str(self.repo), capture_output=True, text=True,
+        ).stdout.splitlines()
+        self.assertIn("mutation: runner related pkg/foo.go", out[2])
+        self.assertEqual(self.manifest()["equip_outcome"]["word"], "EQUIP_OK")
+
+    def test_whole_suite_leg_is_refused_with_its_fix(self):
+        self.fake_commands(mutation="whole-suite")
+        word, body, rc, err = self.equip()
+        self.assertEqual((word, rc), ("EQUIP_REFUSED", 1), err)
+        self.assertIn("the mutation leg runs runner related pkg/foo.go", err)
+        self.assertIn("MUTATION_TEST_COMMAND", err)
+        self.assertNotIn("equip", self.manifest())
+
+    def test_unknown_selection_is_refused_and_names_the_coverage_key(self):
+        self.fake_commands(coverage="unknown")
+        word, _, rc, err = self.equip()
+        self.assertEqual((word, rc), ("EQUIP_REFUSED", 1))
+        self.assertIn("COVERAGE_COMMAND", err)
+
+    def test_whole_suite_reason_accepts_the_leg_and_logs_it(self):
+        self.fake_commands(mutation="whole-suite")
+        self.conf("WHOLE_SUITE_REASON=the runner has no per-file selection\n")
+        word, body, rc, err = self.equip()
+        self.assertEqual((word, rc), ("EQUIP_OK", 0), err)
+        self.assertEqual(body["whole_suite_accepted"], ["mutation"])
+        decisions = [e for e in self.log_entries() if e.get("kind") == "decision"]
+        self.assertTrue(any("whole-suite mutation leg accepted" in e["text"]
+                            and "the runner has no per-file selection" in e["because"] for e in decisions), decisions)
+
+    def test_a_failing_commands_tool_is_refused(self):
+        self.fake_commands(rc=2)
+        word, _, rc, err = self.equip()
+        self.assertEqual((word, rc), ("EQUIP_REFUSED", 1))
+        self.assertIn("exited 2", err)
+
+    def test_a_sample_outside_the_repo_is_refused(self):
+        word, _, rc, _ = self.guard("equip-check", "--run-id", RUN, "--sample", "pkg/nope.go")
+        self.assertEqual((word, rc), ("REFUSED", 1))
+
+
+class EquipGateTests(QualityHarness):
+    equipped = False
+
+    def test_quality_is_refused_without_an_equip_check(self):
+        self.rigor("normal")
+        word, body, rc, err = self.quality([skipped("crap")])
+        self.assertEqual((word, rc), ("EQUIP_REQUIRED", 1))
+        self.assertIn("plan-guard.py equip-check --run-id %s --sample pkg/foo.go" % RUN, err)
+        self.assertEqual(self.manifest()["unit_state"][UNIT].get("quality_rounds") or [], [])
+        self.assertEqual(self.equip()[0], "EQUIP_OK")
+        self.assertEqual(self.quality([skipped("crap")])[0], "QUALITY_SKIPPED")
+
+    def test_changed_settings_need_a_new_equip_check(self):
+        self.rigor("normal")
+        self.equip()
+        self.fake_commands(digest="b" * 64)
+        word, body, rc, err = self.quality([skipped("crap")])
+        self.assertEqual((word, rc), ("EQUIP_REQUIRED", 1))
+        self.assertIn("changed since", err)
+        self.assertEqual(body["current_digest"], "b" * 64)
+        self.assertEqual(self.equip()[0], "EQUIP_OK")
+        self.assertEqual(self.quality([skipped("crap")])[0], "QUALITY_SKIPPED")
+
+    def test_the_units_own_files_are_judged_too(self):
+        # Same settings digest as at the equip-check, but for this unit's files the
+        # legs would run the whole suite (another language, another package).
+        self.rigor("normal")
+        self.equip()
+        self.fake_commands(mutation="whole-suite")
+        word, body, rc, err = self.quality([skipped("crap")])
+        self.assertEqual((word, rc), ("EQUIP_REQUIRED", 1))
+        self.assertIn("own files", err)
+        self.assertIn("WHOLE_SUITE_REASON", err)
+        self.assertEqual(self.manifest()["unit_state"][UNIT].get("quality_rounds") or [], [])
+        self.fake_commands()
+        self.assertEqual(self.quality([skipped("crap")])[0], "QUALITY_SKIPPED")
+
+    def test_gate_off_records_and_status_and_audit_say_so(self):
+        self.conf("REQUIRE_EQUIP=0\n")
+        self.rigor("normal")
+        self.assertEqual(self.quality([skipped("crap")])[0], "QUALITY_SKIPPED")
+        self.assertEqual(self.guard("status", "--run-id", RUN)[1]["equip"]["gate"], "off")
+        self.assertEqual(self.guard("status", "--run-id", RUN, "--order")[1]["equip"]["gate"], "off")
+        audit = self.guard("audit", "--run-id", RUN)[1]
+        self.assertTrue(any("equip gate is off" in a for a in audit["advisory"]), audit["advisory"])
+
+    def test_gate_on_by_default_in_status(self):
+        self.assertEqual(self.guard("status", "--run-id", RUN)[1]["equip"]["gate"], "on")
+
+    def test_equip_required_waits_on_the_driver(self):
+        self.rigor("normal")
+        self.at("2030-01-31T12:00:00Z")
+        self.assertEqual(self.quality([skipped("crap")])[0], "EQUIP_REQUIRED")
+        self.at("2030-01-31T12:11:00Z")
+        self.assertEqual([(a["unit"], a["word"]) for a in self.alerts()], [(UNIT, "EQUIP_REQUIRED")])
+
+    def test_a_refused_equip_check_waits_on_the_driver(self):
+        self.fake_commands(mutation="whole-suite")
+        self.at("2030-01-31T12:00:00Z")
+        self.assertEqual(self.equip()[0], "EQUIP_REFUSED")
+        self.at("2030-01-31T12:11:00Z")
+        self.assertEqual([(a["unit"], a["command"], a["word"]) for a in self.alerts()],
+                         [(None, "equip-check", "EQUIP_REFUSED")])
+        self.fake_commands()
+        self.assertEqual(self.equip()[0], "EQUIP_OK")
+        self.assertEqual(self.alerts(), [])
 
 
 if __name__ == "__main__":

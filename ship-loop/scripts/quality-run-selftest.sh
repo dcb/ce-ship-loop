@@ -462,6 +462,12 @@ SHIP_CPU_WIDTH=40 expect RAN 0 -- run_mutation --width 8
 reset_stub
 expect RAN 0 -- run_mutation --test-command "make quick"
 grep -q -- "--test-command make quick" "$STUB_LOG" || fail "the test command should reach mutator"
+# {file} in the test command is replaced, per file mutated, by that file's path
+reset_stub
+expect RAN 0 -- run_mutation --test-command "runner related {file} -q"
+grep -qE -- "^--root $R --mutate-all --max-workers [0-9]+ --test-command runner related src/a.py -q --lines 2 src/a.py$" "$STUB_LOG" || fail "{file} should become src/a.py for src/a.py: $(cat "$STUB_LOG")"
+grep -qE -- "--test-command runner related src/sub/c.py -q --lines 1,2,3 src/sub/c.py$" "$STUB_LOG" || fail "{file} should become src/sub/c.py for src/sub/c.py: $(cat "$STUB_LOG")"
+! grep -q '{file}' "$STUB_LOG" || fail "no placeholder should reach mutator: $(cat "$STUB_LOG")"
 expect SKIPPED 0 -- run_mutation --base "$(git -C "$R" rev-parse HEAD)" --rigor trivial
 [ "$(jget '["reason"]')" = "rigor is trivial: mutation is skipped" ] || fail "trivial rigor should skip: $LAST_OUT"
 
@@ -1025,6 +1031,7 @@ reset_stub
 printf 'KILLED src/a.py:2 0 -> 1\nSURVIVED src/a.py:6 > -> >=\n' >"$STUB_OUT"
 expect RAN 0 -- run_mutation
 printf '{"legs":[%s]}\n' "$(printf '%s\n' "$LAST_OUT" | sed -n '2p')" >"$WORK/leg.json"
+printf 'REQUIRE_EQUIP=0\n' >"$R/.plan-guard.conf"   # this case is about the leg format, not the equip gate (plan-guard-selftest covers that)
 expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id qr-run --plan "$R/plan.md" --repo "$R"
 expect RIGOR_RECORDED 0 -- "$PY" "$GUARD" rigor --run-id qr-run --unit U1 --level critical --reason "selftest"
 expect QUALITY_FINDINGS 0 -- "$PY" "$GUARD" quality --run-id qr-run --unit U1 --sha abc1234 --file "$WORK/leg.json"
@@ -1032,6 +1039,7 @@ expect QUALITY_FINDINGS 0 -- "$PY" "$GUARD" quality --run-id qr-run --unit U1 --
 expect QUALITY_SKIPPED 0 -- "$PY" "$GUARD" quality --run-id qr-run --unit U1 --sha abc1234 --file "$WORK/uncovered-leg.json"
 case "$LAST_OUT" in *"no coverage data"*) ;; *) fail "the skip reason should reach the controller: $LAST_OUT" ;; esac
 expect RELEASED 0 -- "$PY" "$GUARD" release --run-id qr-run --repo "$R"
+rm -f "$R/.plan-guard.conf"
 
 # ---- crap mode: a stub crapper writes recorded .metrics/crap.edn rows, which carry no path
 CTOOLS="$WORK/ctools"
@@ -1109,6 +1117,10 @@ cat >"$WORK/crap.edn" <<'CEDNEOF'
 CEDNEOF
 export STUB_CRAP="$WORK/crap.edn"
 run_crap() { "$PY" "$RUNNER" crap --repo "$C" --unit "${UNIT:-U1}" --plan "$C/plan.md" --tools-dir "$CTOOLS" "$@"; }
+reset_stub
+expect RAN 0 -- run_crap --coverage-command "cov {files}"
+grep -qE -- "^--root $C --coverage-command cov src/[a-z_/]+\.py" "$STUB_LOG" || fail "crapper should get the coverage command with {files} replaced: $(cat "$STUB_LOG")"
+! grep -q '{files}' "$STUB_LOG" || fail "no placeholder should reach crapper: $(cat "$STUB_LOG")"
 reset_stub
 expect RAN 0 -- run_crap
 "$PY" - "$LAST_OUT" <<'CRAPEOF' || fail "changed functions only, joined to their own files, with N/A as null: $LAST_OUT"
@@ -1249,6 +1261,8 @@ def is_test(path):
 def problem(tools, repo):
     return os.environ.get("FAKE_ADAPTER_PROBLEM") or None
 def command(repo, files, changed_lines, workers, budget_seconds, out_dir, test_command):
+    if test_command:
+        open(os.environ["FAKE_ADAPTER_LOG"] + ".cmd", "w").write(test_command + "\n")
     script = ('printf "%s %s %s %s\\n" "$SHIP_INNER_WORKERS" "$SHIP_CPU_WIDTH" "$3" "$4" >>"$FAKE_ADAPTER_LOG"; '
               'printf "mutated\\n" >>"$1"; cp "$FAKE_ADAPTER_REPORT" "$2/report.json"; exit ${FAKE_ADAPTER_EXIT:-0}')
     return ["bash", "-c", script, "x", files[0], str(out_dir), str(workers), json.dumps(changed_lines, sort_keys=True)]
@@ -1269,6 +1283,29 @@ UNIT=U6 expect RAN 0 -- run_mutation --width 4
 cmp "$R/fk/x.fk" "$WORK/x.fk.before" || fail "the tree must be unchanged after an adapter run: $(cat "$R/fk/x.fk")"
 [ "$(git -C "$R" status --porcelain)" = "$STATUS_BEFORE" ] || fail "git status changed after the adapter run"
 [ "$(jget '["restored"]')" = "['fk/x.fk']" ] || fail "the file the adapter wrote should be reported as restored: $LAST_OUT"
+# the project's settings in .plan-guard.conf stand in for the options; the option wins over them.
+# The coverage command runs ONCE for all the files, mutator is then called per file with --reuse-coverage.
+reset_stub; rm -f "$WORK/cov.log"
+printf 'MUTATION_TEST_COMMAND=conf related {file}\nCOVERAGE_COMMAND=echo cov {files} >>%s/cov.log\n' "$WORK" >"$R/.plan-guard.conf"
+expect RAN 0 -- run_mutation
+grep -qE -- "--test-command conf related src/a.py --reuse-coverage --lines 2 src/a.py$" "$STUB_LOG" || fail "the conf test command should be bound per file and coverage reused: $(cat "$STUB_LOG")"
+grep -qE -- "--test-command conf related src/sub/c.py --reuse-coverage --lines 1,2,3 src/sub/c.py$" "$STUB_LOG" || fail "every file reuses the coverage: $(cat "$STUB_LOG")"
+[ "$(wc -l <"$WORK/cov.log")" = 1 ] && grep -qE '^cov src/a.py src/sub/c.py$' "$WORK/cov.log" || fail "the coverage command should run once for all the files: $(cat "$WORK/cov.log")"
+! grep -q -- '--coverage-command' "$STUB_LOG" || fail "mutator must not get --coverage-command: $(cat "$STUB_LOG")"
+reset_stub; rm -f "$WORK/cov.log"
+expect RAN 0 -- run_mutation --test-command "given {file}" --coverage-command "echo given {files} >>$WORK/cov.log"
+grep -qE -- "--test-command given src/a.py --reuse-coverage --lines 2 src/a.py$" "$STUB_LOG" || fail "the options should win over the conf: $(cat "$STUB_LOG")"
+grep -qE '^given src/a.py src/sub/c.py$' "$WORK/cov.log" || fail "the option's coverage command should run: $(cat "$WORK/cov.log")"
+reset_stub
+expect ERROR 1 -- run_mutation --coverage-command "exit 1"
+grep -q "the coverage command exited 1" <<<"$LAST_OUT" || fail "a failing coverage command should fail the leg: $LAST_OUT"
+[ ! -e "$STUB_LOG" ] || fail "mutator must not run after a failed coverage run"
+rm -f "$R/.plan-guard.conf"
+
+# an adapter gets {file} replaced by all its files
+reset_stub; rm -f "$FAKE_ADAPTER_LOG" "$FAKE_ADAPTER_LOG.cmd"
+UNIT=U6 expect RAN 0 -- run_mutation --width 4 --test-command "runner related {file}"
+[ "$(cat "$FAKE_ADAPTER_LOG.cmd")" = "runner related fk/x.fk" ] || fail "the adapter's test command should have {file} replaced: $(cat "$FAKE_ADAPTER_LOG.cmd")"
 # an adapter that cannot run says why
 FAKE_ADAPTER_PROBLEM="fakelang-tool is not installed" UNIT=U6 expect SKIPPED 0 -- run_mutation
 case "$(jget '["reason"]')" in *"mutation adapter cannot run: fakelang: fakelang-tool is not installed"*) ;; *) fail "the adapter's problem should be the reason: $LAST_OUT" ;; esac
@@ -1278,5 +1315,175 @@ FAKE_ADAPTER_EXIT=2 UNIT=U6 expect ERROR 1 -- run_mutation
 case "$LAST_OUT" in *"fakelang exited 2"*) ;; *) fail "a failed adapter should be named: $LAST_OUT" ;; esac
 cmp "$R/fk/x.fk" "$WORK/x.fk.before" || fail "the tree must be restored after a failed adapter run"
 rm -rf "$R/fk"; unset QUALITY_RUN_MUTATION_ADAPTERS
+
+# ---- related-tests defaults, WHOLE_SUITE_REASON, and the `commands` answer
+# One repo with a TypeScript unit (U1, vitest at first, jest later) and a Go unit (U2). `npx` and `go` are
+# stubs on PATH: the coverage command really runs (sh -c), the stub only logs what it was asked.
+J="$WORK/jsrepo"
+mkdir -p "$J/src" "$J/gopkg" "$J/node_modules/.bin"
+git -C "$J" init -q
+git -C "$J" config user.email selftest@example.com
+git -C "$J" config user.name selftest
+git -C "$J" config commit.gpgsign false
+printf 'node_modules/\ntarget/\n.metrics/\n.plan-guard.conf\n' >"$J/.gitignore"
+printf '{"scripts":{"coverage":"true","test":"vitest run"},"devDependencies":{"vitest":"5.1.2"}}\n' >"$J/package.json"
+printf 'export function a(x: number) {\n  return x > 0 ? 1 : 0;\n}\n' >"$J/src/a.ts"
+printf 'export function b(x: number) {\n  return x > 0 ? 1 : 0;\n}\n' >"$J/src/b.ts"
+printf 'module gopkg\n\ngo 1.21\n' >"$J/gopkg/go.mod"
+printf 'package gopkg\n\nfunc F(x int) int {\n\treturn x\n}\n' >"$J/gopkg/main.go"
+cat >"$J/plan.md" <<'JPLAN'
+## Implementation Units
+
+### U1. Source
+**Goal** - g
+**Dependencies** - none
+**Files** - `src/`
+**Approach** - x
+
+### U2. Go
+**Goal** - g
+**Dependencies** - none
+**Files** - `gopkg/`
+**Approach** - x
+JPLAN
+git -C "$J" add -A; git -C "$J" commit -qm base
+printf 'export function a(x: number) {\n  return x > 1 ? 1 : 0;\n}\n' >"$J/src/a.ts"
+printf 'export function b(x: number) {\n  return x > 1 ? 1 : 0;\n}\n' >"$J/src/b.ts"
+printf 'export function a(x: number) {\n  return x;\n}\n' >"$J/src/a.test.ts"
+printf 'package gopkg\n\nfunc F(x int) int {\n\treturn x + 1\n}\n' >"$J/gopkg/main.go"
+printf '#!/bin/sh\nprintf "%%s\\n" "$*" >>"%s/npx.log"\n' "$WORK" >"$WORK/bin/npx"
+printf '#!/bin/sh\nexit 0\n' >"$WORK/bin/go"
+chmod +x "$WORK/bin/npx" "$WORK/bin/go"
+VITEST_TEST='npx vitest related --run {file}'
+VITEST_COVER='npx vitest related --run --coverage --coverage.reporter=lcov --coverage.reportsDirectory=target/coverage/typescript --coverage.reportOnFailure=true {files}'
+JEST_TEST='npx jest --passWithNoTests --findRelatedTests {file}'
+JEST_COVER='npx jest --passWithNoTests --coverage --coverageReporters=lcov --coverageDirectory=target/coverage/javascript --findRelatedTests {files}'
+run_js() { env PATH="$WORK/bin:$PATH" "$PY" "$RUNNER" mutation --repo "$J" --unit "${UNIT:-U1}" --plan "$J/plan.md" --tools-dir "$TOOLS" "$@"; }
+run_commands() { "$PY" "$RUNNER" commands --repo "$J" --plan "$J/plan.md" "$@"; }
+reset_js() { reset_stub; rm -f "$WORK/npx.log" "$WORK/cov2.log" "$J/.plan-guard.conf"; printf 'KILLED src/a.ts:2 0 -> 1\nKILLED src/b.ts:2 0 -> 1\n' >"$STUB_OUT"; }
+leg_is() {  # <leg field of the last mutation answer> <expected python repr>
+  [ "$(jget "$1")" = "$2" ] || fail "$1 should be $2: $LAST_OUT"
+}
+
+# vitest in package.json and no setting: each file's tests are the related ones, coverage runs once, for both files
+reset_js
+expect RAN 0 -- run_js
+grep -qE -- "^--root $J --mutate-all --max-workers [0-9]+ --test-command npx vitest related --run src/a.ts --reuse-coverage --lines 2 src/a.ts$" "$STUB_LOG" || fail "vitest default for a.ts: $(cat "$STUB_LOG")"
+grep -qE -- "--test-command npx vitest related --run src/b.ts --reuse-coverage --lines 2 src/b.ts$" "$STUB_LOG" || fail "vitest default for b.ts: $(cat "$STUB_LOG")"
+[ "$(cat "$WORK/npx.log")" = "vitest related --run --coverage --coverage.reporter=lcov --coverage.reportsDirectory=target/coverage/typescript --coverage.reportOnFailure=true src/a.ts src/b.ts" ] || fail "one related-only coverage run for both files: $(cat "$WORK/npx.log")"
+leg_is '["test_command"]' "{'selection': 'related', 'source': 'default:vitest'}"
+leg_is '["coverage_command"]' "{'selection': 'related', 'source': 'default:vitest'}"
+# jest: the equivalent forms
+printf '{"scripts":{"coverage":"true","test":"jest"},"devDependencies":{"jest":"29.0.0"}}\n' >"$J/package.json"
+reset_js
+expect RAN 0 -- run_js
+grep -qE -- "--test-command npx jest --passWithNoTests --findRelatedTests src/a.ts --reuse-coverage --lines 2 src/a.ts$" "$STUB_LOG" || fail "jest default for a.ts: $(cat "$STUB_LOG")"
+[ "$(cat "$WORK/npx.log")" = "jest --passWithNoTests --coverage --coverageReporters=lcov --coverageDirectory=target/coverage/javascript --findRelatedTests src/a.ts src/b.ts" ] || fail "jest coverage: $(cat "$WORK/npx.log")"
+leg_is '["test_command"]' "{'selection': 'related', 'source': 'default:jest'}"
+# a package.json naming neither runner: the tool's own default stays (it runs npm test), reported as the whole suite
+printf '{"scripts":{"coverage":"true","test":"node --test"}}\n' >"$J/package.json"
+reset_js
+expect RAN 0 -- run_js
+grep -qE -- "^--root $J --mutate-all --max-workers [0-9]+ --lines 2 src/a.ts$" "$STUB_LOG" || fail "no runner known: mutator keeps its own commands: $(cat "$STUB_LOG")"
+[ ! -e "$WORK/npx.log" ] || fail "no coverage command without a known runner: $(cat "$WORK/npx.log")"
+leg_is '["test_command"]' "{'selection': 'whole-suite', 'source': 'tool-default'}"
+printf '{"scripts":{"coverage":"true","test":"vitest run"},"devDependencies":{"vitest":"5.1.2"}}\n' >"$J/package.json"
+# Go keeps the tool's per-package default: no test command, no coverage command, no reused coverage
+reset_js; printf 'KILLED gopkg/main.go:4 + -> -\n' >"$STUB_OUT"
+UNIT=U2 expect RAN 0 -- run_js
+grep -qE -- "^--root $J --mutate-all --max-workers [0-9]+ --lines 4 gopkg/main.go$" "$STUB_LOG" || fail "Go keeps the tool's defaults: $(cat "$STUB_LOG")"
+[ ! -e "$WORK/npx.log" ] || fail "Go must not get a vitest coverage command: $(cat "$WORK/npx.log")"
+leg_is '["test_command"]' "{'selection': 'package', 'source': 'tool-default'}"
+# the conf key stands in for the default; the flag wins over the conf key
+reset_js
+printf 'MUTATION_TEST_COMMAND=conf run {file}\nCOVERAGE_COMMAND=echo conf {files} >>%s/cov2.log\n' "$WORK" >"$J/.plan-guard.conf"
+expect RAN 0 -- run_js
+grep -qE -- "--test-command conf run src/a.ts --reuse-coverage --lines 2 src/a.ts$" "$STUB_LOG" || fail "the conf test command beats the default: $(cat "$STUB_LOG")"
+[ ! -e "$WORK/npx.log" ] && [ "$(cat "$WORK/cov2.log")" = "conf src/a.ts src/b.ts" ] || fail "the conf coverage command beats the default: $(cat "$WORK/cov2.log" 2>&1) $(cat "$WORK/npx.log" 2>&1)"
+leg_is '["test_command"]' "{'selection': 'related', 'source': 'conf'}"
+rm -f "$WORK/cov2.log"
+expect RAN 0 -- run_js --test-command "given {file}" --coverage-command "echo given {files} >>$WORK/cov2.log"
+grep -qE -- "--test-command given src/a.ts --reuse-coverage" "$STUB_LOG" || fail "the flag beats the conf: $(cat "$STUB_LOG")"
+[ "$(cat "$WORK/cov2.log")" = "given src/a.ts src/b.ts" ] || fail "the flag's coverage command beats the conf: $(cat "$WORK/cov2.log")"
+leg_is '["coverage_command"]' "{'selection': 'related', 'source': 'cli'}"
+# WHOLE_SUITE_REASON: the project asks for the whole suite; the tool's own default runs and the leg says why
+reset_js
+printf 'WHOLE_SUITE_REASON=shared database setup, 12 tests\n' >"$J/.plan-guard.conf"
+expect RAN 0 -- run_js
+grep -qE -- "^--root $J --mutate-all --max-workers [0-9]+ --lines 2 src/a.ts$" "$STUB_LOG" || fail "the whole suite means the tool's default: $(cat "$STUB_LOG")"
+[ ! -e "$WORK/npx.log" ] || fail "no related-tests coverage command with WHOLE_SUITE_REASON: $(cat "$WORK/npx.log")"
+leg_is '["whole_suite_reason"]' "shared database setup, 12 tests"
+leg_is '["test_command"]' "{'selection': 'whole-suite', 'source': 'tool-default'}"
+expect RAN 0 -- run_js --test-command "given {file}"
+grep -qE -- "--test-command given src/a.ts --lines 2 src/a.ts$" "$STUB_LOG" || fail "a command given by flag still wins over WHOLE_SUITE_REASON: $(cat "$STUB_LOG")"
+# the crap leg takes the same default, with all the changed source files
+reset_js
+run_js_crap() { env PATH="$WORK/bin:$PATH" "$PY" "$RUNNER" crap --repo "$J" --unit U1 --plan "$J/plan.md" --tools-dir "$CTOOLS" "$@"; }
+printf '{:entries []}\n' >"$WORK/crap-js.edn"
+STUB_CRAP="$WORK/crap-js.edn" expect RAN 0 -- run_js_crap
+grep -qF -- "--coverage-command npx vitest related --run --coverage --coverage.reporter=lcov --coverage.reportsDirectory=target/coverage/typescript --coverage.reportOnFailure=true src/a.ts src/b.ts src/a.ts src/b.ts" "$STUB_LOG" || fail "crapper should get the related-only coverage command: $(cat "$STUB_LOG")"
+leg_is '["coverage_command"]' "{'selection': 'related', 'source': 'default:vitest'}"
+printf 'WHOLE_SUITE_REASON=all of it\n' >"$J/.plan-guard.conf"; rm -f "$STUB_LOG"
+STUB_CRAP="$WORK/crap-js.edn" expect RAN 0 -- run_js_crap
+! grep -q -- "--coverage-command" "$STUB_LOG" || fail "crapper keeps its own coverage step under WHOLE_SUITE_REASON: $(cat "$STUB_LOG")"
+
+# `commands`: what the legs would run, one code path with the legs
+rm -f "$J/.plan-guard.conf"
+cmd_is() {  # <leg index> <key> <expected python repr>
+  [ "$(jget "[\"legs\"][$1][\"$2\"]")" = "$3" ] || fail "legs[$1].$2 should be $3: $LAST_OUT"
+}
+expect COMMANDS 0 -- run_commands --sample src/a.ts --sample src/b.ts
+cmd_is 0 leg mutation; cmd_is 1 leg coverage
+cmd_is 0 template "npx vitest related --run {file}"
+cmd_is 0 command "npx vitest related --run src/a.ts"
+cmd_is 0 source default:vitest; cmd_is 0 selection related
+case "$(jget '["legs"][1]["command"]')" in *"{files}"*) fail "{files} should be bound: $LAST_OUT" ;; *"reportOnFailure=true src/a.ts src/b.ts") ;; *) fail "coverage is bound to all samples: $LAST_OUT" ;; esac
+cmd_is 1 selection related
+[ -n "$(jget '["legs"][0]["why"]')" ] || fail "every leg says why: $LAST_OUT"
+FIRST_DIGEST="$(jget '["settings_digest"]')"
+[ "${#FIRST_DIGEST}" = 64 ] || fail "settings_digest is a sha256 hex: $LAST_OUT"
+expect COMMANDS 0 -- run_commands --sample src/a.ts --sample src/b.ts
+[ "$(jget '["settings_digest"]')" = "$FIRST_DIGEST" ] || fail "the digest of unchanged settings must not move"
+# no --sample: the unit's changed source files are the samples, test files not among them
+expect COMMANDS 0 -- run_commands --unit U1
+cmd_is 0 command "npx vitest related --run src/a.ts"
+case "$(jget '["legs"][1]["command"]')" in *"src/a.ts src/b.ts") ;; *) fail "the unit's source files, not src/a.test.ts: $LAST_OUT" ;; esac
+# selection: package, whole-suite, unknown, related by flag
+expect COMMANDS 0 -- run_commands --sample gopkg/main.go
+cmd_is 0 template None; cmd_is 0 command None; cmd_is 0 source tool-default; cmd_is 0 selection package
+expect COMMANDS 0 -- run_commands --sample py/x.py
+cmd_is 0 selection whole-suite; cmd_is 0 source tool-default
+# samples in two groups: the leg is as broad as its broadest group, whatever the order
+for order in "src/a.ts py/x.py" "py/x.py src/a.ts"; do
+  set -- $order
+  expect COMMANDS 0 -- run_commands --sample "$1" --sample "$2"
+  cmd_is 0 selection whole-suite
+  cmd_is 1 selection whole-suite
+done
+set --
+expect COMMANDS 0 -- run_commands --sample src/a.ts --test-command "npm test" --coverage-command "make cover"
+cmd_is 0 source cli; cmd_is 0 selection whole-suite; cmd_is 0 command "npm test"; cmd_is 1 selection unknown
+expect COMMANDS 0 -- run_commands --sample src/a.ts --test-command "pytest -x" --coverage-command "my-cover {files}"
+cmd_is 0 selection whole-suite; cmd_is 1 selection related; cmd_is 1 command "my-cover src/a.ts"
+expect COMMANDS 0 -- run_commands --sample src/a.ts --test-command "pytest tests/test_a.py"
+cmd_is 0 selection unknown
+# the conf keys and the digest: each setting that matters moves it, as do the CPU keys
+printf 'MUTATION_TEST_COMMAND=conf run {file}\n' >"$J/.plan-guard.conf"
+expect COMMANDS 0 -- run_commands --sample src/a.ts
+cmd_is 0 source conf; cmd_is 0 command "conf run src/a.ts"; cmd_is 1 source default:vitest
+CONF_DIGEST="$(jget '["settings_digest"]')"
+[ "$CONF_DIGEST" != "$FIRST_DIGEST" ] || fail "a new test command must change the digest"
+printf 'MUTATION_TEST_COMMAND=conf run {file}\nCPU_AFFINITY=0-3\n' >"$J/.plan-guard.conf"
+expect COMMANDS 0 -- run_commands --sample src/a.ts
+[ "$(jget '["settings_digest"]')" != "$CONF_DIGEST" ] || fail "CPU_AFFINITY must change the digest"
+printf 'MUTATION_TEST_COMMAND=conf run {file}\nCPU_BUDGET=3\n' >"$J/.plan-guard.conf"
+expect COMMANDS 0 -- run_commands --sample src/a.ts
+[ "$(jget '["settings_digest"]')" != "$CONF_DIGEST" ] || fail "CPU_BUDGET must change the digest"
+printf 'WHOLE_SUITE_REASON=all of it\n' >"$J/.plan-guard.conf"
+expect COMMANDS 0 -- run_commands --sample src/a.ts
+cmd_is 0 template None; cmd_is 0 selection whole-suite; cmd_is 0 source tool-default
+case "$(jget '["legs"][0]["why"]')" in *"WHOLE_SUITE_REASON: all of it"*) ;; *) fail "the reason is said: $LAST_OUT" ;; esac
+[ "$(jget '["settings_digest"]')" != "$FIRST_DIGEST" ] || fail "WHOLE_SUITE_REASON must change the digest"
+rm -f "$J/.plan-guard.conf"
 
 echo "QUALITY-RUN SELFTEST PASS"
