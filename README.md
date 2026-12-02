@@ -62,9 +62,9 @@ Written for Claude Code.
 - **Shell tools:** bash, git, jq 1.6+, flock, awk, coreutils.
 - **Python 3.9+** for the controller and the quality runner (standard library only).
 - **The `compound-engineering` Claude Code plugin**, for `ce-plan`, `ce-work`, `ce-compound` and its reference files.
-- **Optional, for the quality legs:**
-  - `mutator`, `crapper` and `dryer` (github.com/unclebob), installed at pinned commits by `ship-loop/tools/scripts/tools-sync.sh`;
-  - `jscpd` for duplication in PHP and JavaScript;
+- **For the quality legs** (the installer sets them up):
+  - `mutator`, `crapper` and `dryer` (github.com/unclebob), at pinned commits, through `ship-loop/tools/scripts/tools-sync.sh`;
+  - `jscpd` for duplication in PHP and JavaScript, through `ship-loop/tools/scripts/jscpd-sync.py`;
   - a mutation adapter in `ship-loop/scripts/mutation_adapters/` for any language `mutator` does not read.
 
 ## Install
@@ -73,18 +73,31 @@ Written for Claude Code.
 curl -fsSL https://raw.githubusercontent.com/dcb/ce-ship-loop/main/install.sh | bash
 ```
 
-It downloads this repository and puts the four skills in `~/.claude/skills/`. A skill folder of the same name that is already there is moved to `~/.claude/skills.bak/<name>-<time>`, never overwritten. It then lists anything still missing on the machine (`jq`, `flock`, `python3`…). It uses no `sudo`.
+It installs everything the skills need, in this order:
+
+1. **System commands** (`git`, `jq`, `flock`, `python3` 3.9+, bash 4+), when they are missing.
+   - With Homebrew it installs them directly.
+   - Otherwise it shows the package manager's command (apt, dnf, yum, pacman, zypper, apk), and runs it with `sudo` only after you answer yes on the terminal.
+2. **The skills** `ship-loop`, `ship-unit`, `ship-models` and `root-fix`, into `~/.claude/skills/`. A skill folder of the same name that is already there is moved to `~/.claude/skills.bak/<name>-<time>`, never overwritten.
+3. **The compound-engineering plugin** (`ce-plan`, `ce-work`, `ce-compound`), through the `claude` command, when it is missing or disabled.
+4. **The quality tools**:
+   - `mutator`, `crapper` and `dryer` from github.com/unclebob;
+   - `jscpd`.
+
+   They are installed at pinned versions, with digests checked before anything is unpacked, in `~/.claude/skills.ship-loop-tools/`. They need Python 3.11+; without it they are skipped, with the reason.
 
 Options go after `bash -s --`:
-- `--with-tools`: also installs the optional quality tools, which need Python 3.11+;
+- `--no-tools`: skips the quality tools;
+- `--no-plugin`: skips the plugin;
+- `--yes`: installs missing system commands without asking;
 - `--ref <tag or commit>`: installs that version instead of `main`;
 - `--dir <folder>`: uses another skills folder.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/dcb/ce-ship-loop/main/install.sh | bash -s -- --with-tools
+curl -fsSL https://raw.githubusercontent.com/dcb/ce-ship-loop/main/install.sh | bash -s -- --no-tools
 ```
 
-Restart Claude Code afterwards. By hand: copy the four folders into `~/.claude/skills/`.
+Restart Claude Code afterwards.
 
 ## Tests
 
