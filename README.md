@@ -69,7 +69,22 @@ Written for Claude Code.
 
 ## Install
 
-Copy the four folders into your skills folder (for Claude Code, `~/.claude/skills/`).
+```bash
+curl -fsSL https://raw.githubusercontent.com/dcb/ce-ship-loop/main/install.sh | bash
+```
+
+It downloads this repository and puts the four skills in `~/.claude/skills/`. A skill folder of the same name that is already there is moved to `~/.claude/skills.bak/<name>-<time>`, never overwritten. It then lists anything still missing on the machine (`jq`, `flock`, `python3`…). It uses no `sudo`.
+
+Options go after `bash -s --`:
+- `--with-tools`: also installs the optional quality tools, which need Python 3.11+;
+- `--ref <tag or commit>`: installs that version instead of `main`;
+- `--dir <folder>`: uses another skills folder.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/dcb/ce-ship-loop/main/install.sh | bash -s -- --with-tools
+```
+
+Restart Claude Code afterwards. By hand: copy the four folders into `~/.claude/skills/`.
 
 ## Tests
 
