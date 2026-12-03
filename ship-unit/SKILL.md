@@ -685,9 +685,16 @@ reported as such.
 2. **Run the legs** on the working tree, in this order. Resume the unit's builder with
    `SendMessage` to run them and act on them (tier B: you do). With
    `Q="python3 <skills-root>/ship-loop/scripts/quality-run.py"` and
-   `C="--repo <repo> --unit <U-ID> --plan <plan>"`, each runner prints a status word and
+   `C="--repo <repo> --unit <U-ID> --plan <plan> --run-id <id>"`, each runner prints a status word and
    then one JSON leg; `| tail -n 1 > <dir>/<leg>.json` keeps the leg. `<dir>` is outside
    the work tree (e.g. `<run-dir>/quality/<U-ID>/`), so the measured tree stays clean.
+   With `--run-id`, mutation, dry and CRAP keep each file's complete result in the run's
+   state folder: a rerun after a fix measures only the files whose key changed (the file,
+   the tests that run for it, the settings, the tool's version) and reuses the others. The
+   leg reports each file under `cache.files` as `cached: true` (reused) or `false`
+   (measured now); its totals combine both. Report reused results as reused, never as
+   freshly measured. `--no-cache` measures everything again; use it only when a reused
+   result is in doubt, and say why.
    1. Mutation — `<skills-root>/ship-loop/tools/bin/cpu run --width <W> --heavy -- $Q
       mutation $C --rigor <level>`. The mutation workers are the `W` tokens the job
       holds, and the project's test command runs with one worker inside each one
@@ -709,7 +716,8 @@ reported as such.
    4. CRAP, last, on the final tree — `$Q crap $C`. A changed function scoring above
       `CRAP_THRESHOLD` (default 30) is simplified or split; one whose complexity is at or
       under `CRAP_TEST_FIX_MAX_COMPLEXITY` (default 6) may be brought under by tests
-      instead. Any code change reruns the legs from step 1.
+      instead. Any code change reruns the legs from step 1; the rerun runs only what
+      changed.
 
    An `ERROR` word or an empty leg file means the runner failed: read its message, and if
    the leg cannot run, record it as `skipped` with that reason. A missing tool comes back

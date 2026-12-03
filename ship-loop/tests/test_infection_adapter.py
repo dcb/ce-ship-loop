@@ -146,6 +146,22 @@ class CommandTest(Repo):
         self.assertFalse(os.path.exists(tmp), "the run's Infection folder should be removed")
 
 
+    def test_without_a_log_the_reason_is_infections_error_block(self):
+        executable(self.repo / "vendor" / "bin" / "infection", textwrap.dedent("""\
+            #!/bin/bash
+            echo "Running initial tests with PHPUnit version 13"
+            echo " [ERROR] Project tests must be in a passing state before running Infection."
+            echo "         bestage-run: /x/.run cannot be written" >&2
+            exit 1
+            """))
+        command = infection.command(self.repo, ["src/A.php"], {"src/A.php": [3]}, 1, 60, self.out, None)
+        done = subprocess.run(command, stdout=subprocess.PIPE, universal_newlines=True, timeout=30)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("Running initial tests", done.stdout, "Infection's output should still be passed on")
+        with self.assertRaisesRegex(ValueError, r"no JSON log: Infection ended with exit 1 and wrote no log: \[ERROR\] Project tests must be in a passing state .* bestage-run: /x/.run cannot be written"):
+            infection.read_report(self.out, self.repo)
+
+
 class ReadReportTest(Repo):
     def write(self, data, changed=None):
         (self.out / "infection.json").write_text(json.dumps(data), encoding="utf-8")
@@ -189,6 +205,21 @@ class ReadReportTest(Repo):
         self.assertTrue(infection.is_test("tests/api/X/ATest.php"))
         self.assertTrue(infection.is_test("src/FooTest.php"))
         self.assertFalse(infection.is_test("src/Testing.php"))
+
+
+class WhyTest(unittest.TestCase):
+    def test_a_long_block_keeps_the_lines_that_name_the_red_test(self):
+        lines = [" [ERROR] Project tests must be in a passing state before running Infection."]
+        lines += ["the command line and its option number %d" % i for i in range(80)]
+        lines += ["== tests/api/X/ATest.php", "1) X\\ATest::testRed", "Failed asserting that two strings are identical.", "tests 4, red 1"]
+        lines += ["== tests/api/X/BTest.php", "1 test triggered 1 PHP deprecation: strlen(): Passing null is deprecated"]
+        lines += ["more of the output, line %d" % i for i in range(80)]
+        lines += ["the last line of all"]
+        said = infection._why(lines, "exit 1")
+        for part in ("[ERROR] Project tests", "== tests/api/X/ATest.php", "1) X\\ATest::testRed", "Failed asserting", "tests 4, red 1", "PHP deprecation", "the last line of all"):
+            self.assertIn(part, said)
+        self.assertNotIn("option number 40", said)
+        self.assertTrue(said.startswith("Infection ended with exit 1 and wrote no log: [ERROR]"))
 
 
 if __name__ == "__main__":

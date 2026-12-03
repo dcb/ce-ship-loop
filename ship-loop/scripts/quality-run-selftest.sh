@@ -1314,7 +1314,184 @@ printf '{"killed": 0, "survived": [], "uncovered": []}' >"$FAKE_ADAPTER_REPORT"
 FAKE_ADAPTER_EXIT=2 UNIT=U6 expect ERROR 1 -- run_mutation
 case "$LAST_OUT" in *"fakelang exited 2"*) ;; *) fail "a failed adapter should be named: $LAST_OUT" ;; esac
 cmp "$R/fk/x.fk" "$WORK/x.fk.before" || fail "the tree must be restored after a failed adapter run"
+# MUTATION_ADAPTERS_FIRST: a named adapter takes the files of a language mutator reads, before mutator does
+cat >"$ADAPTERS/fakepy.py" <<'ADEOF'
+import json, os
+NAME = "fakepy"
+def language_of(path):
+    return "py" if path.endswith(".py") else None
+def is_test(path):
+    b = os.path.basename(path)
+    return b.startswith("test_") or b.endswith("_test.py")
+def problem(tools, repo):
+    return None
+def command(repo, files, changed_lines, workers, budget_seconds, out_dir, test_command):
+    script = ('printf "%s\\n" "$*" >>"$FAKE_ADAPTER_LOG"; printf "mutated\\n" >>"$1"; cp "$FAKE_ADAPTER_REPORT" "$2/report.json"')
+    return ["bash", "-c", script, "x"] + [files[0], str(out_dir)] + list(files)
+def read_report(out_dir, repo):
+    return json.load(open(os.path.join(str(out_dir), "report.json")))
+ADEOF
+printf '{"killed": 5, "survived": [], "uncovered": []}' >"$FAKE_ADAPTER_REPORT"
+reset_stub; rm -f "$FAKE_ADAPTER_LOG"
+expect RAN 0 -- run_mutation
+[ -s "$STUB_LOG" ] && [ ! -e "$FAKE_ADAPTER_LOG" ] || fail "without MUTATION_ADAPTERS_FIRST a file mutator reads goes to mutator: $(cat "$FAKE_ADAPTER_LOG" 2>/dev/null)"
+reset_stub; rm -f "$FAKE_ADAPTER_LOG"
+MUTATION_ADAPTERS_FIRST=fakepy expect RAN 0 -- run_mutation
+[ ! -e "$STUB_LOG" ] || fail "mutator must not run for a file a first adapter claims: $(cat "$STUB_LOG")"
+[ "$(jget '["data"]["killed"]')" = 5 ] && [ "$(jget '["adapter_files"]')" = "['src/a.py', 'src/sub/c.py']" ] || fail "the first adapter should get the files, the test files left out: $LAST_OUT"
+grep -q "src/a.py src/sub/c.py" "$FAKE_ADAPTER_LOG" || fail "the first adapter should be given both files: $(cat "$FAKE_ADAPTER_LOG")"
+# the setting also stands in .plan-guard.conf; a name no adapter has changes nothing
+reset_stub; rm -f "$FAKE_ADAPTER_LOG"
+printf 'MUTATION_ADAPTERS_FIRST=fakepy\n' >"$R/.plan-guard.conf"
+expect RAN 0 -- run_mutation
+[ ! -e "$STUB_LOG" ] && [ -s "$FAKE_ADAPTER_LOG" ] || fail "the conf key should name the first adapter too"
+reset_stub; rm -f "$FAKE_ADAPTER_LOG"
+printf 'MUTATION_ADAPTERS_FIRST=nobody\n' >"$R/.plan-guard.conf"
+expect RAN 0 -- run_mutation
+[ -s "$STUB_LOG" ] && [ ! -e "$FAKE_ADAPTER_LOG" ] || fail "a name no adapter has must leave the files to mutator"
+rm -f "$R/.plan-guard.conf" "$ADAPTERS/fakepy.py"
 rm -rf "$R/fk"; unset QUALITY_RUN_MUTATION_ADAPTERS
+
+# ---- result cache: with --run-id each file's complete result is kept in the run's state folder,
+# and a rerun measures only the files whose key changed (file, related tests, settings, tool version)
+export SHIP_LOOP_RUNS_ROOT="$WORK/runs"
+mkdir -p "$WORK/runs/cache-run"
+cache_is() { [ "$(jget "[\"cache\"]$1")" = "$2" ] || fail "cache$1 should be $2: $LAST_OUT"; }
+mutator_files() { grep -o -- '--lines [0-9,]* [^ ]*$' "$STUB_LOG" 2>/dev/null | awk '{print $3}' | sort | tr '\n' ' '; }
+printf '#!/bin/sh\ncase "$1" in src/a.py) echo tests/test_a.py ;; src/sub/c.py) echo tests/test_c.py ;; esac\n' >"$WORK/rel.sh"
+printf 'def tc():\n    pass\n' >"$R/tests/test_c.py"
+cache_run() { run_mutation --run-id cache-run --related-tests-command "sh $WORK/rel.sh {file}" "$@"; }
+printf 'KILLED    src/a.py:2 0 -> 1\nSURVIVED  src/a.py:2 1 -> 2\nKILLED    src/sub/c.py:2 3 -> 4\n' >"$STUB_OUT"
+reset_stub
+expect RAN 0 -- cache_run
+[ "$(mutator_files)" = "src/a.py src/sub/c.py " ] || fail "a first run measures every file: $(cat "$STUB_LOG")"
+cache_is '["measured"]' 2; cache_is '["reused"]' 0; cache_is '["files"]["src/a.py"]["cached"]' False
+[ "$(jget '["data"]["killed"]')" = 2 ] || fail "two kills: $LAST_OUT"
+FIRST_KEY_A="$(jget '["cache"]["files"]["src/a.py"]["key"]')"; FIRST_KEY_C="$(jget '["cache"]["files"]["src/sub/c.py"]["key"]')"
+[ "${#FIRST_KEY_A}" = 64 ] || fail "a key is a sha256: $LAST_OUT"
+FIRST_DATA="$(jget '["data"]')"
+case "$(jget '["cache"]["dir"]')" in "$WORK/runs/cache-run/quality-cache/mutation") ;; *) fail "the cache lives in the run's state folder: $LAST_OUT" ;; esac
+# an identical rerun measures nothing, reports both files as reused, and keeps the totals
+reset_stub
+expect RAN 0 -- cache_run
+[ ! -e "$STUB_LOG" ] || fail "an identical rerun must not start mutator: $(cat "$STUB_LOG")"
+cache_is '["reused"]' 2; cache_is '["measured"]' 0; cache_is '["files"]["src/a.py"]["cached"]' True
+[ "$(jget '["cache"]["files"]["src/a.py"]["key"]')" = "$FIRST_KEY_A" ] || fail "an unchanged file keeps its key"
+[ "$(jget '["data"]')" = "$FIRST_DATA" ] || fail "reused results give the same totals: $LAST_OUT"
+# a changed related test invalidates only the file it is related to; the other is reused and said so
+cp "$R/tests/test_c.py" "$WORK/test_c.before"
+printf 'def tc2():\n    pass\n' >>"$R/tests/test_c.py"
+reset_stub
+expect RAN 0 -- cache_run
+[ "$(mutator_files)" = "src/sub/c.py " ] || fail "only the file whose related test changed is measured: $(cat "$STUB_LOG" 2>/dev/null)"
+cache_is '["files"]["src/a.py"]["cached"]' True; cache_is '["files"]["src/sub/c.py"]["cached"]' False
+cache_is '["reused"]' 1; cache_is '["measured"]' 1
+[ "$(jget '["cache"]["files"]["src/sub/c.py"]["key"]')" != "$FIRST_KEY_C" ] || fail "a changed related test changes the key"
+[ "$(jget '["data"]["killed"]')" = 2 ] && [ "$(jget '["data"]["survived"]')" = "[{'description': '1 -> 2', 'file': 'src/a.py', 'line': 2}]" ] || fail "the totals combine reused and measured files: $LAST_OUT"
+cp "$WORK/test_c.before" "$R/tests/test_c.py"
+# a test added to a file's related set changes its key as well
+printf '#!/bin/sh\ncase "$1" in src/a.py) echo tests/test_a.py ;; src/sub/c.py) echo tests/test_c.py; echo tests/test_a.py ;; esac\n' >"$WORK/rel.sh"
+reset_stub
+expect RAN 0 -- cache_run
+[ "$(mutator_files)" = "src/sub/c.py " ] || fail "a new test in a file's related set invalidates it: $(cat "$STUB_LOG" 2>/dev/null)"
+# a changed setting invalidates every file
+reset_stub
+expect RAN 0 -- cache_run --test-command "other {file}"
+[ "$(mutator_files)" = "src/a.py src/sub/c.py " ] || fail "a new test command invalidates every file: $(cat "$STUB_LOG" 2>/dev/null)"
+# a changed tool pin invalidates every file
+printf 'mutator=aaaa:1111\n' >"$TOOLS/installed.pins"
+reset_stub
+expect RAN 0 -- cache_run
+[ "$(mutator_files)" = "src/a.py src/sub/c.py " ] || fail "a new mutator pin invalidates every file: $(cat "$STUB_LOG" 2>/dev/null)"
+reset_stub
+expect RAN 0 -- cache_run
+[ ! -e "$STUB_LOG" ] || fail "the same pin again reuses: $(cat "$STUB_LOG")"
+printf 'mutator=bbbb:2222\n' >"$TOOLS/installed.pins"
+reset_stub
+expect RAN 0 -- cache_run
+[ "$(mutator_files)" = "src/a.py src/sub/c.py " ] || fail "a moved mutator pin invalidates every file: $(cat "$STUB_LOG" 2>/dev/null)"
+rm -f "$TOOLS/installed.pins"
+# a budget-exhausted file is never stored as complete; the file finished before it is
+reset_stub
+export STUB_HOOK='case "$*" in *src/sub/c.py) sleep 8 ;; esac'
+expect PARTIAL 0 -- cache_run --test-command "partial {file}" --budget-seconds 4
+reset_stub
+expect RAN 0 -- cache_run --test-command "partial {file}"
+[ "$(mutator_files)" = "src/sub/c.py " ] || fail "the file cut by the budget is measured again, the finished one reused: $(cat "$STUB_LOG" 2>/dev/null)"
+cache_is '["files"]["src/a.py"]["cached"]' True; cache_is '["files"]["src/sub/c.py"]["cached"]' False
+# --no-cache measures every file
+reset_stub
+expect RAN 0 -- cache_run --no-cache
+[ "$(mutator_files)" = "src/a.py src/sub/c.py " ] || fail "--no-cache measures every file: $(cat "$STUB_LOG" 2>/dev/null)"
+cache_is '["lookup"]' False; cache_is '["reused"]' 0
+# without --run-id there is no cache; an unknown run is an error
+reset_stub
+expect RAN 0 -- run_mutation
+cache_is '["used"]' False
+expect ERROR 1 -- run_mutation --run-id no-such-run
+case "$LAST_OUT" in *"no run state folder"*) ;; *) fail "an unknown run id should be named: $LAST_OUT" ;; esac
+# without a list command the key takes every test file of the language, and says so
+reset_stub
+expect RAN 0 -- run_mutation --run-id cache-run
+case "$(jget '["cache"]["notes"]')" in *"src/a.py: the key takes every python test file"*) ;; *) fail "the fallback should be said: $LAST_OUT" ;; esac
+reset_stub
+printf 'def tz():\n    pass\n' >"$R/tests/test_z.py"
+expect RAN 0 -- run_mutation --run-id cache-run
+[ "$(mutator_files)" = "src/a.py src/sub/c.py " ] || fail "a new test file of the language invalidates every file: $(cat "$STUB_LOG" 2>/dev/null)"
+rm -f "$R/tests/test_z.py" "$R/tests/test_c.py"
+
+# an adapter's result is reused too; without its own list, a changed test of its language invalidates it
+export QUALITY_RUN_MUTATION_ADAPTERS="$ADAPTERS"
+mkdir -p "$R/fk"; printf 'one\ntwo\nthree\n' >"$R/fk/x.fk"; printf 'test\n' >"$R/fk/x.fkt"
+printf '{"killed": 2, "survived": [{"file": "fk/x.fk", "line": 3, "description": "a -> b"}], "uncovered": []}' >"$FAKE_ADAPTER_REPORT"
+reset_stub; rm -f "$FAKE_ADAPTER_LOG"
+UNIT=U6 expect RAN 0 -- run_mutation --run-id cache-run
+[ -s "$FAKE_ADAPTER_LOG" ] || fail "a first run starts the adapter"
+case "$(jget '["cache"]["notes"]')" in *"fakelang names no covering tests"*) ;; *) fail "the adapter fallback should be said: $LAST_OUT" ;; esac
+rm -f "$FAKE_ADAPTER_LOG"
+UNIT=U6 expect RAN 0 -- run_mutation --run-id cache-run
+[ ! -e "$FAKE_ADAPTER_LOG" ] || fail "an identical rerun must not start the adapter"
+[ "$(jget '["data"]["killed"]')" = 2 ] && [ "$(jget '["cache"]["files"]["fk/x.fk"]["cached"]')" = True ] || fail "the adapter's result is reused: $LAST_OUT"
+printf 'test 2\n' >"$R/fk/x.fkt"
+UNIT=U6 expect RAN 0 -- run_mutation --run-id cache-run
+[ -s "$FAKE_ADAPTER_LOG" ] || fail "a changed test of the adapter's language invalidates its file"
+rm -rf "$R/fk"; unset QUALITY_RUN_MUTATION_ADAPTERS
+
+# crap: a rerun scores only the changed file; the reused files keep their scores
+export STUB_CRAP="$WORK/crap.edn"
+reset_stub
+expect RAN 0 -- run_crap --run-id cache-run
+FIRST_FUNCS="$(jget '["data"]["functions"]')"; FIRST_AMBIG="$(jget '["diagnostics"]')"
+reset_stub
+expect RAN 0 -- run_crap --run-id cache-run
+[ ! -e "$STUB_LOG" ] || fail "an identical crap rerun must not start crapper: $(cat "$STUB_LOG")"
+[ "$(jget '["data"]["functions"]')" = "$FIRST_FUNCS" ] && [ "$(jget '["diagnostics"]')" = "$FIRST_AMBIG" ] || fail "reused crap results are the same: $LAST_OUT"
+cache_is '["reused"]' 5
+cp "$C/src/old.py" "$WORK/old.before"
+printf '\n\ndef added():\n    return 4\n' >>"$C/src/old.py"
+reset_stub
+expect RAN 0 -- run_crap --run-id cache-run
+grep -q -- "^--root $C src/old.py\$" "$STUB_LOG" || fail "crapper scores only the changed file: $(cat "$STUB_LOG")"
+cache_is '["reused"]' 4; cache_is '["files"]["src/old.py"]["cached"]' False
+[ "$(jget '["diagnostics"]')" = "$FIRST_AMBIG" ] || fail "the reused files keep their diagnostics: $LAST_OUT"
+cp "$WORK/old.before" "$C/src/old.py"
+export STUB_CRAP="$WORK/crap2.edn"
+
+# dry: dryer reads the whole project, so it runs again when any file of the language changes
+reset_stub
+expect RAN 0 -- run_dry --run-id cache-run
+FIRST_PAIRS="$(jget '["data"]["pairs"]' | "$PY" -c 'import ast,sys;print(sorted(map(repr,ast.literal_eval(sys.stdin.read()))))')"
+reset_stub
+expect RAN 0 -- run_dry --run-id cache-run
+[ ! -e "$STUB_LOG" ] || fail "an identical dry rerun must not start dryer: $(cat "$STUB_LOG")"
+[ "$(jget '["data"]["pairs"]' | "$PY" -c 'import ast,sys;print(sorted(map(repr,ast.literal_eval(sys.stdin.read()))))')" = "$FIRST_PAIRS" ] || fail "reused pairs are the same: $LAST_OUT"
+printf '\n# more\n' >>"$D/src/helper.py"
+reset_stub
+expect RAN 0 -- run_dry --run-id cache-run
+[ -s "$STUB_LOG" ] || fail "a changed file of the language (even outside the unit) runs dryer again"
+cache_is '["reused"]' 0
+git -C "$D" checkout -q -- src/helper.py
+unset SHIP_LOOP_RUNS_ROOT
 
 # ---- related-tests defaults, WHOLE_SUITE_REASON, and the `commands` answer
 # One repo with a TypeScript unit (U1, vitest at first, jest later) and a Go unit (U2). `npx` and `go` are
@@ -1449,6 +1626,9 @@ ADD_ADAPTER="$WORK/digest-adapters"; mkdir -p "$ADD_ADAPTER"
 printf 'NAME = "digest-probe"\ndef language_of(path):\n    return None\n' >"$ADD_ADAPTER/probe.py"
 QUALITY_RUN_MUTATION_ADAPTERS="$ADD_ADAPTER" expect COMMANDS 0 -- run_commands --sample src/a.ts --sample src/b.ts
 [ "$(jget '["settings_digest"]')" != "$FIRST_DIGEST" ] || fail "an added mutation adapter must change the settings digest"
+# MUTATION_ADAPTERS_FIRST changes which tool runs a file: it is part of the settings digest
+MUTATION_ADAPTERS_FIRST=stryker expect COMMANDS 0 -- run_commands --sample src/a.ts --sample src/b.ts
+[ "$(jget '["settings_digest"]')" != "$FIRST_DIGEST" ] || fail "MUTATION_ADAPTERS_FIRST must change the settings digest"
 # no --sample: the unit's changed source files are the samples, test files not among them
 expect COMMANDS 0 -- run_commands --unit U1
 cmd_is 0 command "npx vitest related --run src/a.ts"

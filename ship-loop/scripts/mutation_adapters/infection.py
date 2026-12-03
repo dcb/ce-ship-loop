@@ -23,7 +23,9 @@ this adapter only narrows one run to the unit's changed files and lines:
   skipped and ignored mutants are none of them. Only mutations that start on a changed line
   count. A site's description is "<mutator>: <old> -> <new>" from the mutant's diff.
 - a wrapper of the project that cannot test a mutant may stop Infection and write why into
-  INFECTION_ABORT_FILE (set for it): the reason is part of the error.
+  INFECTION_ABORT_FILE (set for it): the reason is part of the error. When Infection writes no
+  log for any other reason (its first test run failed, a wrong option), its error block or its
+  last lines are the reason.
 
 The runner's test command is not used: Infection runs the project's test framework itself.
 
@@ -31,6 +33,7 @@ Python 3.9, standard library only.
 """
 from __future__ import annotations
 
+import collections
 import json
 import os
 import re
@@ -39,6 +42,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -269,13 +273,45 @@ def _infection_pids(pid: int, program: str) -> list:
     return pids
 
 
+# A line of the test runner's output that says which test failed and how (PHPUnit's "1) Class::test", a failed assertion,
+# an exception, a file's "== path" head, a per-file count with a red test in it, a request the service cut).
+_FAILED = re.compile(r"^\d+\) |^== |\bred [1-9]|fail|exception|assert|error|warning|deprecat|notice|risky|fatal|ended itself|\bcut:", re.I)
+
+
+def _why(lines: list, code) -> str:
+    """Why Infection wrote no log: its error block (from "[ERROR]"), else its last lines, in one line.
+    A long block keeps its first line and every line that names a failure, so the red test is never the part left out."""
+    words = [l.strip() for l in lines if l.strip()]
+    at = next((i for i in range(len(words) - 1, -1, -1) if "[ERROR]" in words[i]), None)
+    picked = words[at:] if at is not None else words[-15:]
+    said = re.sub(r"\s+", " ", " ".join(picked))
+    if len(said) > 1500:
+        failed = [w for w in picked[1:-3] if _FAILED.search(w)]
+        said = re.sub(r"\s+", " ", " ".join([picked[0][:400], "...", *failed, *picked[-3:]]))
+        said = said if len(said) <= 4000 else said[:4000] + " ..."
+    return "Infection ended with %s and wrote no log: %s" % (code, said or "it printed nothing")
+
+
 def _main(argv: list) -> int:
-    """Runs Infection under a deadline: SIGINT at the deadline, then the margin for its log."""
+    """Runs Infection under a deadline: SIGINT at the deadline, then the margin for its log.
+    Its output is passed on; when it writes no log, why goes to the abort file, which read_report quotes."""
     at = argv.index("--")
     opts = dict(zip(argv[:at:2], argv[1:at:2]))
     cmd = argv[at + 1:]
     deadline, margin = int(opts["--deadline"]), int(opts["--margin"])
-    proc = subprocess.Popen(cmd, env=dict(os.environ, INFECTION_ABORT_FILE=opts["--abort"]), stdin=subprocess.DEVNULL)
+    proc = subprocess.Popen(cmd, env=dict(os.environ, INFECTION_ABORT_FILE=opts["--abort"]), stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, errors="replace")
+    tail = collections.deque(maxlen=200)
+
+    def pump():
+        for line in proc.stdout:
+            tail.append(line.rstrip("\n"))
+            sys.stdout.write(line)
+            sys.stdout.flush()
+
+    reader = threading.Thread(target=pump)
+    reader.daemon = True
+    reader.start()
     try:
         try:
             code = proc.wait(timeout=deadline)
@@ -292,10 +328,16 @@ def _main(argv: list) -> int:
                 code = None
             if code is None or not os.path.isfile(opts["--log"]):
                 # no log by the budget: the runner stops the run and calls its files unreached
+                with open(opts["--abort"], "a", encoding="utf-8") as abort:
+                    abort.write(_why(list(tail), "SIGINT at the deadline, " + ("still running" if code is None else "exit %d" % code)) + "\n")
                 time.sleep(2 * margin)
                 return 124
+        reader.join(timeout=5)
     finally:
         shutil.rmtree(opts["--tmp"], ignore_errors=True)
+    if not os.path.isfile(opts["--log"]):
+        with open(opts["--abort"], "a", encoding="utf-8") as abort:
+            abort.write(_why(list(tail), "exit %d" % code) + "\n")
     if os.path.isfile(opts["--abort"]):
         print(open(opts["--abort"], encoding="utf-8", errors="replace").read().strip(), flush=True)
     return code

@@ -55,11 +55,34 @@ bound to the samples, its source ("cli", "conf", "default:<runner>", "tool-defau
 effective templates and of CPU_AFFINITY and CPU_BUDGET. It shares its code with the legs, so it
 prints what they run.
 
-Mutation adapters. Files mutator has no language for may be claimed by a module in
+Mutation adapters. MUTATION_ADAPTERS_FIRST=<NAME>[,<NAME>...] (environment, else .plan-guard.conf) names
+adapters that claim their files BEFORE mutator does, for languages mutator reads but a better tool exists
+for (stryker: per-test coverage, a warm runner); every other file keeps the path below. The setting is part
+of the `commands` settings digest. Files mutator has no language for may be claimed by a module in
 mutation_adapters/ (NAME, language_of, is_test, problem(tools, repo), command(repo, files,
 changed_lines, workers, budget_seconds, out_dir, test_command), read_report(out_dir, repo)
 -> {"killed": int, "survived": [site], "uncovered": [site]}, a site being
-{"file", "line", "description"}). Test-only knobs: QUALITY_RUN_FAKE_CORES,
+{"file", "line", "description"}). Optional: the report's "killed_by_file" ({file: kills}) lets each file's
+result be stored on its own (without it, the result of a run over several files is stored and reused only as
+one whole); related_tests(repo, files) -> {file: [test paths]} names the tests that run for each file;
+version(tools, repo) -> str names the version of the tool the adapter runs.
+
+Result cache. With --run-id <id>, the mutation, crap and dry legs keep each file's complete result in the
+run's state folder (<runs root>/<id>/quality-cache/<leg>/), and a rerun measures only the files whose key
+changed. A file's key is the sha256 of its path and content, the lines measured, the path and content of each
+test the leg's selection runs for it, the `commands` settings digest for that file, and the tool's version
+(its installed.pins line and the hash of its executable; an adapter's module hash and its `version`). The
+tests come from RELATED_TESTS_COMMAND (--related-tests-command; {file}: one test path per line, {files}:
+"<file>TAB<test>" lines), else, when the leg runs the vitest or jest related-tests default, from that runner's
+own list; Go and Rust take their package's tests; otherwise every test file of the file's language, and the
+leg says so in cache.notes. The dry key holds every file of the language instead, since a pair's other side
+can be any of them. A partial, failed or stopped measurement is never stored. The leg prints
+cache: {used, lookup, dir, files: {file: {cached, key}}, reused, measured, notes}; its totals combine the
+reused and the measured files. --no-cache measures every file and stores the results. Without --run-id
+nothing is looked up or stored. The mutator's own cache stays off (--mutate-all): it keys on a function's
+source only.
+
+Test-only knobs: QUALITY_RUN_FAKE_CORES,
 QUALITY_RUN_CPU_MAX_FILE, QUALITY_RUN_MUTATION_ADAPTERS (one more adapter folder).
 
 Python 3.9, standard library only.
@@ -596,6 +619,17 @@ def mutation_adapters() -> list:
     return [m for folder in folders if folder.is_dir() for m in load_adapters(folder, "mutation_adapter")]
 
 
+def adapters_first(conf: dict) -> list:
+    """The names in MUTATION_ADAPTERS_FIRST (environment, else .plan-guard.conf), in the order written."""
+    return [n for n in re.split(r"[,\s]+", conf_setting(conf, "MUTATION_ADAPTERS_FIRST")) if n]
+
+
+def adapters_in_order(adapters: list, first: list) -> list:
+    """The adapters named in `first` come before the others, in the order named."""
+    named = [a for n in first for a in adapters if a.NAME == n]
+    return named + [a for a in adapters if a not in named]
+
+
 def bind_file(command, files):
     """The command with {file} and {files} replaced by the shell-quoted path(s); no placeholder: unchanged."""
     if not command:
@@ -796,14 +830,302 @@ def commands(args) -> int:
     plans = [leg_plan(repo, conf, leg, given, samples)
              for leg, given in (("mutation", args.test_command), ("coverage", args.coverage_command))]
     legs = [describe(plans[0], per_file=True), describe(plans[1], per_file=False)]
+    digest = settings_digest(conf, plans, adapter_fingerprints())
+    return emit("COMMANDS", {"legs": legs, "settings_digest": digest})
+
+
+def adapter_fingerprints() -> list:
+    """(NAME, sha256 of the module) of every mutation adapter."""
+    return sorted((a.NAME, hashlib.sha256(Path(a.__file__).read_bytes()).hexdigest()) for a in mutation_adapters())
+
+
+def settings_digest(conf: dict, plans: list, adapters: list) -> str:
+    """The `commands` settings digest: the effective templates of the plans, the CPU keys and the
+    mutation adapters. Each cached result's key carries it, computed for that one file."""
     effective = {p["leg"]: sorted({g["template"] or "" for g in p["groups"]}) for p in plans}
     effective.update(affinity=conf_setting(conf, "CPU_AFFINITY"), budget=conf_setting(conf, "CPU_BUDGET"))
     # The adapters are part of what a leg runs: one added or changed means earlier
     # measurements (e.g. "unsupported language") no longer describe today's tooling.
-    effective["adapters"] = sorted(
-        (a.NAME, hashlib.sha256(Path(a.__file__).read_bytes()).hexdigest()) for a in mutation_adapters())
-    digest = hashlib.sha256(json.dumps(effective, sort_keys=True).encode("utf-8")).hexdigest()
-    return emit("COMMANDS", {"legs": legs, "settings_digest": digest})
+    effective["adapters_first"] = adapters_first(conf)
+    effective["adapters"] = adapters
+    return hashlib.sha256(json.dumps(effective, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+# ----------------------------------------------------------------- result cache
+# A leg's result for one file is reused only when its key is unchanged. The key is the sha256 of: the
+# file's path and content, the lines measured, the path and content of every test the leg's test
+# selection runs for that file, the `commands` settings digest for that file, and the version of the
+# tool that measured it. Only a complete result is stored, in the run's state folder
+# (<runs root>/<run id>/quality-cache/<leg>/<key>.json), never in the repository.
+CACHE_FORMAT = 1
+RELATED_LIST_TIMEOUT_SECONDS = 600
+# One vitest context for all the files: for each, the test files `vitest related` would run for it,
+# printed as "<file>\t<test file>" (vitest has no `related --list`).
+VITEST_LIST_SCRIPT = (
+    'const path = await import("node:path"); const { createVitest } = await import("vitest/node");'
+    ' const files = process.argv.slice(1);'
+    ' const ctx = await createVitest("test", { related: files.map((f) => path.resolve(f)), watch: false, run: true });'
+    ' try { for (const f of files) { ctx.config.related = [path.resolve(f)];'
+    ' for (const s of await ctx.getRelevantTestSpecifications()) console.log(f + "\\t" + s.moduleId); } }'
+    ' finally { await ctx.close(); }'
+)
+RELATED_LIST_DEFAULTS = {
+    "vitest": "node --input-type=module -e %s {files}" % shlex.quote(VITEST_LIST_SCRIPT),
+    "jest": "npx jest --listTests --findRelatedTests {file}",
+}
+PACKAGE_MARKERS = {"go": "go.mod", "rust": "Cargo.toml"}
+
+
+class ResultCache:
+    """The stored per-file results of one leg. `folder` None: no run state folder, nothing is
+    looked up or stored. `lookup` False (--no-cache): every file is measured, and stored."""
+
+    def __init__(self, folder, lookup: bool, why):
+        self.folder, self.lookup, self.why = folder, lookup, why
+        self.files, self.notes = {}, []
+
+    def get(self, key: str):
+        if self.folder is None or not self.lookup:
+            return None
+        path = self.folder / (key + ".json")
+        try:
+            entry = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError) as exc:
+            self.notes.append("cache entry %s could not be read (%s): measured again" % (path.name, exc))
+            return None
+        if not isinstance(entry, dict) or entry.get("key") != key or entry.get("complete") is not True:
+            return None
+        return entry.get("result")
+
+    def put(self, key: str, files: list, result: dict) -> None:
+        if self.folder is None:
+            return
+        fd, tmp = tempfile.mkstemp(dir=str(self.folder), prefix=".entry-")
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump({"key": key, "files": files, "complete": True, "result": result}, handle, sort_keys=True)
+        os.replace(tmp, str(self.folder / (key + ".json")))
+
+    def summary(self) -> dict:
+        if self.folder is None:
+            return {"used": False, "why": self.why}
+        out = {"used": True, "lookup": self.lookup, "dir": str(self.folder), "files": self.files,
+               "reused": sum(1 for f in self.files.values() if f["cached"]),
+               "measured": sum(1 for f in self.files.values() if not f["cached"])}
+        if self.why:
+            out["why"] = self.why
+        if self.notes:
+            out["notes"] = sorted(set(self.notes))
+        return out
+
+
+def open_cache(pg, repo: Path, args, leg_name: str) -> ResultCache:
+    """The leg's cache in the run's state folder; without --run-id there is none."""
+    if not getattr(args, "run_id", None):
+        return ResultCache(None, False, "no --run-id: no run state folder to keep results in")
+    if not pg.RUN_ID_RE.match(args.run_id):
+        raise Stop("ERROR", "--run-id %r is not a run id" % args.run_id)
+    run = pg.run_dir(args.run_id)
+    if not run.is_dir():
+        raise Stop("ERROR", "--run-id %s has no run state folder at %s" % (args.run_id, run))
+    folder = run.resolve() / "quality-cache" / leg_name
+    if folder == repo or repo in folder.parents:
+        raise Stop("ERROR", "the run state folder %s is inside the repository; the cache must stay outside it" % run)
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    why = "--no-cache: every file is measured, and its result stored" if args.no_cache else None
+    return ResultCache(folder, not args.no_cache, why)
+
+
+def blob_id(data: bytes) -> str:
+    """git's blob id of the bytes, so a file that matches the index gets the index's id."""
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def path_blob(path: Path):
+    if path.is_symlink():
+        return blob_id(os.readlink(str(path)).encode("utf-8", "surrogateescape"))
+    return blob_id(path.read_bytes()) if path.is_file() else None
+
+
+def content_ids(repo: Path) -> dict:
+    """Every tracked and untracked (not ignored) file of the worktree -> the blob id of its content
+    now: the index's id when the file matches the index, else the id of its bytes."""
+    ids = {}
+    for entry in run_git(repo, "ls-files", "-s", "-z").split("\0"):
+        if entry:
+            meta, path = entry.split("\t", 1)
+            mode, blob = meta.split()[:2]
+            if mode != "160000":
+                ids[path] = blob
+    differ = run_git(repo, "diff", "--name-only", "-z", "--no-renames").split("\0")
+    differ += run_git(repo, "ls-files", "-z", "--others", "--exclude-standard").split("\0")
+    for path in filter(None, differ):
+        blob = path_blob(repo / path)
+        if blob is None:
+            ids.pop(path, None)
+        else:
+            ids[path] = blob
+    return ids
+
+
+def tool_version(tools: Path, name: str) -> str:
+    """The tool's line in the tools folder's installed.pins (its pinned commit and digest), and the
+    sha256 of its executable."""
+    pins, pin = tools / "installed.pins", ""
+    if pins.is_file():
+        pin = next((l.strip() for l in pins.read_text(encoding="utf-8").splitlines() if l.startswith(name + "=")), "")
+    exe = tools / "venv" / "bin" / name
+    return "%s|%s" % (pin, hashlib.sha256(exe.read_bytes()).hexdigest() if exe.is_file() else "")
+
+
+def adapter_version(adapter, tools: Path, repo: Path) -> str:
+    """The adapter's own version (the sha256 of its module) and, when it says, its tool's (`version`)."""
+    own = hashlib.sha256(Path(adapter.__file__).read_bytes()).hexdigest()
+    hook = getattr(adapter, "version", None)
+    return "%s|%s" % (own, hook(tools, repo) if hook else "")
+
+
+def language_key(path: str) -> str:
+    return suffix_language(path) or os.path.splitext(path)[1].lower() or os.path.basename(path)
+
+
+def tests_of_language(ids: dict, path: str, memo: dict) -> list:
+    lang = language_key(path)
+    if lang not in memo:
+        memo[lang] = sorted(p for p in ids if looks_like_test(p) and language_key(p) == lang)
+    return memo[lang]
+
+
+def package_tests(repo: Path, ids: dict, path: str) -> list:
+    """The tool's per-package default: Go runs the _test.go files of the file's module; a Rust crate's
+    tests live in its sources, so all its .rs files."""
+    lang = suffix_language(path)
+    directory = (repo / path).parent
+    while directory != repo and not (directory / PACKAGE_MARKERS[lang]).is_file():
+        directory = directory.parent
+    prefix = "" if directory == repo else directory.relative_to(repo).as_posix() + "/"
+    suffix = "_test.go" if lang == "go" else ".rs"
+    return sorted(p for p in ids if p.startswith(prefix) and p.endswith(suffix))
+
+
+def repo_relative(repo: Path, name: str):
+    """A test path a list command printed, relative to the repo; None when it names no file."""
+    path = Path(name) if os.path.isabs(name) else repo / name
+    if not path.is_file():
+        return None
+    real, root = os.path.realpath(str(path)), os.path.realpath(str(repo))
+    return os.path.relpath(real, root) if real.startswith(root + os.sep) else real
+
+
+def run_related_list(repo: Path, template: str, files: list, env: dict):
+    """({file: [test paths]}, None) from a list command, or (None, why it failed). With {files} it runs
+    once and prints "<file>\\t<test>" lines; with {file} it runs per file and prints one test per line."""
+    batch = "{files}" in template
+    found = {f: set() for f in files}
+    for group in ([files] if batch else [[f] for f in files]):
+        try:
+            proc = subprocess.run(["sh", "-c", bind_file(template, group)], cwd=str(repo), env=env,
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  universal_newlines=True, errors="replace", timeout=RELATED_LIST_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:
+            return None, "ran past %d seconds" % RELATED_LIST_TIMEOUT_SECONDS
+        if proc.returncode != 0:
+            return None, "exited %d: %s" % (proc.returncode, " | ".join(proc.stderr.strip().splitlines()[-3:]))
+        for line in proc.stdout.splitlines():
+            source, sep, test = line.partition("\t") if batch else (group[0], "\t", line)
+            test = repo_relative(repo, test.strip()) if sep and source in found and test.strip() else None
+            if test:
+                found[source].add(test)
+    return {f: sorted(tests) for f, tests in found.items()}, None
+
+
+def related_tests(repo: Path, conf: dict, leg: str, given, list_command, files: list, ids: dict, env: dict, notes: list) -> dict:
+    """file -> the tests the leg's selection runs for it. A list command (RELATED_TESTS_COMMAND, else
+    the runner's own when the leg runs the runner's related-tests default) names them; the tool's
+    per-package default names its package's; otherwise every test file of the file's language."""
+    out, by_list, memo = {}, {}, {}
+    for path in files:
+        group = leg_plan(repo, conf, leg, given, [path])["groups"][0]
+        default = default_for(repo, path, leg, "")
+        if list_command:
+            by_list.setdefault(list_command, []).append(path)
+        elif default["source"].startswith("default:") and group["template"] == default["template"]:
+            by_list.setdefault(RELATED_LIST_DEFAULTS[default["source"].split(":", 1)[1]], []).append(path)
+        elif group["selection"] == "package" and suffix_language(path) in PACKAGE_MARKERS:
+            out[path] = package_tests(repo, ids, path)
+        else:
+            out[path] = tests_of_language(ids, path, memo)
+            notes.append("%s: the key takes every %s test file (%s)" % (path, language_key(path), group["why"]))
+    for template, paths in by_list.items():
+        listed, why = run_related_list(repo, template, paths, env)
+        if listed is None:
+            notes.append("the related-tests list command %s; the key takes every test file of the language" % why)
+            listed = {p: tests_of_language(ids, p, memo) for p in paths}
+        out.update(listed)
+    return out
+
+
+def adapter_tests(adapter, repo: Path, files: list, ids: dict, notes: list) -> dict:
+    """file -> the tests the adapter runs for it: its `related_tests(repo, files)` when it has one and
+    it answers, else every test file of its languages."""
+    hook = getattr(adapter, "related_tests", None)
+    named = hook(repo, files) if hook else None
+    if isinstance(named, dict) and all(isinstance(named.get(f), list) for f in files):
+        return {f: sorted(named[f]) for f in files}
+    notes.append("%s names no covering tests: the key takes every test file of its languages" % adapter.NAME)
+    every = sorted(p for p in ids if adapter.language_of(p) and adapter.is_test(p))
+    return {f: every for f in files}
+
+
+def result_key(leg_name: str, path: str, ids: dict, tests: list, **parts) -> str:
+    material = dict(parts, format=CACHE_FORMAT, leg=leg_name, file=path, content=ids.get(path),
+                    tests=[[t, ids.get(t) or (path_blob(Path(t)) if os.path.isabs(t) else None)] for t in tests])
+    return hashlib.sha256(json.dumps(material, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def file_settings(repo: Path, conf: dict, test_command, coverage_command, path: str, adapters: list) -> str:
+    """The `commands` settings digest with this one file as the sample."""
+    plans = [leg_plan(repo, conf, "mutation", test_command, [path]),
+             leg_plan(repo, conf, "coverage", coverage_command, [path])]
+    return settings_digest(conf, plans, adapters)
+
+
+def bundle_key(keys: dict, files: list) -> str:
+    """The key of one adapter run over several files whose report has no per-file kill count."""
+    return hashlib.sha256(json.dumps(sorted([f, keys[f]] for f in files)).encode("utf-8")).hexdigest()
+
+
+def split_report(report: dict, files: list):
+    """{file: its own result} from an adapter's report, or None when the kills cannot be split by file
+    (no `killed_by_file`, several files) or a site names a file the run was not given."""
+    by_file = report.get("killed_by_file")
+    if not isinstance(by_file, dict) and len(files) != 1:
+        return None
+    if any(s["file"] not in files for s in report["survived"] + report["uncovered"]):
+        return None
+    kills = by_file if isinstance(by_file, dict) else {files[0]: report["killed"]}
+    return {f: {"killed": int(kills.get(f, 0)), "survived": [s for s in report["survived"] if s["file"] == f],
+                "uncovered": [s for s in report["uncovered"] if s["file"] == f]} for f in files}
+
+
+def mutation_keys(pg, repo: Path, conf: dict, args, tools: Path, targets: list, groups: dict, changed: dict, env: dict, cache) -> dict:
+    """file -> key, for every file the mutation leg would measure."""
+    ids, adapters = content_ids(repo), adapter_fingerprints()
+    list_command = project_setting(args.related_tests_command, pg, repo, "RELATED_TESTS_COMMAND")
+    tests = related_tests(repo, conf, "mutation", args.test_command, list_command, targets, ids, env, cache.notes)
+    keys, version = {}, tool_version(tools, "mutator")
+    for path in targets:
+        keys[path] = result_key("mutation", path, ids, tests[path], lines=changed[path], tool=version,
+                                settings=file_settings(repo, conf, args.test_command, args.coverage_command, path, adapters))
+    for adapter, files in groups.items():
+        live = [f for f in files if changed[f]]
+        named = adapter_tests(adapter, repo, live, ids, cache.notes) if live else {}
+        version = adapter_version(adapter, tools, repo)
+        for path in live:
+            keys[path] = result_key("mutation", path, ids, named[path], lines=changed[path], tool=version,
+                                    settings=file_settings(repo, conf, args.test_command, args.coverage_command, path, adapters))
+    return keys
 
 
 def run_adapter_mutation(adapter, repo: Path, env: dict, files: list, changed: dict, workers: int, remaining: float, test_command):
@@ -851,10 +1173,12 @@ def mutation(args) -> int:
     if not (os.access(str(mutator), os.X_OK) and os.access(str(tools / "venv" / "bin" / "python"), os.X_OK)):
         return finish("skipped", "mutator is not installed at %s; install the quality tools with ship-loop/tools/scripts/tools-sync.sh" % mutator, files=[])
     registry = query_tool(tools, repo, candidates)
-    source = [f["path"] for f in registry["files"] if f["language"] and not f["test"]]
-    unsupported = [f["path"] for f in registry["files"] if not f["language"]]
+    adapters = adapters_in_order(mutation_adapters(), adapters_first(conf))
+    firsts = [a for a in adapters if a.NAME in adapters_first(conf)]
+    first_paths = {f["path"] for f in registry["files"] if any(a.language_of(f["path"]) for a in firsts)}
+    source = [f["path"] for f in registry["files"] if f["language"] and not f["test"] and f["path"] not in first_paths]
+    unsupported = [f["path"] for f in registry["files"] if not f["language"] or f["path"] in first_paths]
     groups, adapter_skips, unclaimed = {}, [], []
-    adapters = mutation_adapters()
     for path in unsupported:
         owner = next((a for a in adapters if a.language_of(path)), None)
         if owner is None:
@@ -893,6 +1217,18 @@ def mutation(args) -> int:
     line_sets = {f: set(changed[f]) for f in everything}
     test_plan = leg_plan(repo, conf, "mutation", args.test_command, targets)
     cover_plan = leg_plan(repo, conf, "coverage", args.coverage_command, targets)
+    cache = open_cache(pg, repo, args, "mutation")
+    keys = mutation_keys(pg, repo, conf, args, tools, targets, groups, changed, env, cache) if cache.folder else {}
+    # what the cache already holds: (files, their result), per file, or per adapter run (a bundle)
+    reused = [([path], cache.get(key)) for path, key in keys.items()]
+    reused = [(files, result) for files, result in reused if result is not None]
+    for adapter, group in groups.items():
+        rest = [f for f in group if changed[f] and f in keys and not any(f in files for files, _r in reused)]
+        found = cache.get(bundle_key(keys, rest)) if len(rest) > 1 else None
+        if found is not None:
+            reused.append((rest, found))
+    done = {f for files, _r in reused for f in files}
+    fresh = []  # (files, complete result) measured by this run
 
     budget = args.budget_seconds if args.budget_seconds else pg.mutation_budget(repo)[0]
     plan = width_plan(pg, repo, args)
@@ -903,32 +1239,38 @@ def mutation(args) -> int:
     before_snapshot = tracked_snapshot(repo)
     save_copies(state, repo, everything)
     killed, survived, uncovered, unreached = 0, [], [], []
+    for _files, result in reused:
+        killed += result["killed"]
+        survived += result["survived"]
+        uncovered += result["uncovered"]
     bad_run, exhausted = None, False
     started = time.time()
+    measured = [f for f in targets if f not in done]
     try:
         reuse = set()
-        targets_to_run = targets
+        targets_to_run = measured
         # one coverage run per group of files that share a command (all targets, when the flag or the conf
         # gives the command); each per-file mutator call then reads that coverage from disk
-        for group in cover_plan["groups"] if targets else []:
-            if not group["template"]:
+        for group in cover_plan["groups"] if measured else []:
+            group_files = [f for f in group["files"] if f not in done]
+            if not group["template"] or not group_files:
                 continue
-            lines, code, _elapsed = run_tool(["sh", "-c", bind_file(group["template"], group["files"])], repo, env, budget)
+            lines, code, _elapsed = run_tool(["sh", "-c", bind_file(group["template"], group_files)], repo, env, budget)
             if code is None:
                 exhausted = True
-                unreached += unreached_sites(str(mutator), repo, env, targets, set(), line_sets)
+                unreached += unreached_sites(str(mutator), repo, env, measured, set(), line_sets)
                 targets_to_run = []
                 break
             if code != 0:
                 bad_run = (code, lines, "the coverage command exited %d" % code)
                 targets_to_run = []
                 break
-            reuse.update(group["files"])
+            reuse.update(group_files)
         for index, path in enumerate(targets_to_run):
             remaining = budget - (time.time() - started)
             if remaining <= 0:
                 exhausted = True
-                for rest in targets[index:]:
+                for rest in measured[index:]:
                     unreached += unreached_sites(str(mutator), repo, env, [rest], set(), line_sets)
                 break
             command = [str(mutator), "--root", str(repo), "--mutate-all", "--max-workers", str(workers)]
@@ -947,11 +1289,12 @@ def mutation(args) -> int:
                 break
             if code is None:
                 exhausted = True
-                for rest in targets[index:]:
+                for rest in measured[index:]:
                     unreached += unreached_sites(str(mutator), repo, env, [rest], seen if rest == path else set(), line_sets)
                 break
+            fresh.append(([path], {"killed": k, "survived": sv, "uncovered": un}))
         for adapter, group in groups.items():
-            files = [f for f in group if changed[f]]
+            files = [f for f in group if changed[f] and f not in done]
             remaining = budget - (time.time() - started)
             if not files or bad_run:
                 continue
@@ -969,6 +1312,10 @@ def mutation(args) -> int:
                 unreached += ["%s:%d not mutated: budget exhausted" % (f, changed[f][0]) for f in files if f not in reached]
             elif code != 0 and report["killed"] + len(report["survived"]) + len(report["uncovered"]) == 0:
                 bad_run = (code, run_lines, "%s exited %d" % (adapter.NAME, code))
+            elif code == 0 and not report.get("unfinished"):
+                parts = split_report(report, files)
+                fresh += [([f], parts[f]) for f in files] if parts else [(files, {
+                    "killed": report["killed"], "survived": report["survived"], "uncovered": report["uncovered"]})]
     except WorkloadStuck:
         raise
     except BaseException:
@@ -989,10 +1336,15 @@ def mutation(args) -> int:
         why = why or {2: "the baseline tests failed", 1: "mutator rejected its arguments"}.get(code, "mutator exited %d" % code)
         failed = [l for l in lines if re.search(r"(^|\s)(FAIL|×|✗)\s|Error:|AssertionError|Test Files .*failed|Tests .*failed", l)][:12]
         raise Stop("ERROR", "%s: %s" % (why, " | ".join(failed + lines[-5:])))
+    for files, result in fresh if cache.folder else []:
+        cache.put(keys[files[0]] if len(files) == 1 else bundle_key(keys, files), files, result)
+    for path, key in keys.items():
+        cache.files[path] = {"cached": path in done, "key": key}
     overrun = round(max(0.0, elapsed - budget), 1) if exhausted else 0
     extra = {"files": everything, "max_workers": workers, "changed_lines": changed,
              "allowed_cores": plan["allowed_cores"], "width_source": plan["width_source"],
-             "test_command": plan_summary(test_plan), "coverage_command": plan_summary(cover_plan)}
+             "test_command": plan_summary(test_plan), "coverage_command": plan_summary(cover_plan),
+             "cache": cache.summary()}
     if conf.get("WHOLE_SUITE_REASON"):
         extra["whole_suite_reason"] = conf["WHOLE_SUITE_REASON"]
     if adapter_files:
@@ -1516,21 +1868,32 @@ def dry(args) -> int:
     files = [f["path"] for f in read] + [p for _adapter, claimed in assigned for p in claimed]
     ranges = changed_ranges(repo, base, files)
     env = dict(os.environ, PATH=tool_path(repo))
+    dryer_files = [f["path"] for f in read]
+    cache = open_cache(pg, repo, args, "dry")
+    keys = dry_keys(repo, pg.read_repo_config(repo), tools, threshold, dryer_files, assigned, ranges) if cache.folder else {}
+    reused = {f: cache.get(k) for f, k in keys.items()}
+    reused = {f: r for f, r in reused.items() if r is not None}
+    # dryer and each adapter read the whole project: one runs when any of its files must be measured
+    run_dryer = any(f not in reused for f in dryer_files)
     skip_dirs = registry.get("skip_dirs", [])
     before_artifacts = artifact_paths(repo, skip_dirs)
     before_snapshot = tracked_snapshot(repo)
-    pairs, evaluated, lines, code = [], False, [], 0
+    pairs, evaluated, lines, code = [], bool(reused), [], 0
+    fresh = []  # (files, pairs) of each tool that finished
     try:
-        if read:
+        if run_dryer:
             command = [str(dryer), "--root", str(repo), "--edn", "--threshold", repr(threshold), "."] + changed_tests
             lines, code, _elapsed = run_tool(command, repo, env, DRY_TIMEOUT_SECONDS)
         for adapter, claimed in assigned:
+            if all(f in reused for f in claimed):
+                continue
             found, stopped = run_adapter(adapter, tools, repo, env, threshold, claimed, ranges)
-            pairs.extend(found)
+            pairs.extend(p for p in found if p["a"]["file"] not in reused)
             if stopped:
                 problems.append(stopped)
             else:
                 evaluated = True
+                fresh.append((claimed, found))
     except WorkloadStuck:
         raise
     except BaseException:
@@ -1544,19 +1907,56 @@ def dry(args) -> int:
     extra = {"files": files}
     if unsupported:
         extra["excluded"] = unsupported
-    if read and code is None:
+    if run_dryer and code is None:
         problems.append("dryer ran past %d seconds and was stopped" % DRY_TIMEOUT_SECONDS)
-    elif read and code != 0:
+    elif run_dryer and code != 0:
         raise Stop("ERROR", "dryer exited %d: %s" % (code, " | ".join(lines[-5:])))
-    elif read:
-        pairs = dry_pairs(edn_document(lines), threshold, ranges, set(changed_tests)) + pairs
+    elif run_dryer:
+        found = dry_pairs(edn_document(lines), threshold, ranges, set(changed_tests))
+        pairs = [p for p in found if p["a"]["file"] not in reused] + pairs
         evaluated = True
+        fresh.append((dryer_files, found))
+    for claimed, found in fresh if cache.folder else []:
+        for path in claimed:
+            if path not in reused:
+                cache.put(keys[path], [path], {"pairs": [p for p in found if p["a"]["file"] == path]})
+    pairs = [p for path in files if path in reused for p in reused[path]["pairs"]] + pairs
+    for path, key in keys.items():
+        cache.files[path] = {"cached": path in reused, "key": key}
+    extra["cache"] = cache.summary()
     if not evaluated:
         return finish("skipped", "; ".join(problems), **extra)
     if len(pairs) > MAX_DRY_PAIRS:
         problems.append("%d pairs found; the %d highest-scoring are listed" % (len(pairs), MAX_DRY_PAIRS))
         pairs = sorted(pairs, key=lambda pair: -pair["score"])[:MAX_DRY_PAIRS]
     return finish("partial" if problems else "ran", "; ".join(problems) or None, {"pairs": pairs}, **extra)
+
+
+def dry_keys(repo: Path, conf: dict, tools: Path, threshold: float, dryer_files: list, assigned: list, ranges: dict) -> dict:
+    """file -> key, for every file the dry leg reads. A pair's other side can be any file of the same
+    language, so the key carries all of them (and the lines measured in each of the unit's files)."""
+    ids, adapters = content_ids(repo), adapter_fingerprints()
+    tools_files = [("dryer", tool_version(tools, "dryer"), dryer_files)]
+    tools_files += [(a.NAME, adapter_version(a, tools, repo), claimed) for a, claimed in assigned]
+    keys = {}
+    for name, version, files in tools_files:
+        if not files:
+            continue
+        if name == "dryer":
+            lang = {f["path"]: f["language"] for f in query_dryer(tools, repo, sorted(set(ids) | set(files)))["files"]}
+        else:
+            adapter = next(a for a, _c in assigned if a.NAME == name)
+            lang = {p: adapter.language_of(p) for p in set(ids) | set(files)}
+        corpus = {}
+        for path in files:
+            if lang[path] not in corpus:
+                same = sorted(p for p in ids if lang.get(p) == lang[path])
+                measured = {p: ranges[p] for p in files if lang[p] == lang[path]}
+                corpus[lang[path]] = hashlib.sha256(json.dumps([[[p, ids[p]] for p in same], measured], sort_keys=True)
+                                                    .encode("utf-8")).hexdigest()
+            keys[path] = result_key("dry", path, ids, [], lines=ranges[path], threshold=threshold, tool=version,
+                                    corpus=corpus[lang[path]], settings=file_settings(repo, conf, None, None, path, adapters))
+    return keys
 
 
 CRAP_TIMEOUT_SECONDS = 900
@@ -1685,17 +2085,23 @@ def crap(args) -> int:
         extra["excluded"] = unsupported
     if problems:
         return finish("skipped", "coverage tooling missing (the runner installs nothing): " + "; ".join(problems), **extra)
-    functions = query_functions(tools, repo, source)
     ranges = changed_ranges(repo, base, source)
+    cache = open_cache(pg, repo, args, "crap")
+    keys = crap_keys(pg, repo, conf, args, tools, source, ranges, env, cache) if cache.folder else {}
+    reused = {f: cache.get(k) for f, k in keys.items()}
+    reused = {f: r for f, r in reused.items() if r is not None}
+    measured = [f for f in source if f not in reused]
+    functions = query_functions(tools, repo, measured) if measured else []
     skip_dirs = registry.get("skip_dirs", [])
     before_artifacts = artifact_paths(repo, skip_dirs)
     before_snapshot = tracked_snapshot(repo)
     metrics = repo / ".metrics" / "crap.edn"
-    report = None
+    report, lines, code = None, [], 0
     save_copies(state, repo, source)
     try:
-        cover = ["--coverage-command", bind_file(cover_group["template"], source)] if cover_group and cover_group["template"] else []
-        lines, code, _elapsed = run_tool([str(crapper), "--root", str(repo)] + cover + source, repo, env, CRAP_TIMEOUT_SECONDS)
+        cover = ["--coverage-command", bind_file(cover_group["template"], measured)] if cover_group and cover_group["template"] else []
+        if measured:
+            lines, code, _elapsed = run_tool([str(crapper), "--root", str(repo)] + cover + measured, repo, env, CRAP_TIMEOUT_SECONDS)
         if code == 0 and metrics.is_file():
             report = metrics.read_text(encoding="utf-8")
     except WorkloadStuck:
@@ -1716,12 +2122,36 @@ def crap(args) -> int:
         return finish("skipped", "crapper ran past %d seconds and was stopped" % CRAP_TIMEOUT_SECONDS, **extra)
     if code != 0:
         raise Stop("ERROR", "crapper exited %d: %s" % (code, " | ".join(lines[-5:])))
-    if report is None:
+    if report is None and measured:
         raise Stop("ERROR", "crapper wrote no .metrics/crap.edn")
-    scored, ambiguous = crap_functions(functions, crap_rows(report), ranges)
+    scored, ambiguous = crap_functions(functions, crap_rows(report), ranges) if measured else ([], [])
+    for path in measured if cache.folder else []:
+        cache.put(keys[path], [path], {"functions": [f for f in scored if f["file"] == path],
+                                       "ambiguous": [a for a in ambiguous if a.startswith(path + ":")]})
+    for path, key in keys.items():
+        cache.files[path] = {"cached": path in reused, "key": key}
+    scored = sorted(scored + [f for r in reused.values() for f in r["functions"]], key=lambda f: (f["file"], f["name"]))
+    ambiguous = sorted(set(ambiguous) | {a for r in reused.values() for a in r["ambiguous"]})
+    extra["cache"] = cache.summary()
     if ambiguous:
         extra["diagnostics"] = {"ambiguous": ambiguous}
     return finish("ran", None, {"functions": scored}, **extra)
+
+
+def crap_keys(pg, repo: Path, conf: dict, args, tools: Path, source: list, ranges: dict, env: dict, cache) -> dict:
+    """file -> key, for every file the crap leg scores: its coverage command's tests decide its coverage."""
+    ids, adapters = content_ids(repo), adapter_fingerprints()
+    list_command = project_setting(args.related_tests_command, pg, repo, "RELATED_TESTS_COMMAND")
+    tests = related_tests(repo, conf, "coverage", args.coverage_command, list_command, source, ids, env, cache.notes)
+    version = tool_version(tools, "crapper")
+    return {path: result_key("crap", path, ids, tests[path], lines=ranges[path], tool=version,
+                             settings=file_settings(repo, conf, None, args.coverage_command, path, adapters))
+            for path in source}
+
+
+def cache_flags(parser) -> None:
+    parser.add_argument("--run-id", help="the ship-loop run: its state folder keeps each file's result for reuse")
+    parser.add_argument("--no-cache", action="store_true", help="measure every file; the results are still stored")
 
 
 def main(argv=None) -> int:
@@ -1739,6 +2169,9 @@ def main(argv=None) -> int:
     p.add_argument("--tools-dir")
     p.add_argument("--base", help="diff against this SHA instead of HEAD")
     p.add_argument("--run-head", help="diff against its merge-base with HEAD")
+    p.add_argument("--related-tests-command",
+                   help="prints the tests the test command runs for {file} (one per line), or for {files} (<file>TAB<test> lines); default RELATED_TESTS_COMMAND")
+    cache_flags(p)
     r = sub.add_parser("removal", help="check which flagged tests can go without losing a kill")
     r.add_argument("--repo", required=True, help="the unit's worktree")
     r.add_argument("--unit", required=True)
@@ -1751,6 +2184,7 @@ def main(argv=None) -> int:
     r.add_argument("--width", type=int)
     r.add_argument("--test-command", help="a plain pytest command (no shell control); each exclusion appends --deselect <id>")
     r.add_argument("--tools-dir")
+    r.add_argument("--run-id", help="accepted for symmetry with the other legs; unused by removal")
     d = sub.add_parser("dry", help="find near-duplicates that touch the unit's changed lines with dryer and the dry_adapters tools")
     d.add_argument("--repo", required=True, help="the unit's worktree")
     d.add_argument("--unit", required=True)
@@ -1759,6 +2193,7 @@ def main(argv=None) -> int:
     d.add_argument("--tools-dir")
     d.add_argument("--base", help="diff against this SHA instead of HEAD")
     d.add_argument("--run-head", help="diff against its merge-base with HEAD")
+    cache_flags(d)
     c = sub.add_parser("crap", help="score the functions the unit changed with crapper")
     c.add_argument("--repo", required=True, help="the unit's worktree")
     c.add_argument("--unit", required=True)
@@ -1767,6 +2202,8 @@ def main(argv=None) -> int:
     c.add_argument("--tools-dir")
     c.add_argument("--base", help="diff against this SHA instead of HEAD")
     c.add_argument("--run-head", help="diff against its merge-base with HEAD")
+    c.add_argument("--related-tests-command", help="as for mutation, for the coverage command's tests")
+    cache_flags(c)
     m = sub.add_parser("commands", help="print the test and coverage commands the mutation and crap legs would run, and where they come from")
     m.add_argument("--repo", required=True, help="the unit's worktree")
     m.add_argument("--plan", required=True)
