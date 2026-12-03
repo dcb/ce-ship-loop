@@ -68,7 +68,7 @@ Written for Claude Code.
 - **For the quality legs** (the installer sets them up):
   - `mutator`, `crapper` and `dryer` (github.com/unclebob), at pinned commits, through `ship-loop/tools/scripts/tools-sync.sh`;
   - `jscpd` for duplication in PHP and JavaScript, through `ship-loop/tools/scripts/jscpd-sync.py`;
-  - a mutation adapter in `ship-loop/scripts/mutation_adapters/` for any language `mutator` does not read. One ships for PHP: `infection.py` runs the project's own Infection (`vendor/bin/infection`), narrowed to the unit's changed files and lines. `INFECTION_TESTS` can narrow it further to the tests that reach them.
+  - a mutation adapter in `ship-loop/scripts/mutation_adapters/` for any language `mutator` does not read. One ships for PHP: `infection.py` runs the project's own Infection (`vendor/bin/infection`), narrowed to the unit's changed files and lines. `INFECTION_TESTS` can narrow it further to the tests that reach them. Another is opt-in for TypeScript, JavaScript and Svelte: `stryker.py` runs StrykerJS with its vitest runner, so each mutant runs only the tests that execute its line, with the test workers kept warm. Turn it on with `MUTATION_ADAPTERS_FIRST=stryker` and `STRYKER_HOME` (a folder with `@stryker-mutator/core` and `@stryker-mutator/vitest-runner` installed). It mutates a sandbox copy unless `STRYKER_IN_PLACE=1`.
 
 ## Install
 

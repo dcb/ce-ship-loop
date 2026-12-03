@@ -92,6 +92,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import importlib.util
+import inspect
 import json
 import os
 import re
@@ -109,6 +110,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 TOOLS_SUFFIX = ".ship-loop-tools"
 ARTIFACT_NAMES = (".metrics", "target", "coverage", ".coverage", "__pycache__", ".pytest_cache")
+STRYKER_SETUP = re.compile(r"^stryker-setup-\d+\.js$")  # written into the tree by Stryker's vitest runner, removed only when it ends well
 NEVER_WALK = {".git", "node_modules", ".venv", "venv"}
 STOP_DEADLINE_SECONDS = 20
 STOP_GRACE_SECONDS = 5
@@ -319,7 +321,7 @@ def coverage_problems(repo: Path, packages: list, env: dict) -> list:
 
 
 def is_artifact(name: str) -> bool:
-    return name in ARTIFACT_NAMES or name.startswith(".coverage.")
+    return name in ARTIFACT_NAMES or name.startswith(".coverage.") or bool(STRYKER_SETUP.match(name))
 
 
 def artifact_paths(repo: Path, skip_dirs) -> set:
@@ -839,6 +841,13 @@ def adapter_fingerprints() -> list:
     return sorted((a.NAME, hashlib.sha256(Path(a.__file__).read_bytes()).hexdigest()) for a in mutation_adapters())
 
 
+def claims(adapter, path: str, repo):
+    """Whether the adapter takes the file; an adapter whose language_of accepts `repo` can read the project's settings."""
+    if "repo" in inspect.signature(adapter.language_of).parameters:
+        return adapter.language_of(path, repo)
+    return adapter.language_of(path)
+
+
 def settings_digest(conf: dict, plans: list, adapters: list) -> str:
     """The `commands` settings digest: the effective templates of the plans, the CPU keys and the
     mutation adapters. Each cached result's key carries it, computed for that one file."""
@@ -1128,6 +1137,29 @@ def mutation_keys(pg, repo: Path, conf: dict, args, tools: Path, targets: list, 
     return keys
 
 
+ADAPTER_COUNT_NAMES = ("mutants_excluded", "mutants_skipped", "mutants_unfinished")
+
+
+def adapter_counts(report: dict) -> dict:
+    """What an adapter's report counts besides killed, survived and uncovered, for the leg's data: mutants that did
+    not compile or crashed (excluded), that the tool ignored (skipped), that it did not finish (unfinished).
+    Only what the report gives: an adapter that does not count one leaves it out, not 0."""
+    names = {"mutants_excluded": "excluded", "mutants_skipped": "skipped", "mutants_unfinished": "unfinished"}
+    return {name: int(report[key]) for name, key in names.items() if key in report}
+
+
+def add_counts(totals: dict, source: dict) -> None:
+    """Add the adapter counts a report or a cached result holds to the leg's totals."""
+    for name in ADAPTER_COUNT_NAMES:
+        if name in source:
+            totals[name] = totals.get(name, 0) + source[name]
+
+
+def adapter_result(report: dict) -> dict:
+    """What the result cache keeps of an adapter run that gave no per-file split: the sites, and the run's counts."""
+    return {"killed": report["killed"], "survived": report["survived"], "uncovered": report["uncovered"], **adapter_counts(report)}
+
+
 def run_adapter_mutation(adapter, repo: Path, env: dict, files: list, changed: dict, workers: int, remaining: float, test_command):
     """(report, exit code or None, output lines). The adapter writes its report to a
     directory outside the worktree."""
@@ -1175,12 +1207,12 @@ def mutation(args) -> int:
     registry = query_tool(tools, repo, candidates)
     adapters = adapters_in_order(mutation_adapters(), adapters_first(conf))
     firsts = [a for a in adapters if a.NAME in adapters_first(conf)]
-    first_paths = {f["path"] for f in registry["files"] if any(a.language_of(f["path"]) for a in firsts)}
+    first_paths = {f["path"] for f in registry["files"] if any(claims(a, f["path"], repo) for a in firsts)}
     source = [f["path"] for f in registry["files"] if f["language"] and not f["test"] and f["path"] not in first_paths]
     unsupported = [f["path"] for f in registry["files"] if not f["language"] or f["path"] in first_paths]
     groups, adapter_skips, unclaimed = {}, [], []
     for path in unsupported:
-        owner = next((a for a in adapters if a.language_of(path)), None)
+        owner = next((a for a in adapters if claims(a, path, repo)), None)
         if owner is None:
             unclaimed.append(path)
         elif not owner.is_test(path):
@@ -1239,10 +1271,12 @@ def mutation(args) -> int:
     before_snapshot = tracked_snapshot(repo)
     save_copies(state, repo, everything)
     killed, survived, uncovered, unreached = 0, [], [], []
+    adapter_totals = {}
     for _files, result in reused:
         killed += result["killed"]
         survived += result["survived"]
         uncovered += result["uncovered"]
+        add_counts(adapter_totals, result)  # a cached result keeps the counts of its run: a cached leg shows what a fresh one does
     bad_run, exhausted = None, False
     started = time.time()
     measured = [f for f in targets if f not in done]
@@ -1306,6 +1340,7 @@ def mutation(args) -> int:
             killed += report["killed"]
             survived += report["survived"]
             uncovered += report["uncovered"]
+            add_counts(adapter_totals, adapter_counts(report))
             reached = {s["file"] for s in report["survived"] + report["uncovered"]}
             if code is None:
                 exhausted = True
@@ -1314,8 +1349,7 @@ def mutation(args) -> int:
                 bad_run = (code, run_lines, "%s exited %d" % (adapter.NAME, code))
             elif code == 0 and not report.get("unfinished"):
                 parts = split_report(report, files)
-                fresh += [([f], parts[f]) for f in files] if parts else [(files, {
-                    "killed": report["killed"], "survived": report["survived"], "uncovered": report["uncovered"]})]
+                fresh += [([f], parts[f]) for f in files] if parts else [(files, adapter_result(report))]
     except WorkloadStuck:
         raise
     except BaseException:
@@ -1353,12 +1387,12 @@ def mutation(args) -> int:
         extra["excluded"] = unsupported
     if unchanged:
         extra["unchanged"] = unchanged
-    diagnostics = {"uncovered": uncovered, "unreached": unreached, "overrun_seconds": overrun}
+    diagnostics = {"uncovered": uncovered, "unreached": unreached, "overrun_seconds": overrun, **adapter_totals}
     if killed + len(survived) == 0 and uncovered:
         return finish("skipped", "no coverage data: every mutation site is uncovered", diagnostics=diagnostics, **extra)
     if killed + len(survived) + len(uncovered) == 0:
         return finish("skipped", "no mutation sites were reached", diagnostics=diagnostics, **extra)
-    data = {"killed": killed, "survived": survived, "uncovered": uncovered, "unreached": unreached, "overrun_seconds": overrun}
+    data = {"killed": killed, "survived": survived, "uncovered": uncovered, "unreached": unreached, "overrun_seconds": overrun, **adapter_totals}
     if exhausted:
         return finish("partial", "budget of %ds exceeded; %d site(s) not reached" % (budget, len(unreached)), data, **extra)
     return finish("ran", None, data, **extra)
