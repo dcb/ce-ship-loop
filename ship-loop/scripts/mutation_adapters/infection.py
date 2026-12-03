@@ -34,6 +34,7 @@ Python 3.9, standard library only.
 from __future__ import annotations
 
 import collections
+import hashlib
 import json
 import os
 import re
@@ -222,7 +223,15 @@ def command(repo, files, changed_lines, workers, budget_seconds, out_dir, test_c
 def _diff_words(diff: str) -> str:
     old = next((l[1:].strip() for l in diff.splitlines() if l.startswith("-") and not l.startswith("---")), "")
     new = next((l[1:].strip() for l in diff.splitlines() if l.startswith("+") and not l.startswith("+++")), "")
-    return ("%s -> %s" % (old, new))[:160] if old or new else ""
+    return _short("%s -> %s" % (old, new)) if old or new else ""
+
+
+def _short(text: str) -> str:
+    """Cut at 160 characters with a hash of the whole text, so two long mutants of one line keep two names (one
+    declared equivalent must never excuse another mutant)."""
+    if len(text) <= 160:
+        return text
+    return "%s ... #%s" % (text[:146], hashlib.sha1(text.encode("utf-8")).hexdigest()[:8])
 
 
 def _site(row: dict, repo: Path) -> dict:

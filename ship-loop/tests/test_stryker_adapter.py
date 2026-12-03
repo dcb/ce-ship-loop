@@ -13,6 +13,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from unittest import mock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -312,6 +313,61 @@ class ConfigTest(Repo):
         return self.config()["ignorePatterns"]
 
 
+class NamesAndTempTest(Repo):
+    """Two mutants never share a name; in place, Stryker's temporary folder is on the project's disk."""
+
+    def test_two_mutants_of_one_line_have_two_names_even_when_long_or_alike(self):
+        long_line = "export const f = (a, b) => " + " + ".join("a" for _ in range(80)) + ";\n"
+        source = long_line + "export const g = (a, b) => [a + b, a + b];\n"
+        (self.repo / "assets" / "a.ts").write_text(source, encoding="utf-8")
+        end = len(long_line) - 1
+        rows = [mutant(1, "Survived", "ArithmeticOperator", "x", 28, end), mutant(1, "Survived", "ArithmeticOperator", "y", 28, end),
+                mutant(2, "Survived", "ArithmeticOperator", "a - b", 29, 34), mutant(2, "Survived", "ArithmeticOperator", "a - b", 36, 41)]
+        (self.out / "stryker-report.json").write_text(json.dumps(report({"assets/a.ts": {"language": "typescript", "source": source, "mutants": rows}})), encoding="utf-8")
+        (self.out / "changed-lines.json").write_text(json.dumps({"assets/a.ts": [1, 2]}), encoding="utf-8")
+        names = [s["description"] for s in stryker.read_report(self.out, self.repo)["survived"]]
+        self.assertEqual(len(set(names)), 4, names)
+        self.assertTrue(all(len(n) < 200 for n in names), names)
+        self.assertRegex(names[0], r" \.\.\. #[0-9a-f]{8}$", "a cut name carries a hash of the whole text")
+
+    def config(self):
+        return json.loads((self.out / "stryker.config.json").read_text())
+
+    def other_disk(self, here):
+        real = os.stat
+        def stat(path, *a, **k):
+            result = real(path, *a, **k)
+            if Path(path) == here:
+                return os.stat_result((result.st_mode, result.st_ino, result.st_dev + 1) + tuple(result)[3:])
+            return result
+        return mock.patch.object(stryker.os, "stat", stat)
+
+    def test_in_place_with_the_output_on_another_disk_uses_the_projects_disk(self):
+        os.environ["STRYKER_IN_PLACE"] = "1"
+        self.assertEqual(stryker.temp_dir(self.repo, self.out, True), self.out / "tmp", "same disk: the output folder")
+        with self.other_disk(self.out):
+            self.assertEqual(stryker.temp_dir(self.repo, self.out, True), self.repo.resolve() / ".stryker-tmp")
+            self.assertEqual(stryker.temp_dir(self.repo, self.out, False), self.out / "tmp", "the sandbox never goes into the tree")
+            command = stryker.command(self.repo, ["assets/a.ts"], {"assets/a.ts": [1]}, 1, 60, self.out, None)
+        self.assertEqual(self.config()["tempDirName"], str(self.repo.resolve() / ".stryker-tmp"))
+        self.assertIn("--tree-tmp", command)
+
+    def test_the_wrapper_removes_the_tree_folder_it_made_and_keeps_one_the_project_had(self):
+        os.environ["STRYKER_IN_PLACE"] = "1"
+        tree_tmp = self.repo.resolve() / ".stryker-tmp"
+        executable(self.home / "node_modules" / ".bin" / "stryker", textwrap.dedent("""\
+            #!/bin/bash
+            %(py)s -c "import json, os, sys; c = json.load(open(sys.argv[-1])); os.makedirs(os.path.join(c['tempDirName'], 'sandbox-1'), exist_ok=True); open(c['jsonReporter']['fileName'], 'w').write('{}')" "${@: -1}"
+            """) % {"py": sys.executable})
+        with self.other_disk(self.out):
+            command = stryker.command(self.repo, ["assets/a.ts"], {"assets/a.ts": [1]}, 1, 60, self.out, None)
+        subprocess.run(command, stdout=subprocess.PIPE, universal_newlines=True, timeout=30, check=True)
+        self.assertFalse(tree_tmp.exists(), "made by this run: removed")
+        (tree_tmp / "theirs").mkdir(parents=True)
+        subprocess.run(command, stdout=subprocess.PIPE, universal_newlines=True, timeout=30, check=True)
+        self.assertTrue((tree_tmp / "theirs").is_dir(), "the project's own folder stays")
+
+
 class ReadReportTest(Repo):
     def write(self, files, changed=None):
         (self.out / "stryker-report.json").write_text(json.dumps(report(files)), encoding="utf-8")
@@ -333,8 +389,8 @@ class ReadReportTest(Repo):
         self.write({"assets/a.ts": {"language": "typescript", "source": SOURCE, "mutants": rows}}, {"assets/a.ts": [1, 2, 3]})
         self.assertEqual(stryker.read_report(self.out, self.repo), {
             "killed": 2,
-            "survived": [{"file": "assets/a.ts", "line": 2, "description": "EqualityOperator: a > b -> >="}],
-            "uncovered": [{"file": "assets/a.ts", "line": 3, "description": "StringLiteral: 'x' -> \"\""}],
+            "survived": [{"file": "assets/a.ts", "line": 2, "description": "EqualityOperator col 30: a > b -> >="}],
+            "uncovered": [{"file": "assets/a.ts", "line": 3, "description": "StringLiteral col 21: 'x' -> \"\""}],
             "excluded": 2, "skipped": 1, "unfinished": 1,
         })
 
@@ -344,7 +400,7 @@ class ReadReportTest(Repo):
         row["location"] = {"start": {"line": 2, "column": 3}, "end": {"line": 3, "column": 7}}
         self.write({"assets/a.ts": {"source": source, "mutants": [row]}})
         site = stryker.read_report(self.out, self.repo)["survived"][0]
-        self.assertEqual(site, {"file": "assets/a.ts", "line": 2, "description": "BlockStatement: return a + 1; -> {}"})
+        self.assertEqual(site, {"file": "assets/a.ts", "line": 2, "description": "BlockStatement col 3: return a + 1; -> {}"})
 
     def test_without_changed_lines_every_mutant_counts_and_absolute_paths_become_relative(self):
         self.write({"/repo/assets/a.ts": {"source": SOURCE, "mutants": [mutant(4, "Survived"), mutant(1, "Killed")]}})
@@ -359,7 +415,7 @@ class ReadReportTest(Repo):
         row["location"] = {"start": {"line": 2, "column": 7}, "end": {"line": 3, "column": 8}}
         self.write({"assets/a.ts": {"source": source, "mutants": [row]}}, {"assets/a.ts": [2]})
         found = stryker.read_report(self.out, self.repo)
-        self.assertEqual([(s["line"], s["description"]) for s in found["survived"]], [(2, "ConditionalExpression: a && b -> false")])
+        self.assertEqual([(s["line"], s["description"]) for s in found["survived"]], [(2, "ConditionalExpression col 7: a && b -> false")])
 
     def test_a_mutant_that_starts_on_an_unchanged_line_is_dropped(self):
         row = mutant(3, "Survived")
@@ -394,8 +450,8 @@ class ReadReportTest(Repo):
         found = stryker.read_report(self.out, self.repo)
         self.assertEqual(found["skipped"], 1)
         self.assertEqual([(s["line"], s["description"]) for s in found["survived"]], [
-            (2, "EqualityOperator: a > b -> >= (ignored: Ignored by comment)"),
-            (3, "StringLiteral: 'x' -> \"\" (ignored: no reason given)")])
+            (2, "EqualityOperator col 30: a > b -> >= (ignored: Ignored by comment)"),
+            (3, "StringLiteral col 21: 'x' -> \"\" (ignored: no reason given)")])
 
     def test_no_report_is_an_error_that_says_why(self):
         with self.assertRaisesRegex(ValueError, "wrote no JSON report$"):

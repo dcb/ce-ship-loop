@@ -134,6 +134,17 @@ class MutationTests(QualityHarness):
         )
         self.assertEqual(word, "QUALITY_CLEAR", body)
 
+    def test_an_equivalent_cannot_excuse_a_name_two_survivors_share(self):
+        self.rigor("critical")
+        word, body, _, _ = self.quality(
+            [mutation(killed=5, survived=[(4, "> -> >="), (4, "> -> >=")])],
+            equivalents=[{"site": "pkg/foo.go:4 > -> >=", "reason": "the boundary value is unreachable"}],
+        )
+        self.assertEqual(word, "QUALITY_FINDINGS", body)
+        titles = [f["title"] for f in body["blocking"]]
+        self.assertTrue(any("2 surviving mutants share" in t for t in titles), titles)
+        self.assertEqual(sum("Surviving mutant" in t for t in titles), 2, titles)
+
     def test_normal_rigor_gates_on_the_kill_rate(self):
         self.rigor("normal")
         word, body, _, _ = self.quality([mutation(killed=19, survived=[(4, "> -> >=")])])

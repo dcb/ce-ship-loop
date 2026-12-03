@@ -109,7 +109,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 TOOLS_SUFFIX = ".ship-loop-tools"
-ARTIFACT_NAMES = (".metrics", "target", "coverage", ".coverage", "__pycache__", ".pytest_cache")
+ARTIFACT_NAMES = (".metrics", "target", "coverage", ".coverage", "__pycache__", ".pytest_cache", ".stryker-tmp")
 STRYKER_SETUP = re.compile(r"^stryker-setup-\d+\.js$")  # written into the tree by Stryker's vitest runner, removed only when it ends well
 NEVER_WALK = {".git", "node_modules", ".venv", "venv"}
 STOP_DEADLINE_SECONDS = 20

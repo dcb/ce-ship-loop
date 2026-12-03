@@ -35,6 +35,7 @@ import subprocess
 import sys
 import time
 from datetime import datetime, timezone
+from collections import Counter
 from pathlib import Path
 
 ZERO_HASH = "0" * 64
@@ -5208,7 +5209,11 @@ def _judge_mutation(leg, rigor: str, threshold: int, declared: dict):
     live, equivalent = [], []
     for s in survivors:
         s["site"] = _norm_site("%s:%d %s" % (s["file"], s["line"], s["description"]))
-        (equivalent if s["site"] in declared else live).append(s)
+    names = Counter(s["site"] for s in survivors)
+    for s in survivors:
+        # a declared equivalent names one mutant: a name two survivors share cannot tell which, so it excuses neither
+        (equivalent if s["site"] in declared and names[s["site"]] == 1 else live).append(s)
+    shared = sorted(site for site, n in names.items() if n > 1 and site in declared)
     effective = reached - len(equivalent)
     rate = round(100.0 * killed / effective, 1) if effective else 100.0
     summary = {
@@ -5217,6 +5222,11 @@ def _judge_mutation(leg, rigor: str, threshold: int, declared: dict):
         "kill_rate": rate, "unreached": list(unreached), "overrun_seconds": data.get("overrun_seconds"),
     }
     findings = []
+    for site in shared:
+        findings.append(_finding(
+            "high", "Equivalent declared for a site %d surviving mutants share: %s. It cannot say which one is equivalent, "
+            "so it excuses none; the mutation adapter must name each mutant apart" % (names[site], site),
+            site.split(":", 1)[0], key="mutant name shared: " + site))
     if rigor == "critical":
         for s in live:
             findings.append(_finding(

@@ -198,6 +198,15 @@ class ReadReportTest(Repo):
         with self.assertRaisesRegex(ValueError, "no JSON log: the service does not answer"):
             infection.read_report(self.out, self.repo)
 
+    def test_two_long_mutants_of_one_line_keep_two_names(self):
+        line = "$total = " + " + ".join("$a" for _ in range(80)) + ";"
+        one = infection._diff_words("--- a\n+++ b\n-" + line + "\n+" + line.replace("+", "-", 1) + "\n")
+        two = infection._diff_words("--- a\n+++ b\n-" + line + "\n+" + line[::-1].replace("+", "-", 1)[::-1] + "\n")
+        self.assertNotEqual(one, two)
+        self.assertLessEqual(len(one), 160)
+        self.assertRegex(one, r" \.\.\. #[0-9a-f]{8}$")
+        self.assertEqual(infection._diff_words("--- a\n+++ b\n-$a > $b\n+$a >= $b\n"), "$a > $b -> $a >= $b", "short text unchanged")
+
     def test_language_and_tests(self):
         self.assertEqual(infection.language_of("src/A.php"), "php")
         self.assertIsNone(infection.language_of("vendor/x/A.php"))

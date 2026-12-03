@@ -36,7 +36,7 @@ What a run is:
   range, so a mutant that starts on a changed line and ends below it needs the range to run on; read_report keeps only
   the mutants that start on a changed line), with the glob characters of the path escaped (the patterns are minimatch
   globs), concurrency = the workers the runner gives, the JSON reporter writing into the
-  output folder, the sandbox (a copy of the project in the output folder's tmp/; the vitest config is then named relative
+  output folder (in place with the output folder on another disk: .stryker-tmp in the project, see temp_dir), the sandbox (a copy of the project in the output folder's tmp/; the vitest config is then named relative
   to the project, so that it is the copy's config and the copy's files that are tested) or, with STRYKER_IN_PLACE=1,
   inPlace (no copy of the tree; Stryker keeps a backup in the output folder and puts the files back, the runner's own
   restore covers a killed run), no type-check edits of the source, the project's tsconfig untouched.
@@ -52,7 +52,8 @@ What a run is:
   uncovered; CompileError and RuntimeError = excluded (counted); Ignored by Stryker's static-mutant rule = skipped
   (counted); Ignored for any other reason (a `// Stryker disable` comment, say) = survived, the reason in the site's
   description: equivalents go through the equivalents file, not a comment. Unfinished (counted). Only mutants that start on
-  a changed line count. A site's description is "<mutator>: <original> -> <replacement>". When Stryker writes no report,
+  a changed line count. A site's description is "<mutator> col <column>: <original> -> <replacement>", the text cut at
+  160 characters with a hash of the whole, so two mutants of one line never share a name. When Stryker writes no report,
   the reason keeps its first error line and every line that names a failure.
 
 The runner's test command is not used: the vitest runner runs the project's tests itself.
@@ -62,9 +63,11 @@ Python 3.9, standard library only.
 from __future__ import annotations
 
 import collections
+import hashlib
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -91,6 +94,8 @@ END_OF_FILE = 1000000000
 IGNORED_FOLDERS = ("/.run", "/target", "/.metrics", "/coverage")  # a leading slash anchors the rule to the root (project-reader.js matches "/"+entryPath)
 STATIC_REASON = 'Static mutant (and "ignoreStatic" was enabled)'
 SETUP_FILE = re.compile(r"^stryker-setup-\d+\.js$")
+TREE_TMP = ".stryker-tmp"  # in place with the output folder on another disk: Stryker renames its backups, which fails across disks (EXDEV)
+WORDS_MAX = 160
 FOUND_LINE = re.compile(r"Found (\d+) of \d+ file\(s\) to be mutated")
 GLOB_CHARS = re.compile(r"([\[({*?])")
 KILLED = ("Killed", "Timeout")
@@ -178,6 +183,24 @@ def in_place(repo: Path) -> bool:
     raise ValueError("STRYKER_IN_PLACE=%s: use 1 (mutate the project's files, for a private copy only) or 0" % value)
 
 
+def temp_dir(repo: Path, out_dir: Path, here: bool) -> Path:
+    """Stryker's temporary folder: the run's output folder, unless the run is in place and that folder is on another
+    disk than the project. In place, Stryker moves the original files into it with rename(), which fails across disks
+    (EXDEV), so it is then .stryker-tmp in the project (a private copy: in place is only for one). The sandbox stays in
+    the output folder: a sandbox inside a shared tree is mutated code other agents' tools could read."""
+    if here and os.stat(str(out_dir)).st_dev != os.stat(str(repo)).st_dev:
+        return Path(repo).resolve() / TREE_TMP
+    return Path(out_dir) / "tmp"
+
+
+def short_words(text: str) -> str:
+    """The site text, cut when long, with a hash of the whole text so two long mutants of one line keep two names
+    (one declared equivalent must never excuse another mutant)."""
+    if len(text) <= WORDS_MAX:
+        return text
+    return "%s ... #%s" % (text[:WORDS_MAX - 14], hashlib.sha1(text.encode("utf-8")).hexdigest()[:8])
+
+
 def glob_escaped(path: str) -> str:
     """The path as a pattern for Stryker's FileMatcher that matches only itself. FileMatcher runs the pattern through
     normalizeFileName, which turns every backslash into '/', so a backslash escape breaks: a character class escapes
@@ -210,7 +233,7 @@ def run_config(repo: Path, files: list, changed_lines: dict, workers: int, budge
         "disableTypeChecks": False,
         "reporters": ["json", "progress-append-only"],
         "jsonReporter": {"fileName": str(Path(out_dir) / REPORT)},
-        "tempDirName": str(Path(out_dir) / "tmp"),
+        "tempDirName": str(temp_dir(repo, out_dir, here)),
         "incremental": False,
         "ignorePatterns": list(IGNORED_FOLDERS),
         "timeoutMS": int(setting(repo, "STRYKER_TIMEOUT_MS") or 10000),
@@ -228,8 +251,10 @@ def command(repo, files, changed_lines, workers, budget_seconds, out_dir, test_c
     config.write_text(json.dumps(run_config(repo, list(files), changed_lines, workers, budget_seconds, out_dir), indent=2), encoding="utf-8")
     margin = max(10, int(budget_seconds * 0.05))
     argv = [str(home(repo) / BIN), "run", "--logLevel", "info", str(config)]
+    tmp = temp_dir(repo, out_dir, in_place(repo))
+    tree_tmp = ["--tree-tmp", str(tmp)] if tmp.name == TREE_TMP else []
     return [sys.executable, str(Path(__file__).resolve()), "--deadline", str(max(1, int(budget_seconds) - margin)),
-            "--margin", str(margin), "--abort", str(out_dir / ABORT), "--"] + argv
+            "--margin", str(margin), "--abort", str(out_dir / ABORT)] + tree_tmp + ["--"] + argv
 
 
 def _original(source: str, loc: dict) -> str:
@@ -244,7 +269,9 @@ def _original(source: str, loc: dict) -> str:
 
 def _site(path: str, mutant: dict, source: str, note: str = "") -> dict:
     words = "%s -> %s" % (_original(source, mutant["location"]), re.sub(r"\s+", " ", str(mutant.get("replacement", ""))).strip())
-    return {"file": path, "line": int(mutant["location"]["start"]["line"]), "description": "%s: %s%s" % (mutant["mutatorName"], words[:160], note)}
+    start = mutant["location"]["start"]
+    return {"file": path, "line": int(start["line"]),
+            "description": "%s col %d: %s%s" % (mutant["mutatorName"], int(start["column"]), short_words(words), note)}
 
 
 def _found(out_dir: Path):
@@ -340,7 +367,8 @@ def _main(argv: list) -> int:
     """Runs Stryker under a deadline: SIGINT at the deadline (it puts the files back), then the margin. Its output is
     passed on; when it writes no report, why goes to the abort file, which read_report quotes. A run that has no report
     by the deadline outlives its budget (as infection.py does), so that quality-run stops it and reads the run as
-    partial. The stryker-setup-<n>.js files the vitest runner writes into the working folder are removed at the end."""
+    partial. The stryker-setup-<n>.js files the vitest runner writes into the working folder are removed at the end, and
+    so is the in-tree temporary folder (--tree-tmp) when this run made it."""
     at = argv.index("--")
     opts = dict(zip(argv[:at:2], argv[1:at:2]))
     cmd = argv[at + 1:]
@@ -348,10 +376,14 @@ def _main(argv: list) -> int:
     out_dir = os.path.dirname(opts["--abort"])
     report = os.path.join(out_dir, REPORT)
     already = _setup_files(os.getcwd())
+    tree_tmp = opts.get("--tree-tmp")
+    ours = tree_tmp is not None and not os.path.exists(tree_tmp)  # a .stryker-tmp the project had stays
     try:
         return _run(cmd, opts, deadline, margin, out_dir, report, already)
     finally:
         _remove_setup_files(already)
+        if ours:
+            shutil.rmtree(tree_tmp, ignore_errors=True)
 
 
 def _remove_setup_files(already: set) -> None:
