@@ -300,6 +300,24 @@ class EquipGateTests(QualityHarness):
         self.assertEqual(self.equip()[0], "EQUIP_OK")
         self.assertEqual(self.quality([skipped("crap")])[0], "QUALITY_SKIPPED")
 
+    def test_a_mutation_leg_skipped_for_missing_tooling_blocks(self):
+        # Units measured before an adapter existed recorded "unsupported language"
+        # and were accepted as skipped: unmutated code would have committed.
+        self.rigor("normal")
+        self.equip()
+        gap = skipped("mutation", "unsupported language: .php; a mutation adapter for it can be added")
+        word, body, rc, err = self.quality([gap, skipped("crap")])
+        self.assertEqual(word, "QUALITY_FINDINGS", (body, err))
+        self.assertIn("mutation did not run", json.dumps(body))
+        self.conf("MUTATION_GAP_REASON=this project's PHP cannot be mutated yet\n")
+        self.assertEqual(self.quality([gap, skipped("crap")])[0], "QUALITY_SKIPPED")
+
+    def test_a_trivial_unit_may_skip_mutation_for_missing_tooling(self):
+        self.rigor("trivial")
+        self.equip()
+        gap = skipped("mutation", "mutator is not installed at /x; run the tools sync")
+        self.assertEqual(self.quality([gap, skipped("crap")])[0], "QUALITY_SKIPPED")
+
     def test_the_units_own_files_are_judged_too(self):
         # Same settings digest as at the equip-check, but for this unit's files the
         # legs would run the whole suite (another language, another package).

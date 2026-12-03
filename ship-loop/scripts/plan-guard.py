@@ -5306,6 +5306,31 @@ def _judge_crap(leg, threshold: int, fix_max: int):
     return leg["status"], leg.get("reason"), findings, {"functions": len(functions), "breaches": breaches, "threshold": threshold}
 
 
+# A mutation leg skipped for one of these reasons did not measure the code: the
+# tooling was missing, not the need. Units measured before an adapter existed
+# recorded "unsupported language" and were accepted as skipped.
+MUTATION_GAP_RE = re.compile(
+    r"unsupported language|adapter cannot run|is not installed|coverage tooling missing", re.I)
+MUTATION_GAP_KEY = "MUTATION_GAP_REASON"
+
+
+def mutation_gap(kind, status, reason, rigor, repo: Path):
+    """A blocking finding for a mutation leg skipped for missing tooling, unless the
+    unit is trivial or the project states MUTATION_GAP_REASON; else None."""
+    if kind != "mutation" or status != "skipped" or (rigor or {}).get("level") == "trivial":
+        return None
+    if not MUTATION_GAP_RE.search(reason or ""):
+        return None
+    if (read_repo_config(repo).get(MUTATION_GAP_KEY) or "").strip():
+        return None
+    return _finding(
+        "high",
+        "mutation did not run (%s): the changed code is not mutation-tested. Install the tool or add a "
+        "mutation adapter for the language, then measure again; or, if this project cannot be "
+        "mutation-tested, state why as %s in %s" % (reason, MUTATION_GAP_KEY, CONFIG_REL),
+        key="mutation gap: " + (reason or ""))
+
+
 def quality_limits(repo: Path) -> dict:
     """Every quality bar, read together so a bad spelling anywhere refuses first."""
     return {
@@ -5356,6 +5381,9 @@ def apply_quality(man, unit: str, state, sha, doc):
                 leg, limits[CRAP_KEY], limits[CRAP_FIX_KEY])
         if status == "skipped" and leg["status"] != "skipped":
             findings = []
+        gap = mutation_gap(kind, status, reason, rigor, repo)
+        if gap:
+            findings = [gap]
         judged.append((kind, status, reason, findings, summary))
 
     cap = limits[QUALITY_ROUNDS_KEY]

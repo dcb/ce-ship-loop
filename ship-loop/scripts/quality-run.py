@@ -798,6 +798,10 @@ def commands(args) -> int:
     legs = [describe(plans[0], per_file=True), describe(plans[1], per_file=False)]
     effective = {p["leg"]: sorted({g["template"] or "" for g in p["groups"]}) for p in plans}
     effective.update(affinity=conf_setting(conf, "CPU_AFFINITY"), budget=conf_setting(conf, "CPU_BUDGET"))
+    # The adapters are part of what a leg runs: one added or changed means earlier
+    # measurements (e.g. "unsupported language") no longer describe today's tooling.
+    effective["adapters"] = sorted(
+        (a.NAME, hashlib.sha256(Path(a.__file__).read_bytes()).hexdigest()) for a in mutation_adapters())
     digest = hashlib.sha256(json.dumps(effective, sort_keys=True).encode("utf-8")).hexdigest()
     return emit("COMMANDS", {"legs": legs, "settings_digest": digest})
 

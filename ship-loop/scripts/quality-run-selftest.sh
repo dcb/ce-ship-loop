@@ -1444,6 +1444,11 @@ FIRST_DIGEST="$(jget '["settings_digest"]')"
 [ "${#FIRST_DIGEST}" = 64 ] || fail "settings_digest is a sha256 hex: $LAST_OUT"
 expect COMMANDS 0 -- run_commands --sample src/a.ts --sample src/b.ts
 [ "$(jget '["settings_digest"]')" = "$FIRST_DIGEST" ] || fail "the digest of unchanged settings must not move"
+# an added mutation adapter is new tooling: earlier measurements no longer describe it
+ADD_ADAPTER="$WORK/digest-adapters"; mkdir -p "$ADD_ADAPTER"
+printf 'NAME = "digest-probe"\ndef language_of(path):\n    return None\n' >"$ADD_ADAPTER/probe.py"
+QUALITY_RUN_MUTATION_ADAPTERS="$ADD_ADAPTER" expect COMMANDS 0 -- run_commands --sample src/a.ts --sample src/b.ts
+[ "$(jget '["settings_digest"]')" != "$FIRST_DIGEST" ] || fail "an added mutation adapter must change the settings digest"
 # no --sample: the unit's changed source files are the samples, test files not among them
 expect COMMANDS 0 -- run_commands --unit U1
 cmd_is 0 command "npx vitest related --run src/a.ts"

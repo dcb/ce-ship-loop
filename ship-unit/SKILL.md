@@ -758,7 +758,7 @@ those has a CRAP leg. A language the `mutator` tool does not read gets its mutat
 from an adapter module in `ship-loop/scripts/mutation_adapters/`, one per mutation tool,
 with the contract in `quality-run.py`. When a project's language has none, the driver
 writes one (`ship-loop/references/run-tooling.md` section 2). A leg skipped as
-"unsupported language" is a gap to close, not a result. CoffeeScript is compared by exact token
+"unsupported language" is a gap to close, not a result. `quality` records it as a blocking finding, and so is a leg skipped because its adapter cannot run, its tool is missing, or its coverage tooling is missing. A trivial unit is exempt, and so is a project that states `MUTATION_GAP_REASON` in `.plan-guard.conf`. CoffeeScript is compared by exact token
 sequence only. Further duplication tools are modules in `ship-loop/scripts/dry_adapters/`.
 
 **Every code-changing pass happens before Step 6.** `verdict` fingerprints the declared
