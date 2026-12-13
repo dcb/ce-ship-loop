@@ -13,6 +13,37 @@ description: |-
   context, and provably matched to its spec rather than to a paraphrase.
 ---
 
+## Codex and Antigravity execution
+
+Read this section before applying the Claude Code examples below. Load sibling
+skills from the same installation and Compound Engineering references from the
+active Compound Engineering plugin's skills directory. Run the same controller commands and
+record the same artifacts, including results, findings and conformance.
+
+- Probe for an authorized spawn tool, shell and git hook. With native
+  `collaboration.spawn_agent`, tier A uses `fork_turns: "none"` and a self-contained
+  message naming the repository, role, files and packet. Keep the shared checkout
+  and file claims. Wait for the final report with the collaboration tools and
+  validate it against the actual tree. For a repair that calls for the same
+  worker, use `collaboration.followup_task`; every fresh review gets a new agent.
+  If spawning is unavailable or disallowed, use tier B when the shell is available.
+- Native Codex workers inherit the driver's model and effort. Skip the Claude
+  `ship-models.py` commands and model flags. Report the actual model relationship
+  in the accounting. If a distinct model is required for alternate review or a
+  takeover, use the harness's supported delegation tool only when authorized
+  with a specific model. If that model is unavailable, report the unit blocked
+  at that step and continue any units it does not gate.
+- In Antigravity, use `invoke_subagent` with the inherited workspace for tier A
+  and include the role, repository, packet and file claims in the prompt. Use
+  a fresh invocation for each independent review and `send_message` to reawaken
+  the builder for a repair. Use the actual model tiers exposed by Antigravity.
+  Apply the same tier B fallback and escalation rules above when required
+  capabilities are unavailable.
+- Use the harness's progress tool and shell calls for the controller.
+  Resolve quality tools from the installed skills directory's sibling
+  `skills.ship-loop-tools`, or from `QUALITY_TOOLS_DIR` when configured.
+
+
 # No stubs, no shortcuts, no future-pass deferrals
 
 **Read this section in full before writing any code.** The packet is the contract.
@@ -379,7 +410,7 @@ correction (bad identifier, capacity) means the dispatch was rejected, not the w
 abandoned: run that unit inline under the same packet, per CE's rejected-dispatch
 classification, and say so in the result and the accounting.
 
-**Compound Engineering is the `compound-engineering` Claude Code plugin.** A path this skill cites as `ce-work/references/<file>` (or `ce-plan/…`, `ce-debug/…`) is that file under `<installPath>/skills/`, where `<installPath>` is recorded for `compound-engineering@compound-engineering-plugin` in `~/.claude/plugins/installed_plugins.json`. `plan-guard.py` finds it there on its own.
+**Compound Engineering references** are under the active plugin’s `skills/` directory, for example `ce-work/references/<file>`. The controller discovers the plugin in Codex’s cache, Claude Code’s installed-plugin manifest or Antigravity’s global plugins. Use `SKILL_ROOT` to point the controller at a separate synced CE tree.
 
 **Worker discipline is `ce-work`'s, not ours.** Read
 `ce-work/references/execution-strategy.md` at this step and apply it as written: the
@@ -756,9 +787,8 @@ findings, and every applicable leg — mutation unless `trivial`, dry, crap — 
 recorded round (ran, partial, or skipped with a reason). With it off, this skill is the
 gate.
 
-The legs need `mutator`, `dryer` and `crapper` in the tools venv at
-`~/.claude/skills.ship-loop-tools`, which `quality-run.py` finds on its own as a
-sibling of the skills root (`QUALITY_TOOLS_DIR` points elsewhere, for a checkout of the
+The legs need `mutator`, `dryer` and `crapper` in the tools venv, which
+`quality-run.py` finds in `skills.ship-loop-tools` beside the skills root (`QUALITY_TOOLS_DIR` points elsewhere, for a checkout of the
 skill outside the skills folder); that venv needs Python 3.11+. The scripts themselves run
 under plain `python3`. PHP, JavaScript and CoffeeScript get the dry leg from `jscpd`, which
 `ship-loop/tools/scripts/jscpd-sync.py` installs beside that venv; only JavaScript of

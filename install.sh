@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install the ship-loop skills for Claude Code, with what they need.
+# Install the ship-loop skills for Claude Code or Codex, with what they need.
 #
 #   curl -fsSL https://raw.githubusercontent.com/dcb/ce-ship-loop/main/install.sh | bash
 #
@@ -8,21 +8,20 @@
 #      installed with Homebrew when it is there; otherwise the package manager's
 #      command is shown and, when there is a terminal to ask on, run with sudo
 #      only after you say yes;
-#   2. the skills ship-loop, ship-unit, ship-models and root-fix, into your skills
-#      folder. A folder of the same name already there is moved to
-#      <skills folder>.bak/<name>-<time>, never overwritten;
-#   3. the compound-engineering Claude Code plugin (ce-plan, ce-work, ce-compound),
-#      through the `claude` command, when it is missing or disabled;
+#   2. load the ship skills from a checkout or archive;
+#   3. install Compound Engineering and the ship skills per harness. Existing skills
+#      are moved to <skills folder>.bak/<name>-<time>;
 #   4. the quality tools: mutator, crapper and dryer (github.com/unclebob) and
 #      jscpd, at pinned commits whose digests are checked before anything is
 #      unpacked. They need Python 3.11+; without it they are skipped, with the reason.
 #
 # Options:
+#   --claude, --codex, --antigravity   select one harness instead of autodetecting
 #   --no-tools      skip step 4
-#   --no-plugin     skip step 3
+#   --no-plugin     skip Compound Engineering installation
 #   --yes           install missing system packages without asking (sudo where needed)
 #   --ref REF       a branch, tag or commit of the repository (default: main)
-#   --dir DIR       the skills folder (default: $CLAUDE_SKILLS_DIR, else ~/.claude/skills)
+#   --dir DIR       override the selected harness's skills folder
 #   -h, --help      a short summary
 #
 # SHIP_LOOP_TARBALL=<file> installs from a local archive instead of downloading (for tests).
@@ -32,15 +31,17 @@ REPO="dcb/ce-ship-loop"
 SKILLS=(ship-loop ship-unit ship-models root-fix)
 CE_MARKETPLACE="EveryInc/compound-engineering-plugin"
 CE_PLUGIN="compound-engineering@compound-engineering-plugin"
-ref="main"
-dir="${CLAUDE_SKILLS_DIR:-$HOME/.claude/skills}"
+ref=""
+harness=""
+dir=""
 tools=1 plugin=1 yes=0
 
 usage() {
   cat <<'EOF'
-install.sh [--no-tools] [--no-plugin] [--yes] [--ref REF] [--dir DIR]
-Installs the ship-loop skills into ~/.claude/skills (existing ones are moved to
-~/.claude/skills.bak/<name>-<time>), the compound-engineering plugin if missing,
+install.sh [--claude | --codex | --antigravity] [--no-tools] [--no-plugin] [--yes] [--ref REF] [--dir DIR]
+Installs for every detected Claude Code, Codex and Antigravity installation.
+Use a harness flag to select just one. --dir overrides a single destination.
+Existing skills are backed up. Installs the Compound Engineering plugin
 and the quality tools (mutator, crapper, dryer, jscpd; need Python 3.11+).
 Missing system commands (git, jq, flock, python3, bash 4+) are installed with
 Homebrew, or with sudo after you say yes (--yes: without asking).
@@ -52,6 +53,9 @@ die() { printf 'ship-loop: %s\n' "$*" >&2; exit 1; }
 
 while [ $# -gt 0 ]; do
   case "$1" in
+    --claude|--codex|--antigravity)
+      [ -z "$harness" ] || die "choose one harness flag, or omit it to autodetect"
+      harness="${1#--}"; shift ;;
     --no-tools) tools=0; shift ;;
     --no-plugin) plugin=0; shift ;;
     --yes|-y) yes=1; shift ;;
@@ -61,7 +65,22 @@ while [ $# -gt 0 ]; do
     *) die "unknown option '$1' (try --help)" ;;
   esac
 done
-dir="${dir%/}"
+targets=()
+if [ -n "$harness" ]; then
+  targets=("$harness")
+elif [ -n "$dir" ]; then
+  # Preserve the original single-directory Claude installer behavior.
+  targets=(claude)
+else
+  if command -v claude >/dev/null; then targets+=(claude); fi
+  if command -v codex >/dev/null; then targets+=(codex); fi
+  if command -v agy >/dev/null || command -v antigravity >/dev/null; then
+    targets+=(antigravity)
+  fi
+fi
+[ "${#targets[@]}" -gt 0 ] || die "no supported harness detected; select one with a harness flag"
+custom_dir="$dir"
+
 for cmd in tar mkdir mv cp; do command -v "$cmd" >/dev/null || die "$cmd is required"; done
 
 # ------------------------------------------------------------ 1. system commands
@@ -142,83 +161,142 @@ if [ ${#missing[@]} -gt 0 ]; then
 fi
 command -v curl >/dev/null || command -v wget >/dev/null || die "curl or wget is required to download"
 
-# ------------------------------------------------------------ 2. the skills
+# ------------------------------------------------------------ 2. load the skills
 work="$(mktemp -d)"
 stage=""
 trap 'rm -rf "$work" ${stage:+"$stage"}' EXIT
 
-if [ -n "${SHIP_LOOP_TARBALL:-}" ]; then
-  cp "$SHIP_LOOP_TARBALL" "$work/src.tar.gz"
+source_dir=""
+if [ -n "${BASH_SOURCE[0]:-}" ]; then
+  source_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+fi
+if [ -z "${SHIP_LOOP_TARBALL:-}" ] && [ -z "$ref" ] && [ -n "$source_dir" ] && [ -f "$source_dir/ship-loop/SKILL.md" ]; then
+  src="$source_dir"
 else
-  url="https://codeload.github.com/$REPO/tar.gz/$ref"
-  say "downloading $REPO at $ref"
-  if command -v curl >/dev/null; then
-    curl -fsSL "$url" -o "$work/src.tar.gz" || die "download failed: $url"
+  src="$work/src"
+  if [ -n "${SHIP_LOOP_TARBALL:-}" ]; then
+    cp "$SHIP_LOOP_TARBALL" "$work/src.tar.gz"
   else
-    wget -qO "$work/src.tar.gz" "$url" || die "download failed: $url"
+    ref="${ref:-main}"
+    url="https://codeload.github.com/$REPO/tar.gz/$ref"
+    say "downloading $REPO at $ref"
+    if command -v curl >/dev/null; then
+      curl -fsSL "$url" -o "$work/src.tar.gz" || die "download failed: $url"
+    else
+      wget -qO "$work/src.tar.gz" "$url" || die "download failed: $url"
+    fi
   fi
+  mkdir -p "$src"
+  tar -xzf "$work/src.tar.gz" -C "$src" --strip-components=1 || die "the archive could not be unpacked"
 fi
-mkdir -p "$work/src"
-tar -xzf "$work/src.tar.gz" -C "$work/src" --strip-components=1 || die "the archive could not be unpacked"
 for s in "${SKILLS[@]}"; do
-  [ -f "$work/src/$s/SKILL.md" ] || die "the archive has no $s/SKILL.md; is --ref right?"
+  [ -f "$src/$s/SKILL.md" ] || die "the archive has no $s/SKILL.md; is --ref right?"
 done
 
-mkdir -p "$dir"
-stamp="$(date +%Y%m%d-%H%M%S)"
-# Copied next to the skills folder first (same filesystem), then each skill is
-# swapped in by a rename: an interrupted install never leaves one half-copied or missing.
-stage="$dir.ship-loop-new-$stamp"
-mkdir -p "$stage"
-for s in "${SKILLS[@]}"; do cp -R "$work/src/$s" "$stage/$s"; done
-chmod +x "$stage"/ship-loop/tools/bin/* "$stage"/ship-loop/scripts/*.sh "$stage"/ship-loop/scripts/*.py \
-  "$stage"/ship-loop/tests/*.sh "$stage"/ship-loop/tools/scripts/* "$stage"/ship-models/scripts/* 2>/dev/null || true
-kept=()
-for s in "${SKILLS[@]}"; do
-  if [ -e "$dir/$s" ]; then
-    mkdir -p "$dir.bak"
-    mv "$dir/$s" "$dir.bak/$s-$stamp"
-    kept+=("$dir.bak/$s-$stamp")
+install_plugin() {
+  if [ "$plugin" = 1 ]; then
+    if [ "$harness" = codex ]; then
+      command -v codex >/dev/null || { warn "codex is required to install Compound Engineering"; return 1; }
+      if ! codex plugin marketplace list | awk '$1 == "compound-engineering-plugin" { found = 1 } END { exit !found }'; then
+        codex plugin marketplace add "https://github.com/$CE_MARKETPLACE.git" || return 1
+      fi
+      codex plugin add "$CE_PLUGIN"
+    elif [ "$harness" = antigravity ]; then
+      if command -v agy >/dev/null; then
+        state="$(agy plugin list --json | jq -r '
+          [.[] | select(.name == "compound-engineering")] |
+          if length == 0 then "missing" elif any(.enabled) then "enabled" else "disabled" end
+        ')" || return 1
+        case "$state" in
+          enabled) say "Compound Engineering is already installed for Antigravity" ;;
+          disabled) agy plugin enable compound-engineering ;;
+          missing) agy plugin install "https://github.com/$CE_MARKETPLACE" ;;
+        esac
+      elif [ ! -f "$HOME/.gemini/config/plugins/compound-engineering/skills/ce-work/SKILL.md" ]; then
+        warn "install Compound Engineering through Antigravity's plugin manager or the agy CLI"
+        return 1
+      fi
+    elif ! command -v claude >/dev/null; then
+      warn "the claude command is not on PATH, so the compound-engineering plugin was not checked. Install it from Claude Code:"
+      warn "  claude plugin marketplace add $CE_MARKETPLACE && claude plugin install $CE_PLUGIN --scope user"
+    else
+      state="$(claude plugin list --json 2>/dev/null | jq -r --arg id "$CE_PLUGIN" \
+        '[.[] | select(.id == $id)] | if length == 0 then "missing" elif any(.enabled) then "enabled" else "disabled" end' 2>/dev/null || echo unknown)"
+      case "$state" in
+        enabled) say "the compound-engineering plugin is already installed" ;;
+        disabled)
+          say "enabling the compound-engineering plugin"
+          claude plugin enable "$CE_PLUGIN" >/dev/null || warn "could not enable it; run: claude plugin enable $CE_PLUGIN" ;;
+        *)
+          say "installing the compound-engineering plugin ($CE_MARKETPLACE)"
+          if ! claude plugin marketplace list --json 2>/dev/null | jq -e '.[] | select(.name == "compound-engineering-plugin")' >/dev/null 2>&1; then
+            claude plugin marketplace add "$CE_MARKETPLACE" >/dev/null || warn "could not add the marketplace $CE_MARKETPLACE"
+          fi
+          claude plugin install "$CE_PLUGIN" --scope user >/dev/null \
+            || warn "could not install it; run: claude plugin marketplace add $CE_MARKETPLACE && claude plugin install $CE_PLUGIN --scope user" ;;
+      esac
+    fi
   fi
-  mv "$stage/$s" "$dir/$s"
+}
+
+# ------------------------------------------------------------ 3. install per harness
+for harness in "${targets[@]}"; do
+  case "$harness" in
+    claude) dir="${CLAUDE_SKILLS_DIR:-$HOME/.claude/skills}" ;;
+    codex) dir="${CODEX_HOME:-$HOME/.codex}/skills" ;;
+    antigravity)
+      dir="$HOME/.gemini/config/skills"
+      # Refresh the existing ship-tools bundle in place to avoid duplicate skill names.
+      if [ -f "$HOME/.gemini/config/plugins/ship-tools/skills/ship-loop/SKILL.md" ]; then
+        dir="$HOME/.gemini/config/plugins/ship-tools/skills"
+      fi
+      ;;
+  esac
+  dir="${custom_dir:-$dir}"
+  dir="${dir%/}"
+  [ -n "$dir" ] || die "the skills directory cannot be /"
+  say "installing for $harness"
+  if ! install_plugin; then
+    warn "Compound Engineering installation failed for $harness"
+    plugin_failed=1
+  fi
+
+  mkdir -p "$dir"
+  stamp="$(date +%Y%m%d-%H%M%S)-$$"
+  # Stage the files on the same filesystem so each new directory moves in whole.
+  stage="$dir.ship-loop-new-$stamp"
+  mkdir -p "$stage"
+  for s in "${SKILLS[@]}"; do cp -R "$src/$s" "$stage/$s"; done
+  find "$stage" -type d -name __pycache__ -prune -exec rm -rf {} +
+  chmod +x "$stage"/ship-loop/tools/bin/* "$stage"/ship-loop/scripts/*.sh "$stage"/ship-loop/scripts/*.py \
+    "$stage"/ship-loop/tests/*.sh "$stage"/ship-loop/tools/scripts/* "$stage"/ship-models/scripts/* 2>/dev/null || true
+  kept=()
+  for s in "${SKILLS[@]}"; do
+    if [ -e "$dir/$s" ] || [ -L "$dir/$s" ]; then
+      mkdir -p "$dir.bak"
+      mv "$dir/$s" "$dir.bak/$s-$stamp"
+      kept+=("$dir.bak/$s-$stamp")
+    fi
+    mv "$stage/$s" "$dir/$s"
+  done
+  rmdir "$stage"
+  stage=""
+  for k in ${kept[@]+"${kept[@]}"}; do say "kept your existing $(basename "${k%-"$stamp"}") as $k"; done
+  say "installed ${SKILLS[*]} into $dir"
+
+  # ------------------------------------------------------------ 4. the quality tools
+  if [ "$tools" = 1 ]; then
+    say "installing the quality tools (mutator, crapper, dryer) at their pinned commits"
+    SKILL_ROOT="$dir" bash "$dir/ship-loop/tools/scripts/tools-sync.sh" sync \
+      || warn "the quality tools did not install; retry with: SKILL_ROOT=\"$dir\" bash \"$dir/ship-loop/tools/scripts/tools-sync.sh\""
+    if python_ok; then
+      say "installing jscpd (duplication in PHP and JavaScript) at its pinned version"
+      SKILL_ROOT="$dir" python3 "$dir/ship-loop/tools/scripts/jscpd-sync.py" \
+        || warn "jscpd did not install; retry with: SKILL_ROOT=\"$dir\" python3 \"$dir/ship-loop/tools/scripts/jscpd-sync.py\""
+    fi
+  fi
+
 done
-for k in ${kept[@]+"${kept[@]}"}; do say "kept your existing $(basename "${k%-"$stamp"}") as $k"; done
-say "installed ${SKILLS[*]} into $dir"
 
-# ------------------------------------------------------------ 3. the compound-engineering plugin
-if [ "$plugin" = 1 ]; then
-  if ! command -v claude >/dev/null; then
-    warn "the claude command is not on PATH, so the compound-engineering plugin was not checked. Install it from Claude Code:"
-    warn "  claude plugin marketplace add $CE_MARKETPLACE && claude plugin install $CE_PLUGIN --scope user"
-  else
-    state="$(claude plugin list --json 2>/dev/null | jq -r --arg id "$CE_PLUGIN" \
-      '[.[] | select(.id == $id)] | if length == 0 then "missing" elif any(.enabled) then "enabled" else "disabled" end' 2>/dev/null || echo unknown)"
-    case "$state" in
-      enabled) say "the compound-engineering plugin is already installed" ;;
-      disabled)
-        say "enabling the compound-engineering plugin"
-        claude plugin enable "$CE_PLUGIN" >/dev/null || warn "could not enable it; run: claude plugin enable $CE_PLUGIN" ;;
-      *)
-        say "installing the compound-engineering plugin ($CE_MARKETPLACE)"
-        if ! claude plugin marketplace list --json 2>/dev/null | jq -e '.[] | select(.name == "compound-engineering-plugin")' >/dev/null 2>&1; then
-          claude plugin marketplace add "$CE_MARKETPLACE" >/dev/null || warn "could not add the marketplace $CE_MARKETPLACE"
-        fi
-        claude plugin install "$CE_PLUGIN" --scope user >/dev/null \
-          || warn "could not install it; run: claude plugin marketplace add $CE_MARKETPLACE && claude plugin install $CE_PLUGIN --scope user" ;;
-    esac
-  fi
-fi
-
-# ------------------------------------------------------------ 4. the quality tools
-if [ "$tools" = 1 ]; then
-  say "installing the quality tools (mutator, crapper, dryer) at their pinned commits"
-  SKILL_ROOT="$dir" bash "$dir/ship-loop/tools/scripts/tools-sync.sh" sync \
-    || warn "the quality tools did not install; retry with: SKILL_ROOT=\"$dir\" bash \"$dir/ship-loop/tools/scripts/tools-sync.sh\""
-  if python_ok; then
-    say "installing jscpd (duplication in PHP and JavaScript) at its pinned version"
-    SKILL_ROOT="$dir" python3 "$dir/ship-loop/tools/scripts/jscpd-sync.py" \
-      || warn "jscpd did not install; retry with: SKILL_ROOT=\"$dir\" python3 \"$dir/ship-loop/tools/scripts/jscpd-sync.py\""
-  fi
-fi
-
-say "done. Restart Claude Code, then run /ship-loop on a plan"
+say 'done. Start a new session and invoke /ship-loop (Claude Code or Antigravity) or $ship-loop (Codex)'
+exit "${plugin_failed:-0}"

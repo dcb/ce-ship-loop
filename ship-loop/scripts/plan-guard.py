@@ -253,13 +253,25 @@ def claude_plugin_ce_roots() -> list:
     return roots
 
 
+def codex_plugin_ce_roots() -> list:
+    """Find Compound Engineering skills in Codex's local plugin cache."""
+    home = Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser()
+    cache = home / "plugins/cache/compound-engineering-plugin/compound-engineering"
+    versions = sorted(
+        cache.glob("[0-9]*"),
+        key=lambda path: tuple(int(part) for part in path.name.split("."))
+        if all(part.isdecimal() for part in path.name.split(".")) else (),
+        reverse=True,
+    )
+    return [version / "skills" for version in versions]
+
+
 def ce_roots():
     """Where a CE tree might be, in the order worth trying.
 
     CE installed side by side with this skill needs no environment.
     SKILL_ROOT names another skills root that holds the ce-* skills, such as a
-    throwaway copy for a test. Otherwise CE is the compound-engineering Claude
-    Code plugin, found through the plugin install record.
+    throwaway copy for a test. Otherwise look in the Codex, Claude Code and Antigravity plugin installs.
     """
     roots = [SKILL_DIR.parent]
     env = os.environ.get("SKILL_ROOT")
@@ -270,7 +282,15 @@ def ce_roots():
         # that happens to have the plugin installed.
         roots.append(Path(env).expanduser())
     else:
-        roots.extend(claude_plugin_ce_roots())
+        codex = codex_plugin_ce_roots()
+        claude = claude_plugin_ce_roots()
+        antigravity = Path.home() / ".gemini/config/plugins/compound-engineering/skills"
+        if ".claude" in SKILL_DIR.parts:
+            roots.extend(claude + codex + [antigravity])
+        elif ".gemini" in SKILL_DIR.parts:
+            roots.extend([antigravity] + codex + claude)
+        else:
+            roots.extend(codex + claude + [antigravity])
     return roots
 
 
@@ -290,7 +310,7 @@ def ce_prerequisite(rel: Path) -> Path:
     raise Operational(
         "BLOCKED",
         "Compound Engineering is not installed, so %s is missing; install the "
-        "compound-engineering Claude Code plugin, or re-run with SKILL_ROOT=<dir> naming "
+        "compound-engineering plugin for your harness, or re-run with SKILL_ROOT=<dir> naming "
         "a skills root that holds the ce-* skills" % rel,
         {"missing": str(rel), "looked_in": tried},
     )

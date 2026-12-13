@@ -14,7 +14,11 @@ None of it was measured while the run was going. A build that does not measure i
 
 ## 1. Measure every round, and turn repeated actions into tools
 
-A **round** is a batch of agent reports you have integrated: a wave of builders, or a set of reviews and repairs. After each round:
+A **round** is a batch of agent reports you have integrated, such as a wave of builders or a set of reviews and repairs.
+
+In Codex and Antigravity, review the round’s available worker reports and controller events for repeated work, failed commands and waits. Log the resulting tooling or brief changes in the decision log and check their adoption in the next round.
+
+In Claude Code, after each round:
 
 1. Run `mine` on the transcripts of the agents that finished in that round, with `--compare` pointing at the previous round's output. In Claude Code they are the `*.jsonl` files in `~/.claude/projects/<project-slug>/<session-id>/subagents/`. `mine` is a script, not an agent: its output is a report, so your context doesn't fill with transcripts.
 2. Read the report's **Proposals** and act on each one:

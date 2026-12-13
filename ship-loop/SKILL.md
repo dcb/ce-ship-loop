@@ -15,6 +15,39 @@ description: |-
   → ce-compound.
 ---
 
+## Codex and Antigravity execution
+
+Read this section before applying the Claude Code examples below. Load sibling
+skills from the same installation and Compound Engineering references from the
+active Compound Engineering plugin's skills directory. Run the same controller commands and
+record the same artifacts, including results, findings and conformance.
+
+- Probe for an authorized spawn tool, shell and git hook. With native
+  `collaboration.spawn_agent`, tier A uses `fork_turns: "none"` and a self-contained
+  message naming the repository, role, files and packet. Keep the shared checkout
+  and file claims. Wait for the final report with the collaboration tools and
+  validate it against the actual tree. For a repair that calls for the same
+  worker, use `collaboration.followup_task`; every fresh review gets a new agent.
+  If spawning is unavailable or disallowed, use tier B when the shell is available.
+- Native Codex workers inherit the driver's model and effort. Skip the Claude
+  `ship-models.py` commands and model flags. Report the actual model relationship
+  in the accounting. If a distinct model is required for alternate review or a
+  takeover, use the harness's supported delegation tool only when authorized
+  with a specific model. If that model is unavailable, report the unit blocked
+  at that step and continue any units it does not gate.
+- In Antigravity, use `invoke_subagent` with the inherited workspace for tier A
+  and include the role, repository, packet and file claims in the prompt. Use
+  a fresh invocation for each independent review and `send_message` to reawaken
+  the builder for a repair. Use the actual model tiers exposed by Antigravity.
+  Apply the same tier B fallback and escalation rules above when required
+  capabilities are unavailable.
+- Use the harness's progress tool and shell calls for the controller.
+  Resolve quality tools from the installed skills directory's sibling
+  `skills.ship-loop-tools`, or from `QUALITY_TOOLS_DIR` when configured.
+
+
+
+
 # /ship-loop — autonomous phased build, driver-owned judgment
 
 You are the **driver**. You own only what spans units: the plan lock, the unit order,
@@ -128,7 +161,7 @@ plan inline; this skill *executes* a plan, it does not author one.
 - **Use** `<root>` as the sole artifact location: create it if absent, compose each path as `<root>/<subdir>` with this skill's own subdirectory, and never also read `docs`.
 <!-- ce-docs-root:end -->
 
-**Compound Engineering is the `compound-engineering` Claude Code plugin.** A path this skill cites as `ce-work/references/<file>` (or `ce-plan/…`, `ce-debug/…`) is that file under `<installPath>/skills/`, where `<installPath>` is recorded for `compound-engineering@compound-engineering-plugin` in `~/.claude/plugins/installed_plugins.json`. `plan-guard.py` finds it there on its own.
+**Compound Engineering references** are under the active plugin’s `skills/` directory, for example `ce-work/references/<file>`. The controller discovers the plugin in Codex’s cache, Claude Code’s installed-plugin manifest or Antigravity’s global plugins. Use `SKILL_ROOT` to point the controller at a separate synced CE tree.
 
 **The guard is a bundled controller, not advice.** `scripts/plan-guard.py` — resolve
 `SKILL_DIR` to this file's directory — hashes the plan, extracts each unit's brief
@@ -321,7 +354,8 @@ What stays yours, between units:
 
 ## Between rounds — measure, then improve the run
 
-After each round of agent reports, run `run-tooling.md` section 1. In order:
+After each round of agent reports, run `run-tooling.md` section 1. In Codex and Antigravity, follow
+its worker-report procedure. In Claude Code, run these steps in order:
 
 1. Run `tools/bin/mine` on the round's transcripts, with `--compare` pointing at the
    previous round.

@@ -1,7 +1,7 @@
 ---
 name: ship-models
 description: |-
-  Show, set, or reset ship-loop / ship-unit model routing. Use when the
+  Show, set, or reset Claude Code model routing for ship-loop / ship-unit. Use when the
   operator asks which model a role uses, wants to change orchestrator /
   builder / reviewer / alternate-reviewer / scout / exceptional mapping, or wants to reset routing to compiled-in
   defaults. Not for ordinary spawn — drivers call the bundled script's
@@ -9,6 +9,8 @@ description: |-
 ---
 
 # /ship-models — role-to-model routing
+
+This configuration controls Claude Code only. Native Codex workers inherit the driver’s model and effort. For Codex or Antigravity model questions, report the current harness behavior and use its supported model selection tools when requested.
 
 You talk to the operator. The bundled script is the only writer and the only
 validator. Do not reimplement catalog, floors, or defaults in this file.

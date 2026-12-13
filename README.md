@@ -11,39 +11,39 @@ A controller script enforces the gates, so the discipline doesn't depend on the 
 
 The run also measures itself. After every round, a script reads the agents' transcripts. It turns repeated work into tools for the project being built, and fixes the briefs.
 
-Written for Claude Code.
+Runs in Claude Code, Codex and Google Antigravity.
 
 ## Install
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/dcb/ce-ship-loop/main/install.sh | bash
-```
-
-It installs everything the skills need, in this order:
-
-1. **System commands** (`git`, `jq`, `flock`, `python3` 3.9+, bash 4+), when they are missing.
-   - With Homebrew it installs them directly.
-   - Otherwise it shows the package manager's command (apt, dnf, yum, pacman, zypper, apk), and runs it with `sudo` only after you answer yes on the terminal.
-2. **The skills** `ship-loop`, `ship-unit`, `ship-models` and `root-fix`, into `~/.claude/skills/`. A skill folder of the same name that is already there is moved to `~/.claude/skills.bak/<name>-<time>`, never overwritten.
-3. **The compound-engineering plugin** (`ce-plan`, `ce-work`, `ce-compound`), through the `claude` command, when it is missing or disabled.
-4. **The quality tools**:
-   - `mutator`, `crapper` and `dryer` from github.com/unclebob;
-   - `jscpd`.
-
-   They are installed at pinned versions, with digests checked before anything is unpacked, in `~/.claude/skills.ship-loop-tools/`. They need Python 3.11+; without it they are skipped, with the reason.
-
-Options go after `bash -s --`:
-- `--no-tools`: skips the quality tools;
-- `--no-plugin`: skips the plugin;
-- `--yes`: installs missing system commands without asking;
-- `--ref <tag or commit>`: installs that version instead of `main`;
-- `--dir <folder>`: uses another skills folder.
+From a checkout, run:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/dcb/ce-ship-loop/main/install.sh | bash -s -- --no-tools
+bash install.sh
 ```
 
-Restart Claude Code afterwards.
+The installer detects `claude`, `codex` and `agy` or `antigravity` on your
+`PATH`. It uses the checkout's skill files and installs Compound Engineering
+through each detected harness. Select a single harness with `--claude`,
+`--codex` or `--antigravity`.
+
+| Harness | Skill directory | Invocation |
+|---|---|---|
+| Claude Code | `$CLAUDE_SKILLS_DIR` or `~/.claude/skills` | `/ship-loop` |
+| Codex | `${CODEX_HOME:-~/.codex}/skills` | `$ship-loop` |
+| Antigravity | `~/.gemini/config/skills` or an existing global `ship-tools` plugin | `/ship-loop` |
+
+Existing skill directories are backed up in a sibling `skills.bak` directory.
+Pinned quality tools go in a sibling `skills.ship-loop-tools` directory and need
+Python 3.11+. Start a new session before invoking the updated skills.
+
+The three harnesses use the same ship skill source and controller. Each has
+its own installation and uses the tool instructions for its harness. The
+bundled transcript miner and model-routing configuration support Claude Code.
+Codex and Antigravity use worker reports and controller events for round analysis.
+
+Other flags include `--no-tools`, `--no-plugin`, `--yes` for missing system
+dependencies, `--ref <tag or commit>` to install a remote revision, and
+`--dir <folder>` for a single destination.
 
 ## The skills
 
@@ -96,7 +96,7 @@ Restart Claude Code afterwards.
 
 - **Shell tools:** bash, git, jq 1.6+, flock, awk, coreutils.
 - **Python 3.9+** for the controller and the quality runner (standard library only).
-- **The `compound-engineering` Claude Code plugin**, for `ce-plan`, `ce-work`, `ce-compound` and its reference files.
+- **The `compound-engineering` plugin**, for `ce-plan`, `ce-work`, `ce-compound` and its reference files.
 - **For the quality legs** (the installer sets them up):
   - `mutator`, `crapper` and `dryer` (github.com/unclebob), at pinned commits, through `ship-loop/tools/scripts/tools-sync.sh`;
   - `jscpd` for duplication in PHP and JavaScript, through `ship-loop/tools/scripts/jscpd-sync.py`;
