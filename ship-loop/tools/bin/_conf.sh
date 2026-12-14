@@ -51,3 +51,11 @@ tree_lock_path() {
   d=$(cd "$d" 2>/dev/null && pwd -P) || return 0
   printf '%s/ship-tree.lock' "$d"
 }
+
+# The controller beside these tools, and a run's directory (same default as the
+# controller's runs_root). Used by ship-commit, review-round and quality-legs.
+tools_home() { cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../.." && pwd; }
+plan_guard() { python3 "$(tools_home)/scripts/plan-guard.py" "$@"; }
+run_dir() { printf '%s/%s' "${SHIP_LOOP_RUNS_ROOT:-/tmp/ship-loop-$(id -u)}" "$1"; }
+# Second line of a controller answer (the JSON), then a jq filter.
+pg_json() { jq -r "$1" 2>/dev/null; }

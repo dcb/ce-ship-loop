@@ -244,8 +244,22 @@ def run_config(repo: Path, files: list, changed_lines: dict, workers: int, budge
     }
 
 
+def left_mutated(repo: Path, files: list) -> str:
+    """Why the project's files cannot be trusted as the originals, or ''. An in-place run that failed in its initial test
+    run has been seen to leave its instrumented files in the tree, with its backup beside them: a run on top of them
+    instruments them twice ('stryNS_... has already been declared') and its copies of the 'originals' are mutated code."""
+    backups = sorted((Path(repo) / TREE_TMP).glob("backup-*")) if (Path(repo) / TREE_TMP).is_dir() else []
+    if backups:
+        return "a former in-place run left its backup in %s: its files may still be mutated; put them back from it, then delete %s" % (backups[0], TREE_TMP)
+    marked = [f for f in files if (Path(repo) / f).is_file() and "stryNS_" in (Path(repo) / f).read_text(encoding="utf-8", errors="replace")]
+    return "Stryker's instrumentation is in the project's files: %s" % ", ".join(marked) if marked else ""
+
+
 def command(repo, files, changed_lines, workers, budget_seconds, out_dir, test_command):
     repo, out_dir = Path(repo), Path(out_dir)
+    why = left_mutated(repo, list(files))
+    if why:
+        raise ValueError(why)
     (out_dir / CHANGED).write_text(json.dumps(changed_lines), encoding="utf-8")
     config = out_dir / CONFIG
     config.write_text(json.dumps(run_config(repo, list(files), changed_lines, workers, budget_seconds, out_dir), indent=2), encoding="utf-8")
@@ -350,8 +364,9 @@ def _why(lines: list, code) -> str:
     picked = words[at:] if at is not None else words[-15:]
     said = re.sub(r"\s+", " ", " ".join(picked))
     if len(said) > 1500:
-        failed = [w for w in picked[1:-3] if _FAILED.search(w)]
-        said = re.sub(r"\s+", " ", " ".join([picked[0][:400], "...", *failed, *picked[-3:]]))
+        # the lines right after the first ERROR name what failed (Stryker lists the red tests there, in no words of _FAILED)
+        failed = picked[1:9] + [w for w in picked[9:-3] if _FAILED.search(w)]
+        said = re.sub(r"\s+", " ", " ".join([picked[0][:400], *failed, "...", *picked[-3:]]))
         said = said if len(said) <= 4000 else said[:4000] + " ..."
     return "Stryker ended with %s and wrote no report: %s" % (code, said or "it printed nothing")
 

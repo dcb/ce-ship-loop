@@ -20,6 +20,7 @@
 #   --no-tools      skip step 4
 #   --no-plugin     skip Compound Engineering installation
 #   --yes           install missing system packages without asking (sudo where needed)
+#   --force         replace an installed controller even if it has commands this one lacks
 #   --ref REF       a branch, tag or commit of the repository (default: main)
 #   --dir DIR       override the selected harness's skills folder
 #   -h, --help      a short summary
@@ -34,11 +35,11 @@ CE_PLUGIN="compound-engineering@compound-engineering-plugin"
 ref=""
 harness=""
 dir=""
-tools=1 plugin=1 yes=0
+tools=1 plugin=1 yes=0 force=0
 
 usage() {
   cat <<'EOF'
-install.sh [--claude | --codex | --antigravity] [--no-tools] [--no-plugin] [--yes] [--ref REF] [--dir DIR]
+install.sh [--claude | --codex | --antigravity] [--no-tools] [--no-plugin] [--yes] [--force] [--ref REF] [--dir DIR]
 Installs for every detected Claude Code, Codex and Antigravity installation.
 Use a harness flag to select just one. --dir overrides a single destination.
 Existing skills are backed up. Installs the Compound Engineering plugin
@@ -59,6 +60,7 @@ while [ $# -gt 0 ]; do
     --no-tools) tools=0; shift ;;
     --no-plugin) plugin=0; shift ;;
     --yes|-y) yes=1; shift ;;
+    --force) force=1; shift ;;
     --ref) [ $# -ge 2 ] || die "--ref needs a value"; ref="$2"; shift 2 ;;
     --dir) [ $# -ge 2 ] || die "--dir needs a value"; dir="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
@@ -270,6 +272,17 @@ for harness in "${targets[@]}"; do
   find "$stage" -type d -name __pycache__ -prune -exec rm -rf {} +
   chmod +x "$stage"/ship-loop/tools/bin/* "$stage"/ship-loop/scripts/*.sh "$stage"/ship-loop/scripts/*.py \
     "$stage"/ship-loop/tests/*.sh "$stage"/ship-loop/tools/scripts/* "$stage"/ship-models/scripts/* 2>/dev/null || true
+  # An install from another checkout once replaced a newer controller with an older one unnoticed.
+  # Refuse to drop controller commands unless the caller says so.
+  pg_cmds() { grep -o 'add_parser("[a-z-]*"' "$1" 2>/dev/null | sed 's/.*("//; s/"$//' | sort -u; }
+  if [ -f "$dir/ship-loop/scripts/plan-guard.py" ]; then
+    lost="$(comm -23 <(pg_cmds "$dir/ship-loop/scripts/plan-guard.py") <(pg_cmds "$stage/ship-loop/scripts/plan-guard.py") | tr '\n' ' ')"
+    if [ -n "$lost" ] && [ "$force" != 1 ]; then
+      rm -rf "${stage:?}"; stage=""
+      die "the installed controller in $dir has commands this one lacks: $lost(an older or different copy?). Nothing changed. Re-run with --force to replace it anyway."
+    fi
+    [ -n "$lost" ] && warn "replacing a controller that had: $lost(--force)"
+  fi
   kept=()
   for s in "${SKILLS[@]}"; do
     if [ -e "$dir/$s" ] || [ -L "$dir/$s" ]; then

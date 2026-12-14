@@ -40,6 +40,9 @@ proposals() {
   pc=$(tot poll_calls); pa=$(tot poll_agents); pm=$(tot poll_minutes)
   tc=$(tot timeout_calls); ta=$(tot timeout_agents); tm=$(tot timeout_minutes)
   re=$(tot reread_extra); ra=$(tot reread_agents)
+  if [ "$(tot driver_share_pct)" -gt 35 ] 2>/dev/null; then
+    echo "- **move work out of the driver**: the driver is $(tot driver_share_pct)% of the estimated cost (\$$(tot driver_cost_usd) of \$$(tot cost_usd)), $(tot driver_turns) turns at a median context of $(tot driver_median_context) tokens: batch steps into tools, read summaries not files"
+  fi
   echo "- **run it in the background with waitfor**: waiting with sleep: agents $sa, calls $sc, minutes $sm, context tokens $((sc * median))"
   echo "- **run it in the background with waitfor**: the same file read again with cat or tail 3 or more times by one agent: agents $pa, calls $pc, minutes $pm, context tokens $((pc * median))"
   echo "- **run it in the background with waitfor**: calls ended by a time limit: agents $ta, calls $tc, minutes $tm, context tokens $((tc * median))"
@@ -55,7 +58,7 @@ proposals() {
   echo
   echo "| measure | value |"
   echo "|---|---|"
-  for k in agents calls failures refusals tokens wall_hours idle_gaps idle_minutes median_context_tokens sleep_calls timeout_calls reread_extra; do
+  for k in agents calls failures refusals tokens wall_hours idle_gaps idle_minutes median_context_tokens sleep_calls timeout_calls reread_extra cost_usd driver_share_pct; do
     echo "| $k | $(tot $k) |"
   done
   echo
@@ -83,6 +86,19 @@ proposals() {
     tsv_table "$out/cpu.tsv" "$top"
     echo
   fi
+  echo "## Cost (estimated from tools/prices.conf, whose prices are assumptions)"
+  echo
+  echo "Estimated total \$$(tot cost_usd). The driver is \`$(tot driver_agent)\` ($(tot driver_source)): \$$(tot driver_cost_usd), $(tot driver_share_pct)% of the total, $(tot driver_turns) turns, median context $(tot driver_median_context) tokens."
+  [ "$(tot unpriced_tokens)" = 0 ] || echo "Unpriced: $(tot unpriced_tokens) tokens of a model with no line in the price file ($(cat "$out/.price_note" 2>/dev/null)); they are in no cost above."
+  echo
+  echo "Per model:"
+  echo
+  tsv_table "$out/cost_models.tsv" "$top"
+  echo
+  echo "Per agent (top 15 by cost):"
+  echo
+  tsv_table "$out/cost.tsv" 15
+  echo
   echo "## Agents (top $top by tokens)"
   echo
   { head -1 "$out/agents.tsv"; tail -n +2 "$out/agents.tsv" | sort -t$'\t' -k5,5nr; } > "$out/.agents.sorted"

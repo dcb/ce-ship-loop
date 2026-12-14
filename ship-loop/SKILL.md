@@ -1,21 +1,31 @@
 ---
 name: ship-loop
 description: |-
-  Autonomous phase-by-phase implementation loop for a planned feature. The
-  driver locks the plan, enumerates its work-units, and ships them one at a
-  time through the ship-unit skill — implement, review in a fresh context,
-  root-fix, certify, commit — without handing control back between units,
-  until the plan is fully implemented or a hard blocking decision only the
-  user can make appears. Finishes with ce-compound and a single final
-  accounting. Use when starting the build-out of a multi-phase plan and you
-  want every phase shipped fully and reviewed in one autonomous run, with the
-  mechanical churn kept out of the driver's context. It measures each round of
-  agents and turns repeated work into tools for the project. Replaces the manual
-  chain: ce-work observing ship-full → ce-code-review + root-fix until clean
-  → ce-compound.
+  Builds a plan of any size autonomously, area by area, handing control back only
+  on a hard blocker. Before anything is built, the driver checks the plan against
+  what the user asked for (size, design, data access); a plan that does not match
+  the request is a blocker, a plan that does is locked and built. Each unit goes
+  through the ship-unit skill (design note, build, clean-context review, root-fix,
+  acceptance on realistic data, the driver reads the diff, certified commit); each
+  finished area is tested end to end by the driver before the next one starts. It
+  measures each round of agents and turns repeated work into tools for the project.
+  Finishes with ce-compound and one final accounting.
 ---
 
-## Codex and Antigravity execution
+## T3 Code execution
+
+When T3 Code's orchestration tools are available, read
+[T3 delegation](references/t3-delegation.md) before probing the tier,
+whichever harness leads. Use it for model selection, dispatch,
+cross-provider review, the takeover and waiting. Lock the run with
+`--delegation t3` (the controller then requires a takeover and its verify review
+to name a provider other than the author's). Pass that mode and the live T3
+capabilities snapshot to each unit orchestrator. A T3-delegated reviewer has a shell in
+the shared checkout: its brief carries its key and it runs
+`plan-guard.py submit --key` itself, for its findings and its verdict. The
+driver never writes or submits a reviewer's file.
+
+## Native Codex and Antigravity execution
 
 Read this section before applying the Claude Code examples below. Load sibling
 skills from the same installation and Compound Engineering references from the
@@ -29,6 +39,10 @@ record the same artifacts, including results, findings and conformance.
   validate it against the actual tree. For a repair that calls for the same
   worker, use `collaboration.followup_task`; every fresh review gets a new agent.
   If spawning is unavailable or disallowed, use tier B when the shell is available.
+- A reviewer in any harness is keyed (`review-round`, or `spawn --role review`)
+  and submits its own findings and verdict through its own shell with
+  `plan-guard.py submit --key`; the driver never transcribes a report into a
+  reviewer's file.
 - Native Codex workers inherit the driver's model and effort. Skip the Claude
   `ship-models.py` commands and model flags. Report the actual model relationship
   in the accounting. If a distinct model is required for alternate review or a
@@ -43,115 +57,95 @@ record the same artifacts, including results, findings and conformance.
   capabilities are unavailable.
 - Use the harness's progress tool and shell calls for the controller.
   Resolve quality tools from the installed skills directory's sibling
-  `skills.ship-loop-tools`, or from `QUALITY_TOOLS_DIR` when configured.
+  `skills.wonderful-ce-tools`, or from `QUALITY_TOOLS_DIR` when configured.
 
+# /ship-loop: build a plan autonomously, area by area
 
+You are the **driver**, the top level. You own what spans units: the plan check, the lock,
+the order, the area checks, the decision log and the final accounting. **One unit is a
+fresh `unit orchestrator`'s job**: at Step 4 you start one per unit (a new context; in T3 a
+delegate, in Claude Code an `Agent`) and it runs `ship-unit` Steps 3 to 9 for that unit:
+the design note, the build, the reviews, reading the unit's diff, the verdict and the commit.
+You read its summary, not its files.
 
+**Judgment and clerical steps.** The strongest model is spent only on judgment. Everything
+clerical goes to a tool or, where no tool fits, to a `scout`- or `builder`-tier helper.
 
-# /ship-loop — autonomous phased build, driver-owned judgment
+| judgment (the `orchestrator` role) | clerical (a tool, or a `scout`/`builder` helper) |
+|---|---|
+| the plan check and its cuts; the lock, order and area checks | recording a result (`plan-guard.py result`), merging a round's findings files into one |
+| design notes of critical units; the cause of every blocking finding (root-fix) | filling a brief from its template (`review-round`, `brief-fill`) |
+| reading the unit's final diff, `read` and the verdict | the review set-up (`review-round`), the quality legs (`quality-legs`) |
+| rulings under ambiguity; what goes to the user | the commit (`ship-commit`), the post-commit stand-alone check (`standalone-check`) |
+| the accounting and the review checklist | running measured rounds (`mine`), compound's legwork |
 
-You are the **driver**. You own only what spans units: the plan lock, the unit order,
-the decision log, escalation, the run's lifecycle, and the final accounting. **One unit
-at a time is `ship-unit`'s job** — read it at Step 3 and hand the unit to it.
+Resolve every skill named here against the host's available-skills list and invoke that
+exact entry (some hosts namespace it, e.g. `compound-engineering:ce-plan`). The names used
+are `ship-unit`, `root-fix`, `ship-models`, `ce-compound` and `ce-plan`.
 
-**Resolve every skill named here against the host's available-skills list and invoke
-that exact entry.** Some hosts namespace it (`compound-engineering:ce-plan`), and a
-short-form guess that is not in the list fails. The names this skill uses are
-`ship-unit`, `root-fix`, `ship-models`, `ce-compound`, and `ce-plan`.
+## What this skill is for
 
-## Autonomy contract — read this first
+The goal is working software that does what the user asked, built correctly, without the
+user having to watch. A plan followed to the letter is not the goal: plans are written by
+the same kind of agent that builds them, they grow, and a faithfully built over-sized or
+wrongly designed plan is still a failure. So:
 
-Invoking `/ship-loop` is the instruction to run the whole plan to completion **in one
-turn, without handing control back**. Ending the turn *is* stopping. There are exactly
-two ways this loop ends — and **neither is available while a worker is still active**;
-wait on it in-turn first:
+- **The plan is checked before it is trusted** (Step 1), against the user's own words.
+- **"Done" means it works on realistic data**, through its real entry points, within the
+  project's budgets. Tests that are thorough on tiny data prove much less than that.
+- **Every unit's diff is read in full by its unit orchestrator** before it is certified. Agents' reports,
+  including the output of your own scripts, are claims; the code is the evidence.
+- **Nothing is passed to the user to test or review.** You build it, review it and test
+  it. The user is asked only for decisions that are theirs, and for what needs hands
+  (hardware, a real parcel, a login only they hold).
+- **Each finished area is tested end to end by you** (Step 5) before the next one starts.
 
-1. **Every remaining work-unit is shipped** — green, review-clean, committed — and
-   `ce-compound` has run (unless `--no-compound`). Then release the run and give the
-   final accounting.
-2. **A hard blocking decision** that only the user can make and that you cannot route
-   around. Then finish everything the blocker does not gate, release the run, and only
-   *then* end the turn with the blocker stated in the `ship-unit` blocker format: plan
-   section, concrete blocker, what you tried, two or three options with tradeoffs.
+## Autonomy: the loop runs until done or hard-blocked
 
-**A hard blocker is one of these, and nothing else:**
+Invoking `/ship-loop` is the instruction to build the whole plan **in one turn, without
+handing control back**: no status reports, no check-ins between units or areas, no
+"good checkpoint" pauses. The turn ends in exactly two cases, and **never while an agent
+you started is still working** (wait for it in-turn first, see below):
 
-- a dependency, credential, or service missing from the environment that you cannot
-  obtain, install, or substitute yourself;
-- a plan that genuinely contradicts itself or the code, such that different readings
-  produce materially different work AND the plan, the codebase, the repo's conventions,
-  its docs, and memory do not settle which reading is right;
-- a decision that is the user's by nature: pushing to or creating a remote, publishing,
-  creating external resources, spending money, a security posture or data-model choice
-  the plan explicitly left open, or destroying/overwriting work you did not create;
-- no plan exists and the work is non-trivial — this skill executes plans, it does not
-  author them; say so and stop, `ce-plan` comes first;
-- the working tree has uncommitted changes to files this plan will touch and it is not
-  clear whose they are.
+1. **Every unit is shipped**: compound, release, account (Steps 6-7).
+2. **A hard blocker**, one of:
+   - the plan check (Step 1) finds the plan does not match the request: built beyond it,
+     short of it, or with a design that will produce defects the user would not accept;
+   - a missing credential or service you cannot obtain or substitute;
+   - a plan that contradicts itself or the code where the plan, code, docs and memory do
+     not settle the reading;
+   - a decision that is the user's by nature: pushing, publishing, spending money,
+     external resources, a business rule nobody stated, destroying work you did not
+     create;
+   - uncommitted changes in the plan's files whose owner is unclear;
+   - no plan for non-trivial work (`ce-plan` comes first).
 
-**None of these is a blocker — keep going, do not end the turn:**
+   Name it in one or two lines when it appears, then **keep building every unit it does
+   not gate** (build against an interface, keep the tests, leave `// TODO(<blocker>)`
+   naming the open decision). End the turn only when nothing unblocked remains, with the
+   blocker in `ship-unit`'s format: plan section, the blocker, what you tried, two or
+   three options with their trade-offs.
 
-- finishing a work-unit, or wanting to show progress. A per-unit status report is the
-  same interruption as a checkpoint, dressed as courtesy; every hand-back costs a full
-  round-trip on work the user already told you to just do;
-- context saturation, a long session, or "a good checkpoint before the risky phases".
-  Manage context by delegation and clean-context reviews, not by stopping. The harness
-  summarizes long context; each unit's commit carries its `Plan-Unit:` trailer and each
-  decision goes in the log as you make it, so a summarized or resumed session picks up
-  from git and the log with `--from-unit`, not from what you can still recall;
-- "this unit is security-sensitive" — that decides *who implements it*, not whether the
-  loop continues;
-- "needs live credentials to fully verify" — verify everything that can be verified,
-  record precisely what could not be and why, and continue;
-- ordinary ambiguity — resolve it the way a careful colleague would, then **log it
-  durably before continuing**. See the decision log below;
-- a worker still running in the background — see the blocking wait below;
-- a unit that keeps failing review — escalate, do not hand back;
-- permission to commit — invoking this loop is that permission;
-- **no git remote.** Run `git remote` once, before anything else. No remote means this
-  run is **local-only**: make every commit the plan calls for and **skip every push, PR
-  create/edit, and CI-watch action**. That is terminal, not an error, and it is not a
-  question to put to the user.
+Not a reason to stop: finishing a unit or an area, wanting to show progress, a long
+session, context pressure (delegate, and rely on the log and git), a unit that keeps
+failing review (climb the ladder), "security-sensitive" (it decides who builds, not
+whether), permission to commit (invoking the loop gives it), no git remote (commit
+locally, never push), ordinary technical ambiguity (decide as a careful colleague would
+and log it).
 
-When a hard blocker appears mid-plan: name it in one or two lines in the transcript,
-then **continue with every unit it does not gate** and route around it where the plan
-allows — build against an interface, keep the unit's tests, leave a `// TODO(<blocker>)`
-naming the open decision, per `ship-unit`'s exception rule. End the turn only when
-nothing unblocked remains.
-
-## The in-turn blocking wait
-
-**While any worker is active, never produce a final answer.** In Claude Code you spawn with the `Agent` tool. A foreground call returns the subagent's final report in-band. A background call — the default in an interactive session — delivers it as a completion notification in a later turn. Do not poll for it, and do not use `TaskOutput` (deprecated). Until every running agent has reported, end each message with a one-line status of what is running, never a closing summary. When a report arrives, integrate it and go straight into the next step or unit; a completed agent is not a stopping point.
-
-**Record idle time in the decision log** so the run's efficiency is measurable rather
-than asserted. One entry per wait is enough:
-
-```
-plan-guard.py log --run-id <id> --kind note --unit <U-ID> \
-  --text "waited 4m12s on the U3 implementer" --because "Agent completion notification"
-```
-
-A run whose logged idle time reaches 15% of its wall clock is a run that is polling
-rather than waiting; fix the wait, do not pad the log.
-
-**If a run does strand, a one-shot nudge is the recovery — never a heartbeat.** A
-single scheduled nudge can restart a stranded run, but a *recurring* schedule is actively
-harmful here: occurrences pile up against a busy task and later fire as duplicate
-continuation turns. Fix the stall with the wait above; don't paper over it with a timer.
+**Waiting.** In Claude Code, background `Agent` calls report through completion
+notifications. Do not poll and do not use `TaskOutput`. Until every running agent has
+reported, end each message with one line saying what is running. Log each wait:
+`plan-guard.py log --run-id <id> --kind note --unit <U> --text "waited 4m on the U3 builder" --because "completion notification"`.
+If waits reach 15% of the run's wall clock, the run is polling: fix the wait.
 
 ## Inputs
 
-- `$ARGUMENTS` is a plan file path (prefer `<root>/plans/…`) or a feature description. If
-  it is a description and a matching plan file exists, read the plan.
-- `--from-unit U7` — start at that unit's **stable U-ID**. U-IDs are never renumbered, so
-  they survive plan edits; ordinal positions do not. Never address a unit by position.
-- `--no-compound` — skip the final `ce-compound` step.
-- `--no-guard` — run without the mechanical gates. Prose discipline only; use it when the
-  plan has no U-IDs and you accept the drift risk. Say in the accounting that nothing was
-  certified.
-
-If no plan exists and the work is non-trivial, that is a hard blocker. Do not invent a
-plan inline; this skill *executes* a plan, it does not author one.
+- `$ARGUMENTS`: a plan file path (prefer `<root>/plans/…`) or a feature description with a
+  matching plan file. No plan for non-trivial work is a hard blocker.
+- `--from-unit U7`: start at that stable U-ID (never address a unit by position).
+- `--no-compound`: skip `ce-compound`.
+- `--no-guard`: no mechanical gates; say in the accounting that nothing was certified.
 
 <!-- ce-docs-root:start -->
 **Resolve the CE artifact root `<root>` before composing any artifact path.**
@@ -161,363 +155,302 @@ plan inline; this skill *executes* a plan, it does not author one.
 - **Use** `<root>` as the sole artifact location: create it if absent, compose each path as `<root>/<subdir>` with this skill's own subdirectory, and never also read `docs`.
 <!-- ce-docs-root:end -->
 
-**Compound Engineering references** are under the active plugin’s `skills/` directory, for example `ce-work/references/<file>`. The controller discovers the plugin in Codex’s cache, Claude Code’s installed-plugin manifest or Antigravity’s global plugins. Use `SKILL_ROOT` to point the controller at a separate synced CE tree.
+**Compound Engineering is the `compound-engineering` Claude Code plugin.** A path cited as
+`ce-work/references/<file>` (or `ce-plan/…`) is that file under `<installPath>/skills/`,
+where `<installPath>` is recorded for `compound-engineering@compound-engineering-plugin` in
+`~/.claude/plugins/installed_plugins.json`. `plan-guard.py` finds it on its own.
 
-**The guard is a bundled controller, not advice.** `scripts/plan-guard.py` — resolve
-`SKILL_DIR` to this file's directory — hashes the plan, extracts each unit's brief
-*itself* so no one retypes a spec, refuses to mint a commit token until a conformance
-verdict is clean, and installs a `commit-msg` hook so an uncertified commit is rejected
-by git rather than by good intentions. Every refusal prints its own recovery command; a
-refusal is a gate to satisfy, never a reason to end the turn.
+**The guard is a controller, not advice.** `scripts/plan-guard.py` (beside this file)
+hashes the plan, cuts each unit's brief from it verbatim, takes findings and verdicts only
+from the reviewers it registered, refuses a verdict until you have recorded reading the
+final diff, refuses the next area until the last one was tested end to end, and installs a `commit-msg` hook so an
+uncertified commit is rejected by git. Every refusal prints its recovery command.
 
-## Step 1 — Resolve the delegation mode, once
+What the controller cannot tell is whether a file was written by the agent it names. You
+could write a verdict or findings file yourself and submit it with a reviewer's key. That
+is a forged certificate, and so is a script that does it for you. Never do it. If a
+reviewer's return is unusable, spawn a new reviewer.
 
-Probe the harness once for the whole run and **name the mode in one line**: can you spawn
-a subagent, and can you run shell commands? In Claude Code the spawn probe is concrete:
-the `Agent` tool in your tool list means spawn yes, tier A. This decides whether reviews
-are clean-context or inline, and the user has to be told which they got — a run whose
-reviews were all inline is a weaker artifact than one whose reviews were fresh contexts,
-and burying that is the dishonesty this skill exists to prevent.
+## Step 1: check the plan against the request
 
-Log it, then **carry the mode into every unit** so `ship-unit` does not re-probe per unit:
+Before locking, write `<root>/plans/<plan-slug>-check.md` with exactly these sections, each
+a few lines a busy person reads in two minutes. Have a fresh `reviewer` agent check it
+against the plan and the request: you wrote or accepted the plan, so you are the worst
+judge of its size.
 
-```
-plan-guard.py log --run-id <id> --kind decision \
-  --text "tier A: spawn yes, exec yes, hook yes" --because "run-wide delegation mode"
-```
+- `## Request`: the user's own words of what they asked for, quoted, including the limits
+  they set ("lightweight", "mostly what the old one did", "no new language").
+- `## Size`: units, areas, and what the plan builds beyond the request: new tables or
+  schemas, frameworks, infrastructure, rewrites of things that work, machinery (rule
+  engines, trigger layers, values kept current by triggers, generic platforms). Compare it
+  with the request in one sentence.
+- `## Design risks`: where the design itself will produce defects. Read the plan's data
+  access as a reviewer would: per-item logic called from lists or jobs, work lists that
+  read all history, rules enforced per row inside the database, two rules that contradict
+  (for example "one transaction per item" against "never a query in a loop"), anything
+  hard to undo. Say which way each conflict should be settled.
+- `## Cuts proposed`: what you would remove or defer so the plan matches the request, and
+  what the user loses with each cut; `none` when it matches.
 
-> **Pin the role per spawn, matched to the work.** `orchestrator` (you the driver),
-> `builder` (spec-bound implementers), `reviewer` (clean-context review),
-> `alternate-reviewer` (cross-provider review), `scout` (bulk grep/scan), `exceptional`
-> (a named escalation list, not a redirect). Delegation buys **both** context isolation
-> AND a right-sized model.
->
-> **Role meanings, do not delegate critical code, missing-tier fail-closed, and
-> cross-family review live in `ship-unit`.** Read that section at this step. Role →
-> model is `/ship-models`: run `python3` on `../ship-models/scripts/ship-models.py` — resolve that path against the same skills root that holds this SKILL.md — `resolve --harness claude`, and **set the spawn model argument to that return.** Do not keep a mapping table here.
+Then decide:
 
-## Step 2 — Lock the plan and enumerate the units
+- **The plan matches the request** (no cuts proposed, no design risk left unsettled):
+  lock it with the check (Step 2) and build. No question to the user.
+- **It does not match**: that is a hard blocker. Change what you can settle from the
+  user's own words and the project's rules (a design risk with an obvious right answer:
+  fix it in the plan through `ce-plan`, check again). What only the user can settle (cut
+  a part they asked for, or build something far larger than they asked) goes to them as
+  the blocker, with the check file and one question. A plan is not right because it is
+  written down, and a yes to many small recommendations is not a yes to their total.
 
-1. Pick a run id (`<plan-slug>-<YYYYMMDD-HHMM>`) and run
-   `plan-guard.py lock --plan <path> --run-id <id>`. It records the plan's sha256, the
-   base `HEAD`, and the unit index — U-IDs, dependencies, declared files — so a plan that
-   changes underneath the run is caught instead of silently followed. `RESUMED` means
-   this run already existed with byte-identical content; `REFUSED` means the plan changed
-   since the lock, and `relock --acknowledge "<reason>"` is the way through. Then
-   `install-hook --run-id <id>` unless `--no-guard`.
-2. Enumerate the units **by U-ID** from the lock output and write the list into the
-   transcript as a short checklist — it is the loop's shape, for the user to read
-   whenever they look — **and continue in the same turn.**
-3. **Derive what is already shipped from git, never from the plan body.** Shipped units
-   are those with a `Plan-Unit: <U-ID>` trailer in `git log <base>..HEAD`;
-   `plan-guard.py audit --run-id <id>` reports coverage directly. **Skip any unit already
-   done.** `--from-unit U7` starts there regardless — an explicit redo. If **every** unit
-   is shipped, report "nothing to ship — plan complete", release, and stop. If the only
-   remaining work belongs to another session (check the plan's coordination notes and
-   memory), say so and stop rather than colliding.
-4. Check git state. If on the default branch, branch first. Uncommitted changes to files
-   **outside** this plan's scope are left alone — `ship-unit` stages by path. Uncommitted
-   changes to files **inside** the plan's scope whose owner is unclear are a hard blocker.
-5. Honor project guardrails: `make lint` boundaries, migration rules, the anti-stub
-   discipline `ship-unit` opens with.
+When the user has already approved this plan's size after a check, pass their words with
+`--approval`. Skipping the check (`--no-plan-check "<reason>"`) is for a plan the user
+wrote themselves or a one-unit change; it is logged and shown in the audit.
 
-## Step 2b — Equip the run, before the first builder
+## Step 2: lock, equip, order
 
-Read `references/run-tooling.md` at this step. It is the owner of the rules below; this
-is the list of what to do, not a second copy.
+1. **Mode.** Probe once: an `Agent` tool means spawn yes (tier A); a shell means exec yes.
+   Say the mode in one line and log it as a decision. Roles: `ship-unit`'s Delegation
+   section. Role to model: run `python3` on `../ship-models/scripts/ship-models.py resolve --harness claude --role <role>`
+   (path relative to this skill's folder) and pass the returned alias as the `Agent`
+   call's `model`. Never cache the mapping.
+2. **Lock.** `plan-guard.py lock --plan <path> --run-id <slug-YYYYMMDD-HHMM> --plan-check <file> [--approval "<the user's words>"]`,
+   then `install-hook --run-id <id>` unless `--no-guard`. `RESUMED` = same plan, same run.
+   `REFUSED` = the plan changed: `relock --acknowledge "<reason>"`. The lock refuses an
+   area of more than `AREA_MAX_UNITS` units (default 12): split it in the plan (an
+   `**Area:**` field per unit, or `## ` headings under `## Implementation Units`) so each
+   area is small enough to finish and test end to end before the next one builds on it.
+   A large plan is many areas, not large areas.
+3. **What is shipped** comes from git (`Plan-Unit:` trailers, `plan-guard.py audit`),
+   never from the plan body. Skip shipped units. The plan file is read-only during the
+   run: progress lives in commits; a scope change goes through `relock`.
+4. **Git state.** Branch off the default branch. Uncommitted changes outside the plan's
+   files are left alone; inside them, with an unclear owner, they are a hard blocker.
+5. **Equip** (`references/run-tooling.md` owns the details):
+   - the CPU budget (`tools/bin/cpu cores`; `CPU_BUDGET`, `CPU_AFFINITY`, and
+     `HOST_HEALTH_CMD` when production shares the host);
+   - **the acceptance command** (`ACCEPTANCE_COMMAND`, `run-tooling.md` section 8): it
+     runs a unit's real entry points on realistic data and checks the project's budgets.
+     Build it now, for this project, and prove it both ways (it fails on a planted fault
+     and passes on correct code) before any unit relies on it;
+   - the project tools of section 2 (lookup, impact-aware test runner, finish, throwaway
+     databases), built by a `builder` and reviewed by you;
+   - `plan-guard.py equip-check --run-id <id> --sample <a file the plan changes> --measure`;
+   - the brief template of section 7, as a file every brief starts from, and the
+     templates in `references/` (`review-brief`, `takeover-brief`,
+     `unit-orchestrator-brief`, `role-briefs`, `design-note-template`), filled by
+     `review-round` and `tools/bin/brief-fill`; each ends with "Return at most 15 lines; the
+     detail goes in your result/findings file.";
+   - the project review checklist (Step 6 says what goes in it).
+6. **Order.** `plan-guard.py status --run-id <id> --order`: areas in plan order; inside an
+   area, the units with most dependents first.
 
-1. **The CPU budget.** Run `tools/bin/cpu cores` (under this skill's directory) and log
-   it. Set `CPU_BUDGET` in `.plan-guard.conf` if the run must leave cores to something
-   else on the host. If production shares the host, also set `HOST_HEALTH_CMD` there. From
-   now on every multi-process job, yours or an agent's, goes through `cpu run --width N`,
-   with the width counted over every level of parallelism. To keep cores free for
-   production, set `CPU_AFFINITY` to the cores the run may use; every job is then pinned
-   to them. The pool's size and pinning are fixed when it is first created (`cpu reset`
-   changes them).
-1b. **Check the heavy legs before any of them runs.** Run `plan-guard.py equip-check
-   --run-id <id> --sample <a source file the plan changes> --measure`. It does three
-   things:
-   - It prints the real command of the mutation and coverage legs.
-   - It refuses any leg that would run the whole test suite, or a selection it cannot
-     classify. The fix is the project's related-tests commands (`MUTATION_TEST_COMMAND`
-     with `{file}`, `COVERAGE_COMMAND` with `{files}`), or a stated `WHOLE_SUITE_REASON`.
-   - It checks the pinning, and measures the cores a leg really uses against its tokens.
+## Step 3: design notes, before any builder starts
 
-   `quality` refuses to record anything until this has passed, and again after those
-   settings change. Read the printed commands yourself: a rule that is only written down
-   is not kept.
-2. **The project's tools.** Build the ones `run-tooling.md` section 2 lists that this
-   project lacks: lookup, the impact-aware test runner, finish, the break-to-red helper,
-   and a mutation adapter for any language without one. Also build the throwaway database
-   pool if the project has a database (section 3). They are project code: they live in the
-   project's tools folder, follow its conventions, and get a test each. Delegate the
-   building to a `builder`, and review it as you would a unit.
-3. **The brief template.** Write the brief header of `run-tooling.md` section 7, with
-   the tool table, as a file. Every builder, reviewer and repair brief of the run starts
-   from it.
-4. **The order.** Run `plan-guard.py status --run-id <id> --order`. Units are worked in
-   that order: the most dependents first.
+Builders build; they do not design. Before a unit's builder starts, its unit orchestrator
+writes the **design note** (a file its brief names, from
+[`references/design-note-template.md`](references/design-note-template.md)) unless the unit is
+trivial:
 
-A project that already has these from an earlier run reuses them. Check that they still
-work, and go on.
+- **data**: every statement or store access the unit adds or changes: what it reads, the
+  key or index that leads to exactly those rows, what it writes, and what is derived and
+  when (computed on read over a bounded set, or kept on write, and by which writer);
+- **states**: for anything with a lifecycle, the state and event table: every state, every
+  event, what happens, what is refused and what the person is told;
+- **edges**: the cases the tests must cover, and the budgets the acceptance check holds the
+  unit to;
+- **business rules**: only those the plan or the user stated. A rule the unit needs and
+  nobody stated is a question for the user, never an invention;
+- **traps**: the template's checklist, answered for this unit (concurrent writes to one
+  catalog object, pooler memory per login, checks that can pass while checking nothing,
+  privilege and trust boundaries, retry and refusal states, tests that touch shared logins or
+  state).
 
-**The plan file is read-only for the duration of the run.** Do not write status markers,
-checkboxes, or "committed `<sha>`" notes into it: progress lives in git commits, the plan
-is a decision artifact, and editing it invalidates the locked digest — the same rule
-`ce-work` enforces (*"Do not edit the plan body during execution — progress lives in git
-commits and the task tracker"*). The only sanctioned mid-run plan edit is a deliberate
-scope change, through `relock`.
+Correctness- and security-critical units (money, authentication, data isolation, schema
+migrations, anything that deletes) get rigor `critical`; the unit orchestrator writes their note itself on
+the `orchestrator` model and reads every line of their diff. Other units' notes may be
+drafted by a `builder` from the plan; the unit orchestrator checks them before the build starts. A builder
+that finds the note cannot be built as written stops and reports; it does not choose.
 
-## Step 3 — Ship each unit through `ship-unit`
+## Step 4: ship each unit through `ship-unit`
 
-Then loop over the **remaining** units, from `--from-unit` if given, **without returning
-to the user between units.**
+Start one **unit orchestrator** per unit: a fresh context (T3: a delegate on the
+`orchestrator` role; Claude Code: an `Agent`, never `fork`), whose brief is
+[`references/unit-orchestrator-brief.md`](references/unit-orchestrator-brief.md) filled by
+`brief-fill`: the run id, the unit and `ship-unit`'s path, nothing else. It runs `ship-unit`
+Steps 3 to 9 and returns at most 15 lines: the commit sha, the verdict, the acceptance result,
+the decisions logged and anything for the user. State lives in the run dir and the log, never
+in your context: after each report read that summary and `status --order`, not the unit's files.
+What stays yours:
 
-**Invoke `ship-unit` per unit, in driven mode, passing the run id.** Read that skill at
-this step — it owns the whole per-unit cycle: the anti-stub doctrine, the packet
-re-anchor, implementation and its briefing, the clean-context review, the root-fix loop,
-the conformance verdict, and the certified commit. **Do not restate any of it here and do
-not work from a paraphrase of it.** A second copy of a rule drifts independently from the
-original (`ce-plan/references/plan-sections.md:365`), which is the failure this loop
-exists to prevent in code.
+- **Units in flight are limited by `MAX_PARALLEL_UNITS`** (default 2), one orchestrator each.
+  Raise it only with a logged reason. Parallel builders each get their own worktree
+  (`run-tooling.md` section 6); files are claimed per unit.
+- **Every agent is recorded** with `plan-guard.py spawn` before it starts (the unit
+  orchestrator does this for its unit's agents). Review and verify spawns return a key: it goes
+  in that reviewer's brief and nowhere else.
+- **The unit orchestrator reads its unit's final diff** and records it:
+  `plan-guard.py read --run-id <id> --unit <U> --note "<what you checked>"`. The note says
+  what it looked at: the data each statement reads, the states handled, what it would
+  refuse. The verdict is refused without a read of the current content. You read a diff
+  yourself only when a summary or the audit gives a reason.
+- **After each commit** the committed branch must stand alone: in a clean worktree of
+  `HEAD`, build from scratch (a fresh database from the committed migrations, if any) and
+  run the acceptance command for the units committed so far. A failure is a defect of the
+  commit that caused it; fix it before the next unit. One call does it from
+  `.plan-guard.conf`: `tools/bin/standalone-check --units "<units committed so far>"`
+  (`STANDALONE_SETUP`, `STANDALONE_CHECK`, `STANDALONE_COMMANDS`, `STANDALONE_RESTORE`; the
+  restore always runs).
+- **The unit cycle's tools** are one call each (`ship-unit` says where each is used):
+  `review-round` (the diff, the interdiff and one keyed brief per lens), `quality-legs` (the
+  quality legs and `quality.json`; it does not record), `ship-commit` (commit by path, with
+  the trailers, refusing a path the unit does not cover) and `standalone-check`. Do
+  these steps by hand only when a tool refuses and says why.
+- **CI changes get a CI lens.** When a unit changes CI configuration (workflows, pipeline
+  or check scripts), its review also runs the `ci` lens (`review-round --lens ci`): every
+  step proves something, nothing passes vacuously, caches and path filters are right, actions
+  are pinned to full SHAs, permissions are the least that work.
+- **Your context is the run's scarcest resource.** Read the unit orchestrators' summaries,
+  not their files or transcripts. Batch steps into one call. A repeated ritual of five or more calls is a tool
+  to make (`mine` proposes it).
+- **Escalation, not hand-back, and no review loop.** After the third review round with
+  blocking findings (`MAX_REVIEW_ROUNDS`, default 3), or at any earlier loop signal, the
+  controller's route is `escalate`: a takeover by a different provider at high effort decides
+  whether the design is the cause and redesigns it (`ship-unit` Step 6). No review and no
+  repair is spawned until it is recorded. Do not grind the same brief.
+- **Idle agents.** An agent silent for 30 minutes outside a recorded long job is stopped
+  and restarted with its brief and its diff. `status --order` raises the alerts; read
+  them after each report.
 
-What stays yours, between units:
+## Step 5: area check, then go on
 
-- **The order.** `packet` is the gate. It refuses a second unit while one is in flight
-  (`IN_FLIGHT`), and it refuses a `--wave` whose declared files overlap or touch a
-  package manifest, lockfile, or build config. Do not spawn a reviewer while another
-  unit's implementer is still writing this checkout. A new unit gets a new worker; when a
-  fix round reuses a builder is `ship-unit`'s Step 5.
-- **Critical path first.** Among the units that are ready, take them in
-  `status --order` order. The same order decides which review, repair or certification
-  gets the next agent or the next CPU tokens. Never measure or certify a unit ahead of
-  time while a unit higher in the order is waiting for a slot.
-- **Every agent is recorded.** Before each review, repair, takeover or verify spawn,
-  run `plan-guard.py spawn --run-id <id> --unit <U> --role <role>`. The review cap
-  counts these records, not your file names, so a loop cannot hide under new names.
-- **Files belong to one unit.** Builders `claim` each file before they create or change
-  it, as `ship-unit` Step 4 says. A `CLAIM_CONFLICT` is settled when it is reported:
-  - let the other unit commit first;
-  - move the shared change into the unit that owns the file;
-  - or release the claim with a logged reason.
+When the last unit of an area is committed:
 
-  It is never settled at commit time. Builders running in parallel each get their own
-  worktree (`run-tooling.md` section 6).
-- **After each commit batch, the committed branch must stand alone.** In a clean
-  worktree of `HEAD`, build from scratch: dependencies, a fresh database from the
-  committed migrations if there is one, and the code loads. If it fails because a commit
-  depends on something not committed, that is a defect of that commit. Fix it before the
-  next unit starts.
-- **Idle agents.** An agent that has reported nothing for 30 minutes and is not inside a
-  `waitfor` or a recorded long job is stopped, and restarted with its brief and its diff
-  so far. `status --order` raises an alert when one of the three units with the most
-  dependents is ready (nothing it waits on) but has had no recorded event for
-  `IDLE_ALERT_MINUTES` (default 20).
+1. **Test the area yourself.** In a clean worktree of `HEAD`, run the acceptance command
+   for every unit of the area, and drive the area's paths end to end as a person would
+   use them (the screens through a browser tool, the commands, the calls), on realistic
+   data, in every form factor the project targets. Keep the evidence: screenshots, the
+   numbers, the outputs.
+   **Time the CI in the same worktree.** `tools/bin/standalone-check --units "<the area's
+   units>" --times <root>/plans/<plan-slug>-ci-<area>.tsv --prev <the previous area's .tsv>`
+   runs every CI target (`STANDALONE_COMMANDS` is the list) and prints each one's seconds.
+   Put the times in the area report. A target 20% slower than at the previous area
+   (`SLOWER`), or over the project's `CI_BUDGET_SECONDS` (`OVER-BUDGET`; optional), is a
+   finding for you with a proposed fix: a cache, a path filter, a split job, affected-only
+   tests. Repair it like a unit, and time it again.
+2. **Fix what it finds before going on.** A failure here is a defect of the area: find
+   its cause (often between units, where no unit review looked), repair it as a unit
+   would be repaired, and test the area again.
+3. **Write the area report** to `<root>/plans/<plan-slug>-area-<area>.md`: what now works, with the
+   evidence; what was measured (times, data read against data shown); the decisions made
+   under ambiguity; the findings accepted without a fix; what is not verified and why.
+4. **Record it and go on**, in the same turn:
+   `plan-guard.py checkpoint --run-id <id> --area <name> --report <that file>`; the controller
+   keeps a copy in the run as `areas/<name>.md`.
+   The next area's units are refused until it is recorded. The reports go into the final
+   accounting; nothing is shown to the user now.
 
-  It also raises an alert in three other cases:
-  - a unit whose last result needs you (a loop stop, quality findings, a refusal) and that
-    has had nothing done since (`DRIVER_ALERT_MINUTES`, default 10);
-  - a job running longer than `LONG_LEG_MINUTES` (default 30);
-  - a job using more cores than its tokens.
+`CHECKPOINT` in `.plan-guard.conf`: `area` (default) is the above; `user` also stops the
+turn at each area for the user's decision (pass their words with `--approval`), for a
+user who asks for that; `none` turns the area gate off.
 
-  Read the alerts after each report. Run long legs in the background and `waitfor` their
-  result, so that a stopped certification wakes you instead of waiting unseen.
-- **Fill the free slots.** After every agent report, count the agents still running. If
-  work is ready and the CPU budget allows, start the next one in order.
-- **Ambiguity that spans units.** Resolve it the way a careful colleague would — from the
-  plan, the code, and the conventions — then log it durably *before* continuing (see
-  below). A unit-local question belongs to `ship-unit`.
-- **Escalation, not hand-back.** The review loop ends by rule, not by exhaustion. At most
-  one full review and three reviews of the changes, and fewer when a loop signal fires.
-  `ship-unit` Step 5 owns the severity gate, the round-1 lenses, the scoped re-reviews,
-  the loop signals and the escalation ladder. When `findings` returns `LOOP_STOP`, follow
-  its route:
-  - `design-review`: you write the state table and fix against it yourself;
-  - `escalate`: a takeover by the next step of the `exceptional` role in `/ship-models`;
-  - `stop`: the unit stops, and its two lines go into the accounting.
+## When the user corrects you
 
-  Do not grind the same brief, and do not return to the user. The same holds for
-  `REPEATING` and for `quality` returning `ESCALATE`.
+A correction that names a class of defect ("queries in a loop", "it reads everything",
+"you invented that rule") is the most valuable signal a run gets, and the easiest to
+waste. In this order:
 
-  The controller counts drift verdicts per unit too, and returns `ESCALATE` rather than
-  letting the loop spin. Past that point the recorded exits are `override` with a reason,
-  or raising `MAX_DRIFT_ATTEMPTS` in the repo's `.plan-guard.conf`.
+1. **Stop starting work.** Running agents finish their current file; nothing new starts.
+2. **Find the cause, not the instance.** It is usually in the design or the process: the
+   plan asked for it, a design note allowed it, a check could not see it, no review lens
+   looked. Say which, with evidence.
+3. **Find every instance** in all the code built so far, with a check proven both ways
+   (it catches a planted case and does not flag correct code). Report the real count.
+4. **Fix the cause first** (the design, the note template, the check, the lens), then the
+   instances, area by area, each reviewed and accepted like any unit.
 
-  A stopped unit, or a plan that re-deriving shows to be wrong in a way that meets the
-  hard-blocker definition, becomes a blocker. You still ship the other units first.
-- **Which units are not delegated at all.** `ship-unit`'s Delegation section owns the
-  criterion (correctness- and security-critical code stays with the orchestrator).
-  Applying it is yours, per unit, before handing the unit over: a unit that meets it you
-  implement yourself.
-- **A one-line status entry per unit in the transcript is fine; a hand-back is not.**
-  Move directly to the next unit in the same turn.
+Do not answer with promises, new prose rules or more agents. Do not say it cannot happen
+again unless a proven check now makes it fail. Apologies are not progress; the fix and
+its evidence are. If the correction shows the plan is wrong, go back to Step 1 for the
+remaining areas.
 
-## Between rounds — measure, then improve the run
+## Checks you build are code
 
-After each round of agent reports, run `run-tooling.md` section 1. In Codex and Antigravity, follow
-its worker-report procedure. In Claude Code, run these steps in order:
+Every check the run relies on (lint rules, speed or data-read checks, certification
+scripts, self-tests) is proven both ways before use: it fails on a planted fault and
+passes on correct code. A check that reports success while its tool reported errors is
+the worst defect a run can have. A check's exception list is reviewed like code: each
+line says why, and an exception list that grows during the run is a finding for you to
+read, not a way to get green.
 
-1. Run `tools/bin/mine` on the round's transcripts, with `--compare` pointing at the
-   previous round.
-2. Act on every proposal: make the tool, fix the brief, make the hook rewrite the call,
-   or move the wait to the background.
-3. Log each action as a decision.
-4. Check that last round's tools were adopted.
+## Between rounds: measure and improve the run
 
-The miner is a script, so this costs one call and a short report, not your context.
-Something that is merely slow counts as a defect too: the longest test files, the
-slowest tool calls and idle agents are in the report next to the failures.
-
-Also read `status --order` once per round. It tells you whether the units with the most
-dependents are moving, and which ones wait, on what, and since when.
+After each round of reports, `run-tooling.md` section 1: run `tools/bin/mine` on the
+round's transcripts with `--compare`; it also writes the report's **Cost** section (tokens,
+turns, median context and an estimated cost per model and per agent, and your share of the
+total). Act on each proposal (a tool, a brief line, a hook rewrite, a background wait) and on
+the driver-share one: over 35% of the cost is "move work out of the driver: batch steps into
+tools, read summaries not files"; log each action, check that last round's tools were
+adopted. Read `status --order` once per round.
 
 ## The decision log
 
-Every decision made under ambiguity goes in the log **as it is made**, not at the end:
+Every decision under ambiguity goes in the log as you make it:
+`plan-guard.py log --run-id <id> --kind decision --unit <U> --text "<what>" --because "<why>"`.
+The transcript is compacted first; the log is append-only and hash-chained. Never reverse
+a logged decision without logging the reversal. A decision that sets a business rule is
+not yours to make: it is a question for the user.
 
-```
-plan-guard.py log --run-id <id> --kind decision --unit <U-ID> \
-  --text "<what you decided>" --because "<why>"
-```
+## Step 6: compound, and the review checklist
 
-The transcript is not a record — it is the first thing the harness compacts, which is why
-decisions made in unit 3 get quietly re-litigated in unit 9. The log is append-only and
-hash-chained, so it can be replayed and cannot be silently rewritten. **Never reverse a
-logged decision without logging the reversal and its reason** — CE's rule for
-user-settled decisions is *"not yours to improve"*; for your own prior decisions the bar
-is lower but the record is mandatory.
+Unless `--no-compound`, run `ce-compound` in the same turn. A `scout` may do the legwork;
+the synthesis and the written file are yours.
 
-## Step 4 — Compound (unless `--no-compound`)
+Then, even under `--no-compound`, update the project review checklist (`REVIEW_CHECKLIST`
+in `.plan-guard.conf`, else `docs/review-checklist.md`). Group the run's blocking findings,
+and the non-blocking ones that recurred, into defect classes. A class that a test or lint
+can catch gets that guard instead of a line; otherwise one line: the class, the check a
+reviewer runs, where it was found. Keep it under about 25 items; remove an item a guard
+now covers. A project without a checklist starts with: states and events nobody thought
+through; an amount or quantity counted twice, or not at all, on a retry; a test that
+cannot fail; trust in client input, and who may do what; a wrong assumption about
+existing data; a refusal with no next step for the person; data read that the answer
+does not need; concurrent writes to one catalog object (`GRANT`, `DROP OWNED`, `CREATE
+ROLE`) with nothing to serialise them; connection-pooler memory per login with no bound;
+a check that can pass while checking nothing (a tool error, an empty set); a privilege or
+trust boundary where a low role writes what a privileged process reads, or anyone can take
+an advisory lock or channel; a retry or refusal state nobody listed (a second call, a crash
+between two steps); a test that uses a shared login, database or state.
 
-Run **`ce-compound`** in the same turn to capture what was learned. The mechanical legwork
-— context scan, related-doc search, classification — can go to a `scout`/`builder`
-subagent (a real `Agent` spawn at `scout`, resolved via the sibling
-`../ship-models/scripts/ship-models.py` as in Step 1 — **set the spawn model argument to that return**); the **synthesis and the written
-solution file are yours**. Never let the durable artifact be drafted by a subagent
-unreviewed.
+## Step 7: read the record, release, account
 
-**Then update the project review checklist** (`REVIEW_CHECKLIST` in `.plan-guard.conf`,
-else `docs/review-checklist.md`; create it if absent). This step runs even under
-`--no-compound`, because it is what makes the next run's round 1 catch what this run
-found late:
+1. `plan-guard.py audit --run-id <id>` and `log --render`: the accounting is built from
+   these, not from memory.
+2. `plan-guard.py release --run-id <id>` on every terminal path. Release is the last
+   controller call; never ship a unit after it (re-`lock` and re-`install-hook` first).
+3. The accounting, the only long message of the run:
+   - each unit with its commit, and everything `audit` flags (an `AUDIT_DRIFT` that is
+     exactly your recorded exceptions is correct; report each);
+   - the plan check (and the user's answer if it was a blocker); each area report;
+   - the delegation mode, and whether reviews were clean-context;
+   - every decision under ambiguity, one line each, so the user can veto it;
+   - review rounds per unit, every `LOOP_STOP` and how it ended, each takeover with the
+     provider, model and effort it ran on (or "same-provider: no second provider here"),
+     whether the design was the cause, and its verify result; findings accepted without a fix and why;
+   - acceptance results per unit and area: what was measured, on what data;
+   - failing tests or checks, reported as failing, with their output;
+   - what could not be verified and why; whether the run was local-only.
 
-1. Read every `findings` file of the run (`<run-dir>/U*-findings-*.json` and
-   `<run-dir>/results/*findings*`) — a `scout` can list them and group titles; the
-   classification is yours.
-2. Group the blocking findings, and the non-blocking ones that recurred, into defect
-   *classes* — "a refusal path writes no audit row", not "U4's reset route is unaudited".
-   A class that appeared in two or more units, or in a late round of one unit, is a
-   checklist candidate.
-3. For each candidate: if a test or lint can catch it mechanically, write that guard
-   instead (or log it as follow-up work) and do not add a checklist line. Otherwise add
-   one line: the class, the check a reviewer runs, and the unit where it was found.
-4. Keep the file under about 25 items. Merge overlapping items. Remove an item whose
-   class has a mechanical guard now or that has not been hit in the last three runs. A
-   checklist that grows without limit bloats every round-1 brief and stops being read.
-5. An item guards the class, not one phrasing of it: write it so a reviewer can apply it
-   to code that looks different from the original.
-
-The checklist is a repo file, so its change is reviewable and shows in the accounting.
-
-**A project with no checklist yet** starts from the classes that measured runs found most
-often. Put them in the file at Step 2b, so the first round already checks them:
-- states and events nobody thought through (what happens to X when Y arrives in state Z);
-- an amount or a quantity counted twice, or not at all, on a retry or a partial failure;
-- a test that cannot fail;
-- trust in client input, and checks of who may do what;
-- a wrong assumption about data that already exists;
-- a refusal or error with no next step for the person who meets it.
-
-## Step 5 — Read the record, release, then account
-
-In that order, and the order matters.
-
-**First read the record, because the accounting is built by reading, not by
-remembering:** `plan-guard.py audit --run-id <id>` for coverage and file-level drift, and
-`log --render` for the decision history. A final accounting reconstructed from a
-compacted context is a plausible-sounding fiction; those two commands are the record.
-
-**Then `release`, on every terminal path** — completion, hard blocker, or abandonment:
-
-```
-plan-guard.py release --run-id <id>
-```
-
-The `commit-msg` hook you installed rejects uncertified commits in the checkout the run
-was locked from for as long as the run is active; commits in other worktrees of the
-repository are not gated. Leaving it armed breaks the next commit someone makes in that
-checkout, so the release belongs on the way out of *each* exit, not only the happy one.
-`release` decides per hook file whether another run still needs it, so it is safe with
-concurrent runs and worktrees.
-
-**Release is the last controller call of the run. Never ship a unit after it.** The run's
-state stays readable afterwards, so `packet`, `verdict` and `override` all still answer —
-but the hook is gone, so nothing enforces the token they mint, and the audit cannot tell
-a commit made under the gate from one made after it was removed. If work turns out to
-remain, re-`lock` the run first (`RESUMED` on byte-identical content) and re-`install-hook`
-before touching anything; that is the recovery, and a released run's commands are not.
-
-`AUDIT_CLEAN` is the goal but **not** the only correct terminal state. An audit whose
-findings are exactly the exceptions you deliberately took and recorded — an `override`,
-an `allow-dependency` — is `AUDIT_DRIFT` **by design**: they count as drift so that they
-get read. Do not loop trying to make such a run come back clean, and never take a second
-exception to silence the first. Report each one and why it is there. Every *other*
-finding is a real divergence to reconcile before you finish.
-
-The accounting is the **only user-facing message of the run**. It contains:
-
-- each unit shipped with its commit sha, plus everything `audit` flags — units with no
-  commit, commits with no unit, uncertified units, files touched that the plan never
-  named, files the plan named that were never touched, content that changed after its
-  verdict;
-- **the delegation mode from Step 1** — whether reviews were clean-context or inline, and
-  any tier that fell back;
-- every decision made under ambiguity, from the log, one line each, so the user can veto
-  — including every `override`, `allow-dependency` and `relock` with its stated reason;
-- review rounds and repairs per unit, from the spawn records. List every `LOOP_STOP`,
-  with its signals, its route (design review, escalation and the model step used, stop)
-  and how it ended. List the non-blocking findings accepted without a fix, and the
-  findings moved to the later list, with the reason for each;
-- what the run measured and changed about itself: the tools made from `mine` proposals
-  and their adoption, brief lines added, and the totals of the last round's report
-  (calls, tokens, test minutes, refusals, waits);
-- what changed in the project review checklist;
-- whether this run was local-only for want of a remote, and therefore what was not pushed;
-- what could not be verified and why;
-- failing tests or builds **reported as failing, with the output** — never dressed as
-  done;
-- per unit, the quality gauntlet results `ship-unit` Step 7 lists — rigor, kill rate,
-  removals, dryer findings, CRAP breaches, skipped legs with reasons — read from
-  `plan-guard.py status` and the log;
-- the hard blocker, if any, in `ship-unit`'s format, with what remains gated by it.
-
-Then output the completion token, **exactly once, as the last thing in the turn**:
-
-```
-<promise>DONE</promise>
-```
-
-It is the machine-checkable signal that this run finished rather than stalled. Emit it
-only after the release and the accounting, never as a prediction, and never a second time
-in the same run. A blocked run that has shipped everything unblocked and released still
-emits it — the token marks the end of the turn's work, not the absence of blockers.
+Then output `<promise>DONE</promise>` exactly once, as the last thing, and only after the
+release and the accounting.
 
 ## Operating notes
 
-- **Cite, don't restate.** Where `ship-unit`, `ce-work` or `ce-plan` owns a rule — the
-  per-unit cycle, worker briefing and discipline, tree inspection, the result schema,
-  plan immutability — read the owner at the step that needs it rather than working from a
-  paraphrase here.
-- **Delegation = context isolation AND cost.** Spend it on keystroke-heavy mechanical
-  units where build/test churn would bloat your context, on a right-sized role. Ambiguity
-  resolution and the final synthesis stay with you: the *judgment* is the deliverable, and
-  your context is where the plan and the review history live. Spawn every agent with an
-  explicit model, resolved per role, and with a reasoning effort matched to its work. In Claude Code both halves are live: one `Agent` spawn per unit, its final report as the return, never re-tasked for another unit — model from the sibling `../ship-models/scripts/ship-models.py resolve` as in Step 1; **set the spawn model argument to that return.**
-- **Role meanings, critical-code, missing-tier, and cross-family review are `ship-unit`'s.**
-  Role → model is `/ship-models`. Read those owners; this skill does not carry a second copy.
-- **The turn is the whole plan.** Outside a wrapper there is no iteration boundary:
-  unit → unit → unit until done or hard-blocked. Inside a relauncher wrapper (a
-  ralph-style loop) the wrapper defines the iteration: ship one unit or a small batch and
-  let it relaunch — the wrapper's boundary is the only place a turn ends between units.
-- Honesty: a unit is not "done" until it is green AND review-clean. Autonomy never means
-  claiming more than was verified.
+- **Cite, don't restate.** `ship-unit`, `ce-work` and `ce-plan` own their rules; read the
+  owner at the step that needs it.
+- **Delegation buys context isolation and cost.** Mechanical, spec-bound work goes to
+  `builder` or a tool; judgment (the plan check, design notes, reading diffs, ambiguity,
+  synthesis) stays with the `orchestrator` role: you for what spans units, the unit
+  orchestrator for its unit.
+- **Honesty.** A unit is done when it is reviewed, read by you, accepted on realistic data
+  and committed. Report exactly that, and no more than was verified.

@@ -1,19 +1,29 @@
 ---
 name: ship-unit
 description: |-
-  One certified implementation iteration, end to end: anti-stub implement →
-  clean-context review → root-fix → quality gauntlet (mutation, duplication,
-  redundant-test removal, CRAP) → conformance verdict → certified commit.
-  Enforces test discipline. Bans placeholder returns, "future pass" /
-  "deferred to followup" comments, skipping providers because the happy path
-  is harder, and silently dropping derived columns. Runs driven by /ship-loop (inheriting its run-id) or
-  standalone on a single feature, where it synthesizes a one-unit plan,
-  locks it, and releases the lock on every exit. Use when implementing one
-  unit, phase, or feature and you want it shipped fully, reviewed in a fresh
-  context, and provably matched to its spec rather than to a paraphrase.
+  One certified unit, end to end: design note → build (no stubs, no invented
+  rules) → clean-context review whose reviewers submit their own findings and
+  verdict → root-fix → acceptance on realistic data through the unit's real entry
+  points → quality legs (mutation and CRAP block only critical code) → the driver
+  reads the final diff → certified commit. Runs driven by /ship-loop (inheriting its
+  run-id) or standalone on one feature, where it writes a one-unit plan, locks it,
+  and releases the lock on every exit. Use when implementing one unit, phase or
+  feature that must be shipped fully, reviewed in a fresh context and proven to work.
 ---
 
-## Codex and Antigravity execution
+## T3 Code execution
+
+When the driver selected T3 Code or the standalone thread exposes its
+orchestration tools, read [T3 delegation](../ship-loop/references/t3-delegation.md)
+from the sibling `ship-loop` installation. In driven mode inherit the recorded
+tier and capabilities. In standalone mode discover them from the current T3
+thread. Use the T3 route for the alternate review lens and any required
+cross-provider re-check. Keep the controller commands and output schemas below.
+A T3-delegated reviewer gets its key in its brief and runs
+`plan-guard.py submit --key` itself, for its findings and its verdict; you never
+write or submit a reviewer's file.
+
+## Native Codex and Antigravity execution
 
 Read this section before applying the Claude Code examples below. Load sibling
 skills from the same installation and Compound Engineering references from the
@@ -27,6 +37,8 @@ record the same artifacts, including results, findings and conformance.
   validate it against the actual tree. For a repair that calls for the same
   worker, use `collaboration.followup_task`; every fresh review gets a new agent.
   If spawning is unavailable or disallowed, use tier B when the shell is available.
+- A reviewer in any harness is keyed and submits its own findings and verdict
+  through its own shell with `plan-guard.py submit --key`.
 - Native Codex workers inherit the driver's model and effort. Skip the Claude
   `ship-models.py` commands and model flags. Report the actual model relationship
   in the accounting. If a distinct model is required for alternate review or a
@@ -41,220 +53,150 @@ record the same artifacts, including results, findings and conformance.
   capabilities are unavailable.
 - Use the harness's progress tool and shell calls for the controller.
   Resolve quality tools from the installed skills directory's sibling
-  `skills.ship-loop-tools`, or from `QUALITY_TOOLS_DIR` when configured.
+  `skills.wonderful-ce-tools`, or from `QUALITY_TOOLS_DIR` when configured.
 
+# Scope: fully inside it, nothing outside it
 
-# No stubs, no shortcuts, no future-pass deferrals
+The scope was settled when the plan was checked against the user's request (`ship-loop` Step 1).
+Inside it, **ship it fully**; outside it, **add nothing**. A builder never cuts scope and
+never widens it.
 
-**Read this section in full before writing any code.** The packet is the contract.
-**Ship it fully.** Stubs and shortcuts are forbidden.
+**Forbidden inside the scope** (any of these = stop and re-read this section):
 
-Every item the unit's spec calls for must be implemented against the reference
-implementation the spec names (when porting). If the spec says "ship feature X," ship
-feature X — not a placeholder, not a happy-path-only version, not a demo-quality stub.
+- a placeholder where the scope asks for behaviour: `{collected: 0}`, `[]`, an empty
+  struct, `501 Not Implemented`, `// TODO: implement`, `panic("not implemented")`, a
+  constant standing in for a computation;
+- comments that defer in-scope work ("left to a future pass", "simplified port", "happy
+  path only", "covering the common case for now");
+- doing the easy providers or cases and skipping the hard ones the scope lists;
+- silently dropping a derived value because deriving it is hard.
 
-## Forbidden patterns (any of these = stop and re-read this section)
+**Forbidden outside the scope:**
 
-- Returning a placeholder value from a handler that is part of the agreed scope:
-  - `{collected: 0}`, `[]`, empty struct
-  - `501 Not Implemented`
-  - `// TODO: implement`
-  - `panic("not implemented")`
-  - any hardcoded constant standing in for a real computation
-- Comments that defer in-scope work:
-  - "left to a future pass"
-  - "deferred to a followup"
-  - "simplified port"
-  - "happy path only — full version later"
-  - "covering the common case for now"
-- Skipping providers because the happy path is harder. If the spec lists X, LinkedIn,
-  TikTok, ship them all. Not just the easy two.
-- Silently dropping derived columns (anomaly, velocity, percentile, …) because the
-  derivation is complex. Port the derivation.
-- Scope-cutting because:
-  - "the UI works without this"
-  - "Python is still running so the data is there"
-  - "we can add this in a followup PR"
-  - "the plan was overspecified"
+- **an invented business rule**: a limit, an amount, a permission, a state change, a
+  required step that neither the plan, the design note nor the user stated. Where the
+  brief is silent on a business rule, stop and report it as a question; do not choose;
+- infrastructure, abstractions or "while I'm here" changes the design note does not ask
+  for.
 
-The plan was not overspecified. The plan is the contract.
+Where the brief is silent on a technical detail (a name, a file layout), follow the
+project's conventions and record the choice in the result.
 
-## What to do when you hit a real blocker
+**A real blocker** (missing credential, a library you cannot resolve, a schema object the
+note assumes that does not exist, a service not yet built) is reported in this format:
+the plan section; the blocker, concretely (error, missing variable, symbol); what you
+tried; two or three options with their trade-offs. Never ship a stub and continue. In
+standalone mode `release` the run before you print it (Step 1). Driven mode returns it to
+the driver, not to the user.
 
-Genuine blockers exist:
-
-- A required credential is missing from the environment.
-- A library version incompatibility you cannot resolve in this PR.
-- A schema column the spec assumes doesn't exist (and you can't add it in this scope).
-- A behaviour that depends on a service not yet ported.
-
-When you hit one, **stop and ask the invoking human**, in this format:
-
-1. Which item in the spec you're blocked on (cite the plan section).
-2. What the blocker is — concretely: error message, missing env var, library symbol.
-3. What you've tried.
-4. Two or three options for how to unblock, with tradeoffs.
-
-Do **not** ship a stub and continue. Do **not** silently descope. Wait for a choice.
-
-**In standalone mode, `release` the run before you print the blocker** — see Step 1. A
-blocker is a terminal path like any other, and the hook you installed stays armed until
-you do, which breaks the next unrelated commit in that checkout.
-
-**Driven mode routes blockers to the driver, not to the user.** Under `/ship-loop` the
-orchestrator owns the hard-blocker decision and ships everything the blocker does not
-gate first; return the blocker in this same format and let it decide.
-
-## The only exception
-
-The human explicitly says, in this conversation, "skip X" / "stub out Y" / "defer Z to a
-followup." That is a scope decision they are making, not one you are making. Even then,
-leave a `// TODO(<reason>)` that names their decision — never a generic "future pass"
-comment.
+The only exception: the user says in this conversation "skip X", "stub Y" or "defer Z".
+Then leave `// TODO(<their decision>)` naming it.
 
 # Test discipline
 
-**Read this section in full before writing or reviewing any test.** Tests are code you
-maintain: each one must earn its place.
+Every builder and reviewer brief quotes this section verbatim.
 
-- **R1.** Every test a unit adds traces to a plan test scenario, an acceptance example,
-  or a defect found in review. A test with no such source is not written.
-- **R2.** One test per behavior. Input variations of the same behavior are one
-  table-driven or parametrized test, not separate copies.
-- **R3.** Setup repeated across a unit's tests is extracted into named builders or shared
-  fixtures before the unit goes to review, and is held to the same duplication standard
-  as production code.
-- **R4.** Do not test framework or library behavior, constants, mock behavior, or the
-  immutability of fixtures passed to pure code.
-- **R5.** A fix round adds a new test only when no existing test or table is the right
-  home for the defect; otherwise it extends one.
-- **R6.** A reviewer may report redundant tests and duplicated test setup as findings
-  whose fix is deletion or consolidation. A "missing test" finding is blocking (critical
-  or high) only when it names an uncovered plan behavior or a surviving mutant; otherwise
-  it is `low`.
-- **R7.** Test support used by more than one unit or area — rigs, factories, seed rows,
-  base data sets, database setup — lives in the project's shared fixtures, not in a copy
-  per area. A unit starts from the shared fixtures. When it needs something they lack, it
-  adds it there. A copy it touches moves there. The duplication leg runs on test code too.
-  In one measured run, 78 test areas had each copied their own helpers: 1,386 clone
-  pairs between tests.
+- **R1.** Every test traces to a plan scenario, a row of the design note's state table, an
+  acceptance example, or a defect found in review. A test with no such source is not
+  written.
+- **R2.** One test per behaviour; variations of one behaviour are one table-driven test.
+- **R3.** Setup repeated across tests is extracted into named builders or shared fixtures
+  before review, and held to the same duplication standard as production code.
+- **R4.** Do not test framework or library behaviour, constants, mocks, or the immutability
+  of fixtures.
+- **R5.** A fix adds a new test only when no existing test or table is the right home.
+- **R6.** Redundant tests and duplicated setup may be reported as findings whose fix is
+  deletion. A "missing test" is blocking only when it names an untested plan behaviour, a
+  state-table row, or a surviving mutant in critical code.
+- **R7.** Test support used by more than one area (rigs, factories, seed rows, database
+  setup) lives in the project's shared fixtures, not in a copy per area.
+- **R8.** A test shown green proves something only if it was also shown red: without the
+  code it covers (through the project's break-to-red helper), or before the fix.
+- **R9.** Tests on tiny data do not prove data access. Volume, data read and time are
+  proven by the acceptance check on realistic data (Step 7), never by a unit test.
 
-**Precedence.** For this unit, R1–R6 replace CE's instruction to supplement every
-scenario category (`ce-plan/references/structure.md`,
-`ce-work/references/implementation-loop.md`,
-`ce-work/references/execution-strategy.md`) and the testing reviewer's demand for a test
-per new branch (`ce-code-review/references/personas/testing-reviewer.md`). Every builder
-and reviewer brief quotes this section verbatim.
+These replace CE's instruction to supplement every scenario category and the testing
+reviewer's demand for a test per new branch.
 
-# Step 0 — Probe the tier, and say which one you are in
+# Step 0: probe the tier, and say which one you are in
 
-**This is the very first action of the unit, before reading anything else.** Do not
-assume a capability from the harness's name; probe it, then state the tier in one line
-and record it:
-
-- **spawn** — can you create a subagent? In Claude Code the probe is concrete: the `Agent` tool in your tool list means spawn yes.
-- **exec** — can you run shell commands, i.e. is `plan-guard.py` runnable at all?
-- **hook** — can a `commit-msg` hook be installed and will it fire (a harness that
-  commits through its own API may bypass it)?
+First action of the unit. Probe, then state the tier in one line and log it as a decision:
 
 | tier | spawn | exec | how the unit runs |
 |---|---|---|---|
-| **A** | yes | yes | in Claude Code, one non-fork `Agent` spawn per role (`subagent_type: "general-purpose"`), never the `fork` type |
-| **B** | no | yes | both **inline**, verdict produced from a re-read of packet + diff **from disk** |
+| **A** | yes | yes | in Claude Code, one non-fork `Agent` spawn per role (`subagent_type: "general-purpose"`), never `fork` |
+| **B** | no | yes | build and review **inline**; the review is a re-read of packet + diff **from disk** |
 | **C** | no | no | prose discipline only; **not certified**, and say so |
 
-**If you realize the `Agent` tool was available after running units in tier B,** those units never had a
-clean-context review, and logging the correction does not supply one. Switch to tier A
-for the rest of the run. Before the final accounting, spawn a clean-context
-`reviewer` on each affected unit's commit, root-fix its findings in a new commit, and
-report those units as reviewed after the fact, not certified by a fresh reviewer.
+Tier B does not skip the review or the verdict; it changes where they happen, and the
+accounting says the reviewer was not a fresh context. Tier C has no packet, token or hook:
+hand back a diff and an honest note that no gate applied. If you find the `Agent` tool
+was available after units ran in tier B, switch to tier A and have those units reviewed
+by a clean-context reviewer before the accounting, reported as reviewed after the fact.
 
-Then, in **one line** in the transcript: the tier, and which of spawn/exec/hook you
-have. In tier A or B, record it durably too — the transcript is the first thing the
-harness compacts:
+# Delegation: roles, critical work, missing tier, model
 
-```
-plan-guard.py log --run-id <id> --kind decision --unit <U-ID> \
-  --text "tier B: exec yes, spawn no, hook yes" \
-  --because "harness exposes no Agent tool"
-```
+This section is the owner; `ship-loop` cites it. `/ship-models` owns only role → model.
 
-**Tier B does not skip the conformance verdict.** Lacking a subagent changes *where* the
-review happens, never *whether* it happens. Produce the verdict from a re-read of the
-packet and the diff **off disk** — `cat` the packet, `git diff` the change — and not from
-what you remember writing, which is the drift the verdict exists to catch. Say plainly in
-the accounting that the reviewer was not a fresh context.
+- **`orchestrator`**: judgment only. The top-level driver (plan check, order, area checks,
+  accounting) and, per unit, a fresh **unit orchestrator** (design notes, repair causes,
+  reading the diff, the verdict, ambiguity). Clerical steps are not its work: they go to the
+  tools (`review-round`, `quality-legs`, `ship-commit`, `standalone-check`, `brief-fill`) or to a
+  `scout`- or `builder`-tier helper (recording a result, merging findings files, filling a
+  brief, running the stand-alone check).
+- **`builder`**: builds to the packet and the design note; writes tests; applies fixes the
+  driver decided. Never designs.
+- **`reviewer`**: clean-context review.
+- **`alternate-reviewer`**: a different model family from `reviewer` where the harness has
+  one; in Claude Code, a different Claude model, and the accounting says so.
+- **`scout`**: bulk search, mapping, log scanning; a small model is allowed.
+- **`exceptional`**: a named escalation list, resolved on purpose, never a redirect. In T3 it
+  is also a provider: the takeover runs on a provider other than the builder's and the
+  recurring reviewers', at high reasoning effort (`ship-models.py resolve --role exceptional --t3`,
+  then `t3-review-target.py`); in a harness with one provider it falls back to this list on the
+  same provider and the accounting says so.
 
-**Tier C must not call its result certified.** With no `exec` there is no packet, no
-token and no hook, so there is nothing to certify with. State that the unit ran
-unguarded, name `--no-guard` as the switch that describes this mode, and hand back a
-diff plus an honest note that no mechanical gate was applied.
+**Critical code** (money, authentication, data isolation, schema migrations, anything that
+deletes) has rigor `critical`: the unit orchestrator writes its design note, the
+`alternate-reviewer` lens is mandatory, and the unit orchestrator reads every line of its
+diff before `read`. A builder
+may type it, from that note.
 
-# Delegation — roles, critical work, missing tier, and spawn model
+**A missing or exhausted role fails closed**: no substitute role, no silent fallback; say
+so in the accounting; recovery is `/ship-models`.
 
-This section is the owner. `ship-loop` cites it. `/ship-models` owns only role → model.
+**Resolve, then spawn.** In native Claude Code the harness is `claude`. In T3 follow the T3
+delegation reference: save the `orchestrator_capabilities` output once per round to the run
+directory, run `ship-models.py resolve --harness t3 --role <role> --roster <file>` and pass the
+returned `target` to `delegate_task`. The cross-provider rule stays: for `alternate-reviewer`,
+takeover and verify, if that target is the author's provider use `t3-review-target.py`. In native
+Codex or Antigravity use the host tool instructions above.
+Outside T3, run `python3` on `../ship-models/scripts/ship-models.py resolve --harness claude --role <role>`
+(path relative to this skill's folder; `--step N` only to walk that role's own list, and
+log it) and pass the returned alias as the `Agent` call's `model`. Do not cache the
+mapping, do not set `SHIP_MODELS_PATH`. A resolve refusal is fail-closed.
 
-**Roles, never vendor names.**
+# Step 1: driven or standalone
 
-- **`orchestrator`** — the driver: plan decomposition, architecture, ambiguity, final
-  synthesis. Not a reviewer and not an implementer.
-- **`builder`** — spec-bound implementation, mechanical refactors, iterating to a green
-  build or test run, writing tests, applying fixes the orchestrator has already decided.
-- **`reviewer`** — clean-context review, same family as the implementer.
-- **`alternate-reviewer`** — cross-provider review. A different family from `reviewer`,
-  not a second copy of it.
-- **`scout`** — bulk search, file mapping, log scanning. A small model (haiku class)
-  is allowed here, as for `builder`; the small-class ban applies to the judgment roles
-  and `/ship-models` enforces it at write time.
-- **`exceptional`** — a named escalation list, resolved on purpose. It does not redirect
-  other roles.
+**Driven**: `/ship-loop` started you as the unit's orchestrator with a `--run-id` and the
+unit (`ship-loop/references/unit-orchestrator-brief.md`). Inherit the run id. Do not `lock`,
+`install-hook` or `release`; the top-level driver owns the run. Start at Step 3, and in the
+steps below read "the driver" as you. Your return is at most 15 lines (Step 9).
 
-Each role is an ordered list. Step 1 is the everyday model. `--step 2` is the next
-model in that same list. Past the last step, stop.
+**Standalone**: a person invoked you on one feature.
 
-**Do not delegate correctness- or security-critical code** — data isolation, auth, SSRF,
-migrations, money. Those stay with the orchestrator so the judgment chain stays short.
+- If `$ARGUMENTS` names a plan with `### U<N>.` units, lock it as it is and pick the unit.
+  A plan of more than one unit that the user has not approved gets `ship-loop`'s plan
+  check first.
+- Otherwise write a one-unit plan (Step 2), and lock it with
+  `--no-plan-check "one-unit plan written from the request"`, then `install-hook`.
+- **`release` on every terminal path** (success, blocker, abandonment):
+  `plan-guard.py release --run-id <id>`. An armed hook breaks the next unrelated commit.
 
-**A missing or exhausted role fails closed.** Do not substitute another role, and do not
-fall back **up** or down. Say so in the accounting. Recovery is `/ship-models`.
+# Step 2: standalone plan (skip in driven mode)
 
-**Independent review in Claude Code.** When a genuinely independent opinion is the point, spawn `alternate-reviewer`, not a second `reviewer`. Claude Code runs only Claude models, so the alternate is a different Claude model, not a different provider — say so in the accounting.
-
-**Resolve, then spawn.** The harness is always `claude`.
-
-Then run `python3` on `../ship-models/scripts/ship-models.py` — resolve that path
-against the same skills root that holds this SKILL.md — `resolve --harness claude --role <orchestrator|builder|reviewer|alternate-reviewer|scout|exceptional>`
-(add `--step 2` or higher only to walk that role's own list, and log it). A shallow
-come-back or a second escalation resolves `exceptional` at `--step 1`, then `--step 2`,
-and logs that choice. **set the spawn model argument to that return.**
-Do not cache a mapping for the run. Do not set `SHIP_MODELS_PATH`. Pass the returned `model` alias as the `Agent` tool's `model` parameter. A resolve refusal is fail-closed: no silent inherit of the orchestrator's model, no silent
-fallback to another role.
-
-# Step 1 — Mode: driven or standalone
-
-**Driven** — `/ship-loop` invoked you, and passed a `--run-id`. You **inherit** it.
-
-- Do **not** `lock`. Do **not** `install-hook`. Do **not** `release`. The driver owns the
-  run's lifecycle; a second lock would fork the run's state, and a `release` would pull
-  the commit-msg gate out from under the driver's remaining units.
-- Start at Step 3 with `packet`.
-
-**Standalone** — a human invoked you directly on one feature or phase.
-
-- If `$ARGUMENTS` names an existing plan file with `### U<N>.` unit headings, lock that
-  file as-is and pick the unit. Do not synthesize over a plan that exists.
-- Otherwise synthesize a one-unit plan (Step 2), `lock` it, `install-hook`, and ship it.
-- **`release` on every terminal path** — success, blocker, or abandonment. The hook you
-  installed rejects uncertified commits in the checkout the run was locked from for as
-  long as the run is active, so leaving it armed breaks the next unrelated commit there. Put the
-  `release` on the way out of *each* exit, not only after the happy path:
-  `plan-guard.py release --run-id <id>`.
-
-# Step 2 — Standalone synthesis (skip in driven mode)
-
-Write the plan to `docs/plans/<YYYY-MM-DD-HHMM>-<slug>-plan.md`. Use this template
-**literally** — the shape is what the controller parses, and the frontmatter is what
-lets it lock:
+Write `<root>/plans/<YYYY-MM-DD-HHMM>-<slug>-plan.md` with this shape (the controller
+parses it; both frontmatter keys are required):
 
 ```markdown
 ---
@@ -266,27 +208,26 @@ execution: code
 
 ## Goal Capsule
 
-<Two or three sentences: what exists now, what will exist after, and why.>
+<What exists now, what will exist after, and why, in the user's words where possible.>
 
 ## Implementation Units
 
 ### U1. <Title>
 
-**Goal:** <one sentence — the observable outcome>
+**Goal:** <one sentence: the observable outcome>
 **Dependencies:** none
 **Files:** `<path/one>`, `<path/two>`
 **Approach:**
 1. <step>
-2. <step>
 **Test scenarios:** <what proves it works, in observable terms>
 
 ## Verification Contract
 
-<The exact commands that must pass, e.g. `make test`, `npm run lint`.>
+<The exact commands that must pass, including the acceptance command for this unit.>
 
 ## Definition of Done
 
-<What "done" means for this unit, in terms a reviewer can check.>
+<What "done" means, in terms a reviewer can check.>
 
 ## Scope Boundaries
 
@@ -297,609 +238,292 @@ Non-goals: <what this deliberately does not touch>
 <Adjacent work that came up and is NOT in this unit.>
 ```
 
-Both frontmatter keys are required together: `lock` refuses
-`artifact_readiness`/`execution` that are present but wrong, so a synthesized plan faces
-the same readiness gate as a hand-written one rather than slipping under it.
+An empty `Files:` list gets one concrete question to the user (name the two or three
+candidate paths). A non-empty `missing_sections` from `packet` is a hard blocker: fix the
+plan, never invent the missing section.
 
-**An empty `Files:` list gets one bounded clarification.** A unit that declares no files
-cannot audit clean: the content check has nothing to fingerprint, so the audit reports
-`missing_content_baseline` for it and the run drifts no matter how good the code is. The
-failure is silence rather than noise — with no declared set, the audit's
-`unexpected_files` check does not run at all, so files the unit was never meant to touch
-are not flagged either. So if you cannot name the files from the request and the code,
-ask the human **once**, concretely: name the two or three candidate paths you think it
-is, and ask which. Then proceed on the answer. Only a request that stays unanswerable
-after that one exchange is a blocker; a vague answer you can resolve by reading the
-codebase is not.
-
-**A non-empty `missing_sections` from `packet` is a hard blocker.** The packet reports
-which of `Goal Capsule`, `Verification Contract`, `Definition of Done` and
-`Scope Boundaries` the plan lacks. Do not proceed with a partial spec and do not invent
-the missing section: a Verification Contract you wrote yourself certifies against your
-own guess. Fix the plan (or ask), then re-`packet`.
-
-# Step 3 — Re-anchor on the packet
+# Step 3: packet and design note
 
 ```
 plan-guard.py packet --run-id <id> --unit <U-ID>
 ```
 
-The controller re-verifies the plan digest, enforces the dependency order, and writes the
-unit's brief by copying the plan **verbatim**.
+The controller re-checks the plan digest, the dependency order, the area checkpoint, and
+writes the unit's brief by copying the plan verbatim. **Read the packet from disk now**,
+even if you think you know the unit: a remembered spec is the drift. Refusals print their
+recovery: `BLOCKED` (unmet dependency; `allow-dependency` only for a deliberate order,
+audited), `CHECKPOINT_NEEDED` (the previous area has not been tested end to end yet, `ship-loop` Step 5),
+`ESCALATE` (drift budget spent: take the unit over, or it is a blocker).
 
-**Read that packet now, from disk, even if you believe you already know this unit.** A
-paraphrased spec *is* the drift. This is the discipline CE applies to its own reference
-files — *"an owner named for re-reading is read again at its step even when already in
-context"* — and the failure `ce-work` names outright: *"context may have been compacted
-to a summary that dropped detail."*
+Then the **design note** (`ship-loop` Step 3, from
+`ship-loop/references/design-note-template.md`: data, states, edges, stated business rules,
+and the traps checklist answered for this unit), unless the unit is trivial. You write it in
+standalone mode and for a critical unit. Restate in one line what the
+unit ships and which files it touches, and continue.
 
-Refusals you may hit here, and the recovery each prints:
+# Step 4: build
 
-- `BLOCKED` on unmet dependencies — ship them first, or, when the order is deliberately
-  wrong, `allow-dependency --run-id <id> --unit <U-ID> --reason "<why>"`. That unblocks
-  this unit only, for the dependencies unmet right now, and is reported in the audit as
-  deliberate drift. It is not a token: the conformance verdict still has to happen.
-- `REFUSED` naming a higher `--attempt` — drift verdicts are counted by the controller,
-  not by you, and the counter does not reset by asking for a lower number.
-- `ESCALATE` — this unit has spent its drift budget. Stop looping: take the
-  implementation over yourself if you have not, and if it still will not converge, this
-  is a blocker for the human — which in standalone mode means `release` first, per the
-  blocker rule above. The two recorded exits are `override` with a reason, or raising
-  `MAX_DRIFT_ATTEMPTS` in the repo's `.plan-guard.conf` — a tracked file, so the change
-  is one reviewable diff.
+**Tier A**: spawn a `builder` (resolved as above) with the `Agent` tool,
+`subagent_type: "general-purpose"`, never `fork`. The brief is a file that starts from the
+run's brief template (`ship-loop/references/run-tooling.md` section 7) and holds:
 
-Then restate, in the transcript, what this unit ships, the plan section and the files it
-touches, and any ambiguity you are resolving. In driven mode, write it and continue —
-do not wait for a reply.
+- the packet path and its contents, verbatim; the design note path; never the spec in
+  your own words;
+- the Scope and Test discipline sections above, verbatim;
+- the project review checklist's path, as requirements;
+- "Build exactly the design note. If it cannot be built as written (a column that does not
+  exist, a statement that cannot use the named key, two rules that contradict), stop and
+  report with the evidence. Where the brief is silent on a business rule, stop and ask.
+  Do not spawn sub-agents; use Edit and Write yourself.";
+- **claim before you write**: `plan-guard.py claim --run-id <id> --unit <U> --file <path>`
+  before creating or changing a file; `CLAIM_CONFLICT` means another open unit owns it:
+  stop on that file and report;
+- **where to work**: its own worktree when units run in parallel; break code to see a test
+  red only through the break-to-red helper or in a copy;
+- **before reporting**: the affected tests through the project's impact-aware runner, the
+  acceptance command for this unit, and the project's finish tool; their output in the
+  return;
+- the closing line: "Return at most 15 lines; the detail goes in your result/findings file."
+  (every brief you write ends with it: builder, repair, review, takeover, verify, scout);
+- the return shape: `ce-work/references/implementation-result-schema.json`, enforced by
+  `plan-guard.py result`. Files outside the declared ones are reported as
+  `scope_expansion`, never committed quietly.
 
-# Step 4 — Implement
+Write the builder's report to the result file yourself and run
+`plan-guard.py result --run-id <id> --unit <U> --file <json>`. Then inspect the tree
+(`git status`, `git diff` against the reported paths): where the report and the tree
+disagree, the tree wins. A new test or fixture beside a declared file, and files matching
+`AUTO_ALLOW_GENERATED`, are accepted and listed by the audit; an edit to an existing test
+never is. **`SCOPE_EXPANSION` halts the unit**: authorize it with a logged decision, or
+re-brief without it.
 
-**Tier A** — spawn an implementer at the **`builder`** role. Resolve harness then
-model per the Delegation section above; **set the spawn model argument to that return.**
-Spawn it with the `Agent` tool: `subagent_type: "general-purpose"`, `model` set to the resolved alias, the brief as the prompt. Never the `fork` type — a fork inherits your whole conversation, the context the implementer must not have.
+Worker discipline is `ce-work`'s: read `ce-work/references/execution-strategy.md` at this
+step (the bounded packet, a fresh worker per unit, the orchestrator inspects the tree).
+`packet` returns `IN_FLIGHT` when the run's limit of units in flight is reached.
 
-**The packet is the brief — pass its path and quote its contents. Never retype the spec
-in your own words.** Around it add only what the packet cannot carry:
+**Tier B**: you build, under the same rules, and write the result JSON yourself.
 
-- the anti-stub section above, verbatim;
-- project conventions, and the instruction to get the build green;
-- that it must **not stop to ask questions**: where the brief leaves something open it
-  makes the conservative choice, records it in its return, and continues. Only a blocker
-  it truly cannot resolve comes back — to you, not to the human;
-- the required return shape: point it at its owner,
-  `ce-work/references/implementation-result-schema.json`, rather than transcribing the
-  fields, and tell it `plan-guard.py result` enforces that schema. Spell out only the
-  part it will otherwise get wrong: work outside the packet's declared files is
-  *reported* as `scope_expansion`, never committed quietly. Report every such path,
-  including new test files and regenerated files: the controller itself accepts a new
-  test or fixture beside declared code, and a file matching `AUTO_ALLOW_GENERATED`, and
-  halts only on the rest. An edit to an **existing** test is never auto-accepted;
-- the project review checklist's path (Step 5), as requirements the code must meet;
-- the Test discipline section above, verbatim;
-- **"YOU are the implementer — use Edit/Write directly; do NOT spawn sub-agents."**
+# Step 5: review in clean contexts; reviewers submit their own results
 
-Under `/ship-loop`, the brief is a file that starts from the run's brief template
-(`ship-loop/references/run-tooling.md` section 7): the tool table and the output rules
-come first. Spawn the agent with one line naming the file. The brief also says:
-
-- **Claim before you write.** Before creating or changing any file, run
-  `plan-guard.py claim --run-id <id> --unit <U-ID> --file <path>`. A `CLAIM_CONFLICT`
-  means another open unit owns the file. Stop work on that file and report it in the
-  return; do not edit it anyway.
-- **Where to work.** Work in the worktree you were given. Break code to see a test go red
-  only through the project's break-to-red helper or in a copy, never by hand.
-- **A lifecycle needs a state table before code.** If the unit adds or changes anything
-  with a lifecycle (an order, a document, a job, a session), write its state and event
-  table first: every state, every event, what each event does in each state, including
-  the refusals and what the user is told. Put it next to the code or in the result. Code
-  and tests follow the table. Most late review findings in measured runs were state and
-  event pairs that nobody had thought through.
-- **Run the cheap quality checks before reporting.** On the changed files, run the quality
-  legs (CRAP, dry, and mutation of the changed lines, through `cpu run`, as in the
-  gauntlet below). Kill or justify the survivors and split the functions over the CRAP
-  threshold before asking for review. Put the leg files' paths in the return. A unit
-  should not reach certification with a complexity breach or a surviving mutant that a
-  builder could have found in minutes.
-- **Finish.** End with the project's finish tool, and put its output in the return.
-
-**In Claude Code the mechanics are:** the `Agent` call above; its final report — in-band, or in the completion notification when it ran in the background — is the worker's self-report. **Write it to the result JSON file yourself and validate with `plan-guard.py result`** rather than trusting a chat-level summary, then inspect the actual tree (`git status` / `git diff` against the reported paths — CE's orchestrator-inspects-the-tree rule). Fix rounds may resume it (Step 5 owns when). Do not hand it another unit. Do not spawn this unit's
-reviewer, or any other unit's worker, while a different unit's implementer is still
-writing this checkout — `packet` returns `IN_FLIGHT` if you try to brief the next one.
-A spawn refusal after one
-correction (bad identifier, capacity) means the dispatch was rejected, not the work
-abandoned: run that unit inline under the same packet, per CE's rejected-dispatch
-classification, and say so in the result and the accounting.
-
-**Compound Engineering references** are under the active plugin’s `skills/` directory, for example `ce-work/references/<file>`. The controller discovers the plugin in Codex’s cache, Claude Code’s installed-plugin manifest or Antigravity’s global plugins. Use `SKILL_ROOT` to point the controller at a separate synced CE tree.
-
-**Worker discipline is `ce-work`'s, not ours.** Read
-`ce-work/references/execution-strategy.md` at this step and apply it as written: the
-bounded-packet rule (`:38`, including *"Do not send 'read the whole plan' as the worker
-prompt"*), the fresh-worker-per-unit invariant and handle binding (`:35`), and
-orchestrator-inspects-the-actual-tree (`:61-65`). Read the owner rather than a paraphrase
-here — when CE tightens those rules, this skill inherits the change. Its parallel-wave
-default does not override `packet`: a shared checkout stays serial unless `packet --wave`
-accepts the pair.
-
-**Tier B** — you are the implementer. Same anti-stub bar, same declared-files boundary,
-same conservative-choice-and-record rule when the packet leaves something open.
-
-Then validate the return:
+**Register each reviewer first**: `plan-guard.py spawn --run-id <id> --unit <U> --role review`
+returns a **key**. Put the key in that reviewer's brief and nowhere else. One call does the
+whole round's set-up: `tools/bin/review-round --run-id <id> --unit <U> --round <N> --lens <L> [--lens <L>...] [--model-note TEXT]`
+writes `reviews/<U>-r<N>.diff` (the unit's diff against `HEAD`, untracked files included,
+`GENERATED_PATHS` left out) and, from round 2, the interdiff against the last round; it
+registers each lens with `spawn --role review` and writes one brief per lens
+(`references/review-brief.md` in `ship-loop`) holding that lens's key and nothing of the
+others. Lenses: `correctness`, `adversarial`, `data-access`, `security`, `human-factors`, `ci`.
+Use `spawn` by hand for repair, takeover and verify. The reviewer itself submits:
 
 ```
-plan-guard.py result --run-id <id> --unit <U-ID> --file <json>
+plan-guard.py submit --run-id <id> --unit <U> --key <key> --kind findings --file <its findings json>
+plan-guard.py submit --run-id <id> --unit <U> --key <key> --kind verdict  --file <its verdict json>
 ```
 
-**Auto-allowed paths do not halt.** `result` accepts, without a relock, a new test file
-or fixture in the directory of a declared file, and any file matching the repo's
-`AUTO_ALLOW_GENERATED` globs (comma-separated, in `.plan-guard.conf`; for generated docs
-and similar derived output). It records them, and `audit` lists them under
-`auto_allowed_files` to be read. Edits to existing tests are excluded on purpose:
-weakening a test to get green is the shortcut this gate exists to stop.
+You never write or edit a reviewer's findings or verdict. You merge the round's
+submissions into one findings file for `plan-guard.py findings`; the controller refuses a
+merge that drops or downgrades a submitted finding (you may add findings). A reviewer
+that returns with zero tool calls did not read the code: spawn a new one.
 
-**`SCOPE_EXPANSION` halts the unit.** It is a stop-and-decide, not a pass: either
-authorize it — log the decision, and if it belongs in the plan at all it goes to
-`## Scope Boundaries → Deferred to Follow-Up Work` — or re-brief the unit without it.
-Record the request either way; scope creep is the one drift a worker will report on
-itself if you give it a channel, and this is that channel. In tier B write the same JSON
-yourself and feed it to `result`: the schema check is not a courtesy to subagents.
+Each reviewer gets the packet, the design note, the diff, the Test discipline section and
+the review checklist. **Round 1 runs every lens that applies, in parallel**, each a fresh
+context:
 
-# Step 5 — Review, then root-fix until clean
+- `reviewer`, **correctness and conformance**; it submits the verdict:
+  `{"unit":"U1","plan_digest":"<from the packet>","verdict":"conforms|drift","extra_work":[…],"missing_work":[…],"notes":"…"}`
+  (both arrays always present: extra and missing are different drifts);
+- `alternate-reviewer`, **adversarial**: the input or state that defeats it; mandatory for
+  critical code;
+- **data access**, when the unit adds or changes any access to a database or other store:
+  the reviewer runs the store's own plan or explain tool for every changed statement on
+  realistic volume and reports data read against data returned, fields read against fields
+  used, any access inside a loop or a function called per row, and any work list that
+  reads closed history. Each is `high` whatever its cost on test data;
+- **security**, when the unit touches authentication, trust boundaries, secrets, data
+  isolation or external input;
+- **human factors**, when the unit has a person-facing surface: every message true in every
+  state, a refusal keeps what was typed and says what to do next, a destructive action can
+  be undone or is confirmed;
+- **CI**, when the unit changes CI configuration (workflows, pipeline or check scripts):
+  every step proves something and nothing passes vacuously, caches and path filters,
+  actions pinned to full SHAs, least permissions.
 
-**Tier A** — review in a **clean-context subagent pinned at `reviewer`**. A fresh context
-reads the diff and the surrounding code in *its* discarded context and returns only
-prioritized findings; in-context spot-checks by a saturating implementer have repeatedly
-missed real Criticals. A reviewer that comes back with zero tool calls did not read the
-code — re-run it. In Claude Code: a non-fork `general-purpose` `Agent` spawn — that is the clean context; the `fork` type would hand the reviewer your whole conversation — at `reviewer`,
-resolved as in the Delegation section (**set the spawn model argument to that return**).
-A shallow come-back or an escalated unit resolves `exceptional`, not a higher step of
-`reviewer`. For a genuinely adversarial review, spawn `alternate-reviewer` — a different model from the implementer's; in Claude Code that is a different Claude model, not a different provider.
-The `Agent` report arrives in-band or as a completion notification; take the verdict JSON from it, and where the text and the tree disagree, the tree wins.
+Every finding carries `severity` (critical|high|medium|low), `reachable` (false when the
+scenario needs input or state no real install produces), `origin` (`fix` when caused by
+the previous round's fix, else `pre-existing`), and where useful `flow` (the user-visible
+flow it is in) and `neighbor` (a repair broke the code next to it). Redundant tests are
+one finding, severity `high`, title starting `near-duplicate:`.
 
-**Tier B** — review inline, but not from memory: re-read the packet and the diff from
-disk first. State that the reviewer was not a fresh context.
+**Blocking** = critical, high, or reachable medium, with a concrete scenario that can be
+written as a failing test. The rest goes to the later list (the decision log, kind
+`note`) with its reason; a pre-existing defect outside this unit's flows becomes its own
+repair item with a next step, first in the queue if it harms people, money or data now.
 
-**Give the reviewer the packet as well as the diff, and require a conformance verdict.**
-Bug review and drift review are different questions: a unit can be correct, tested and
-clean while implementing something the plan never asked for.
+Record each round: `plan-guard.py findings --run-id <id> --unit <U> --file <merged json>`.
+`FINDINGS_CLEAR`: go to Step 7. `FINDINGS_NONBLOCKING`: fix or log each, verify, Step 7,
+no re-review. `FINDINGS_RECORDED`: root-fix (Step 6), then a round-2 review.
+`REPEATING`/`LOOP_STOP`: Step 6.
 
-```json
-{"unit":"U1","plan_digest":"<from the packet header>","verdict":"conforms|drift",
- "extra_work":["…in the diff but not in the plan section…"],
- "missing_work":["…in the plan section but not in the diff…"],"notes":"…"}
-```
+**Rounds 2 and later verify the fixes**, they do not re-sweep. A new clean-context
+`reviewer` (spawned and keyed the same way) gets the previous findings with the cause and
+fix of each, the fix diff, the flows it touches with "what other state reaches this
+line?", the changed functions with their callers, callees and sibling paths, and what
+earlier rounds already read. Do not add new questions to a re-review: they belong in round
+1 or the checklist.
 
-Both arrays must be present even when empty: "extra" and "missing" are different drifts,
-and a reviewer asked only for one reports only that one.
+**Tier B**: review inline from the packet and the diff on disk, write the findings and
+verdict files yourself, submit them with a key from `spawn`, and say in the accounting
+that the reviewer was not a fresh context.
 
-**Review is a sampling process, not a proof.** A fresh reviewer always finds another
-edge case, and each fix widens the surface, so "review until zero findings" does not
-converge — one run spent 32 rounds on 8 units that way. The loop below ends by rule:
-round 1 is the broad sweep, later rounds verify fixes, and only blocking findings
-gate the commit.
+# Step 6: root-fix, and the loop that ends by rule
 
-**Round 1 runs every lens at once.** Spawn these in parallel, in one message, each a
-fresh context, each given the packet, the diff, the Test discipline section, and the
-project review checklist (below):
+**Root-fix every blocking finding** with `root-fix`: the real cause at `file:line`,
+WHAT/WHY/WHERE, no band-aids (silent swallow, guard without a cause, hardcoded fallback).
+Findings in one flow go into one repair. A repair brief gives, per finding, the file and
+line, the cause you traced, and the test that shows it; the builder applies the fix, it
+does not re-diagnose. Fix rounds resume the unit's builder (`SendMessage`), except: a
+`drift` verdict, `REPEATING` with route `new-builder`, a builder whose context was
+compacted, or a fix in another unit's files; those get a new builder. Record every repair
+with `spawn --role repair` first. The reviewer is never resumed.
 
-- `reviewer` — correctness and conformance (it also returns the verdict JSON);
-- `alternate-reviewer` — adversarial: break it, find the input or state that defeats it;
-- a security lens (`reviewer` with a security brief) when the unit touches auth, trust
-  roots, secrets, data isolation, or external input;
-- a human-factors lens (`reviewer` with a UX brief) when the unit has a human-facing
-  surface: panel, chat, voice, messages, confirmations. It checks that every message is
-  true in every state the code can be in, that a refusal keeps what the person typed,
-  and that a destructive action can be undone or is confirmed.
+**Verify in proportion.** Each round: build, the affected tests, and a red-before-green
+check (R8) for every test added or whose target changed. Once, before the verdict: the
+full affected suite, lint and types against the run's base, and the acceptance check.
 
-Tell every lens: redundant or near-duplicate tests are reported as one finding, severity
-`high`, title starting `near-duplicate:`, naming the test ids or files — never deleted by
-the reviewer. That makes it blocking, so it goes back to the builder, and the fix brief
-carries the removal check (quality gauntlet, step 3) for exactly those tests.
+**The loop ends by rule, and there is no fourth review.** Review is sampling: a fresh
+reviewer always finds another edge, and each repair widens the surface. A unit that keeps
+producing blocking findings has a design gap, not a bug list, and another review of it is
+the loop, not a fix.
 
-A lens run late finds what an earlier lens never looked for. In the measured run every
-pre-existing Medium-or-higher found after round 1 came from a lens that had not yet run
-on that unit — never from re-running the same one. Merge the lenses' findings into one
-findings file for the round.
+- **Cap**: one full review and two reviews of changes (`MAX_REVIEW_ROUNDS`, default 3).
+- **Signals** that stop earlier: fix-caused medium-or-worse findings not falling from
+  round 3; a fixed finding returning; medium-or-worse in the same `flow` two rounds in a
+  row; a repair breaking its neighbour; the same blocking finding three rounds in a row
+  (the first repeat routes to a new builder). A `root-fix` that classifies a finding as a
+  design gap is the same signal, earlier.
 
-**Every finding carries a severity, a reachability, and an origin.** Require this from
-every reviewer:
+**On `LOOP_STOP` (route `escalate`) the takeover is next, and nothing else.** The controller
+refuses another review or repair spawn until a takeover is recorded.
 
-```json
-{"severity":"critical|high|medium|low","reachable":true,"origin":"fix|pre-existing",
- "file":"…","line":0,"title":"…","detail":"…"}
-```
+1. **Resolve the takeover's target.** It runs on a **different provider** from the unit's
+   builder and from the reviewers whose findings kept recurring, at high reasoning effort.
+   In T3: the T3 delegation reference and `t3-review-target.py` (a provider different from the
+   author's; `ship-models.py resolve --role exceptional --t3`), and the next unused step of the
+   exceptional list. In plain Claude Code or another harness with one provider: the
+   `exceptional` role (`ship-models.py resolve --harness claude --role exceptional --step <n>`
+   as the controller prints it); the takeover is same-provider and the accounting says so.
+2. **Register it**: `plan-guard.py spawn --role takeover --step <n> --note "provider=<p> model=<m> effort=high avoid=<providers of the builder and the recurring reviewers>"`.
+   A T3 run (`lock --delegation t3`) refuses a takeover with no such note, on a provider in
+   `avoid`, or below high effort; any other run logs the same-provider fallback.
+3. **Brief it** from `ship-loop/references/takeover-brief.md` with `brief-fill`: the packet, the
+   note, every review and repair in order, and optionally your own state table (record it with
+   `plan-guard.py design-review`; it is input for the takeover, never instead of it). Its task:
+   judge whether the design is the cause (yes: redesign the weak part as ONE change, with the
+   state table it writes; no: fix the remaining findings at their cause), prove each changed
+   row red then green, and return a result like a builder. Do not review the unit yourself
+   before it, and do not write the fix yourself.
+4. **Verify**: one `spawn --role verify` review scoped to the takeover's change and table, by a
+   provider different from the takeover's (the same T3 check on its `--note`). It uses the verify
+   template of the same brief.
+5. **`stop`**: if the verify review still has blocking findings the unit stops; two lines for
+   the top-level driver to carry to the user (what breaks, what is proposed). Its only exit is
+   `override` with the user's decision as the reason.
 
-`reachable` is false when the reviewer's own scenario needs input or state no real
-install produces ("only at absurd sizes", "needs malformed config the loader already
-refuses"). `origin` is `fix` when the defect is in, or caused by, the previous round's
-fix.
+Never resume a builder, start a new one or spawn another review to get around a `LOOP_STOP`;
+the controller refuses it.
 
-Two optional fields help the controller see a loop:
-- `"flow"`: the user-visible flow or state machine the finding is in, such as "refund
-  after cancellation" or "password reset";
-- `"neighbor": true`: the defect is in code next to the previous repair, and that repair
-  broke it.
+# Step 7: acceptance and quality legs
 
-Ask every re-review for both.
+After the last review round has no blocking finding, and before the verdict.
 
-**Blocking findings gate the commit; the rest do not.** Blocking = Critical, High, or a
-reachable Medium. Non-blocking = Low, or an unreachable Medium. A blocking finding must
-come with a concrete scenario that can be written as a failing test. A finding without
-one goes to the later list (below) with the reason, whatever its stated severity.
+1. **Rigor**: `plan-guard.py rigor --run-id <id> --unit <U> --level critical|normal|trivial --reason "<why>"`.
+   `critical` for the code the Delegation section names; `trivial` for documentation or
+   configuration only; `normal` otherwise. If the diff crossed into critical code, raise it
+   first.
+2. **Run the legs** on the working tree. One call does all four and assembles the file:
+   `tools/bin/quality-legs --run-id <id> --unit <U> --rigor <level> [--equivalents <file>] [--width <W>]`
+   runs acceptance, mutation (through `cpu run --heavy`), dry and crap in this order, saves each
+   leg's `.out` and `.json` under `<run-dir>/quality/<U>/`, writes `quality.json` there and
+   prints one summary line per leg (status, kill rate and survivors, pairs, max CRAP). It
+   does not record. Files matching `GENERATED_PATHS` are left out of every leg. `--legs crap`
+   repeats one leg. By hand, with `Q="python3 <skills-root>/ship-loop/scripts/quality-run.py"`
+   and `C="--repo <repo> --unit <U> --plan <plan> --run-id <id>"` (each prints a status word,
+   then one JSON leg line):
+   1. **Acceptance** (`$Q acceptance $C`): the project's `ACCEPTANCE_COMMAND` for this unit:
+      its real entry points on realistic data, within the project's budgets. A failure is
+      blocking at every rigor but `trivial`; a project without the command gets a blocking
+      finding unless it states `ACCEPTANCE_GAP_REASON` in `.plan-guard.conf`.
+   2. **Mutation** (`cpu run --width <W> --heavy -- $Q mutation $C --rigor <level>`): under
+      `critical`, every surviving mutant is blocking (kill it with a test or list it under
+      `equivalents` with why no test can kill it); under `normal`, the kill rate is reported,
+      not blocking.
+   3. **Dry** (`$Q dry $C`): duplication pairs, never blocking; reuse the helper or record why
+      not. **Removal** (pytest only): for `near-duplicate:` findings, as the runner documents.
+   4. **CRAP**, last (`$Q crap $C`): a breach blocks under `critical`, is reported otherwise.
+3. **Record**: `{"sha":"<HEAD>","equivalents":[…],"legs":[<each leg file, as is>]}` (the
+   `quality.json` of `quality-legs`) → `plan-guard.py quality --run-id <id> --unit <U> --sha <same> --file <json>`.
+   Record once per real round: every `quality` call is a round, so never submit the same
+   quality data twice.
+   `QUALITY_FINDINGS`: back to the builder like review findings. `REPEATING`: a new builder
+   or a takeover. `ESCALATE`: past `MAX_QUALITY_ROUNDS`, take the unit over.
+4. **Route by the tree**: if the legs changed any file, the change goes through a round-2
+   review and the legs run again on the final tree.
 
-**The later list.** Non-blocking findings the unit does not fix go to the run's later
-list (the decision log, kind `note`), not into another round. A defect that was already
-there (`origin: "pre-existing"`) and lies outside the flows this unit touches becomes
-its own repair item, with a next step. It does not reopen this unit's loop. If it harms
-users, money or data now, it goes first in the queue.
+Reused leg results are reported as reused. A skipped leg is reported with its reason,
+never as clean. Tools: `references/run-tooling.md` in `ship-loop` (the tools venv,
+adapters per language; a language without a mutation adapter gets one written by the
+driver).
 
-- Blocking: root-fix, then review again.
-- Non-blocking only: fix them in one batch, verify with build and the affected tests,
-  and go to the quality gauntlet (below), then the verdict. No re-review. A non-blocking
-  finding you decline to fix is logged with its reason; `verdict` lists them in the log,
-  so the accounting shows them.
+# Step 8: read, verdict, commit
 
-`plan-guard.py findings` applies this rule (`FINDINGS_NONBLOCKING` means no re-review),
-and `verdict` refuses while the last recorded round still has blocking findings.
+1. **Read the final diff yourself** (the unit orchestrator; standalone: you) and record it:
+   `plan-guard.py read --run-id <id> --unit <U> --note "<what you checked>"` (at least 120
+   characters, a few sentences: the data each statement reads, the states handled, what you would refuse).
+   Any later change to the unit's files needs a new read.
+2. **Verdict**: `plan-guard.py verdict --run-id <id> --unit <U>` takes the reviewer's
+   submitted verdict. It refuses a stale plan digest, a `conforms` that contradicts its own
+   findings, an open blocking round, an unclean or missing acceptance leg, and a missing
+   read; on success it mints the commit token. `VERDICT_DRIFT` goes back to Step 6 like a
+   critical finding; never to a commit.
+3. **Commit** by path: exactly the unit's declared files plus its claims
+   (`plan-guard.py claims --run-id <id> --unit <U>`), never `git add -A`. One call does it:
+   `tools/bin/ship-commit --run-id <id> --unit <U> --message-file <file> [--coauthor "Name <email>"]`
+   takes the token, refuses (and lists) any changed path the unit does not cover, commits exactly
+   those paths through a temporary index, adds the trailers and the co-author line you give,
+   resets the real index for those paths and prints `<sha> <n> files`; it never pushes. By
+   hand: mirror the repo's commit style; add the two required trailers:
 
-**Rounds 2 and later verify the fixes; they do not re-sweep the unit.** Each is a new
-clean-context `reviewer`, briefed with:
+   ```
+   Plan-Unit: U1
+   Ship-Token: <token from plan-guard.py verdict>
+   ```
 
-- the previous round's findings and, for each, the cause you traced and the fix;
-- the fix diff (`git diff` against a snapshot taken before the fixes);
-- the states and flows the fix touches, with one question per flow: "what other state
-  can reach this line?";
-- the list of files earlier rounds already read, with the instruction to re-read only
-  what changed;
-- the instruction to mark each finding `origin: "fix"` or `"pre-existing"`, and
-  `neighbor` and `flow` as above;
-- the scope: the changed functions, **their callers and callees, and sibling paths that
-  do the same job** (the interactive and the autonomous path, the save and the reset
-  route, the boot read and the live read). Not just the changed lines — a fix that moves
-  a check or changes a contract breaks code outside its own diff, and two of this run's
-  later findings were exactly that;
-- the instruction: confirm each fix is correct and complete, and find defects in that
-  scope.
+   A refused token means no clean verdict: back to Step 6, never `--no-verify`. A commit
+   that must land without a verdict uses `plan-guard.py override --run-id <id> --unit <U> --reason "<why>"`,
+   which the audit reports. **Never push or create a remote** unless the user says so.
+   Never touch the plan file; a scope change is `relock --acknowledge`.
 
-Scope limits what the reviewer hunts, not what gets fixed: a blocking finding a re-review
-reports anywhere is fixed. **Do not add new questions to a re-review brief.** "Also
-consider ids with spaces" turns verification into a fresh sweep and restarts the
-sampling. A question worth asking belongs in round 1, or in the checklist.
+# Step 9: close out
 
-**Stop the loop by rule: the cap, the signals, the ladder.** In a measured run, 47 of 88
-units went past four review rounds, and the worst had 35 reviews and 38 repairs. From
-round 2 on, 79-90% of the findings were caused by the previous repair, and the rounds
-after the fourth cost a third of all agent tokens. A unit that keeps producing blocking
-findings has a design gap, not a bug list. More repairs make it worse.
+**Driven**: return to the top-level driver **at most 15 lines**: the unit and its commit sha
+(or the blocker in the format above), the verdict, the acceptance result (what was measured, on
+what data), the decisions you logged, and anything for the user. The detail stays in the run dir
+and the log; do not paste files. Do not audit or release.
 
-- **Count every agent.** Before spawning any review, repair, takeover or verify agent,
-  record it: `plan-guard.py spawn --run-id <id> --unit <U-ID> --role
-  review|repair|takeover|verify`. Register each lens of round 1 as a `review`. Reviews
-  spawned together, with no repair and no recorded round between them, count as one
-  round. The controller counts rounds from these records, however the findings files
-  are named. It refuses a review the ladder does not allow, and the refusal prints the
-  step to take instead.
-- **The cap.** One full review, then at most three reviews of the changes:
-  `MAX_REVIEW_ROUNDS` in `.plan-guard.conf`, default 4.
-- **The signals.** Any one of these stops the loop before the cap:
-  - `fix-not-falling`: from round 3, the count of fix-caused findings of medium or worse
-    is not falling;
-  - `returned`: a finding comes back after an earlier round had it fixed;
-  - `same-flow`: medium-or-worse findings in the same `flow` two rounds in a row;
-  - `neighbor`: a repair broke the code next to it;
-  - `repeating`: the same blocking finding in three rounds in a row. The first repeat is
-    `REPEATING`, route `new-builder`; a new builder that repeats it again is a loop.
-
-  A `root-fix` that classifies a finding as `design-gap` is the same signal, earlier:
-  take the design review then.
-
-When the cap or a signal is hit, `findings` returns `LOOP_STOP` with its `signals` and a
-route. Climb the ladder, one step at a time:
-
-1. **Route `design-review` — you, not a builder.**
-   1. Take the unit over (no builder resume). Read every review and repair of the unit in
-      order.
-   2. Write the state table for the flows under fire: every input class and every state
-      it can arrive in (unread, failed, malformed, empty, concurrent, outage, retried).
-      For each, what must happen: what is stored, enforced, shown, and said.
-   3. Fix against the table once, covering every row, with a test per row that changes,
-      shown red before the fix and green after.
-   4. Record it: `plan-guard.py design-review --run-id <id> --unit <U-ID> --file <table>
-      --reason "<the design cause, in two sentences>"`.
-   5. Spawn one review, which checks the code against the table.
-2. **Route `escalate` — a takeover one step up the `ship-models` ladder.** Run the
-   command the controller prints in the detail's `resolve` field. It is `ship-models.py
-   resolve --harness claude --role exceptional --step <n>`, with `<n>` in `step`. A unit
-   that escalates a second time gets the next step. Then record the spawn with `spawn
-   --role takeover --step <n>`. Spawn it with the resolved model and high effort, as a
-   takeover, not as another repair. Its brief holds:
-   - the unit's packet;
-   - every review and repair of the unit, in order;
-   - your state table;
-   - the flows and tables the findings touch;
-   - the task: find the design cause behind the pattern of findings, and either rewrite
-     the weak part as one coherent change, or propose a split of the unit.
-
-   Every flow it changes gets a test, shown red before and green after. Then record one
-   `spawn --role verify` and run that review, by a fresh `reviewer`, scoped to the
-   takeover's change and the flows it names.
-3. **Route `stop`.** The verify review still has blocking findings, or the takeover
-   proposes a split or a plan change. The unit stops. Write two lines for the driver to
-   carry to the user: what breaks, and what is proposed. Ship every unit it does not
-   gate. The only exit from a stopped unit is `override` with the user's decision as its
-   reason.
-
-Do not resume a builder, start a new one, or spawn another review to get around a
-`LOOP_STOP`. The controller refuses another review and the verdict until the ladder's
-step is recorded. It refuses every spawn once the unit has stopped. Grinding past the
-ladder is exactly the loop it exists to stop.
-
-**Root-fix every blocking finding.** Apply `root-fix`: trace the real cause (cite
-`file:line`), name WHAT/WHY/WHERE, reject band-aids — silent swallow, nil-guards without
-cause, `!important`, hardcoded fallbacks. Trivial, surgical or correctness-sensitive
-fixes you apply yourself; non-trivial mechanical ones go to a `builder`.
-
-**Verify each round in proportion; verify fully once.** Within a round: build, the
-affected packages' tests, and the negative control (mutation) for every test that was
-added in that round **or whose target code the round changed** — a fix under an
-existing test can make that test vacuous without anyone touching the test. Before the
-verdict, once: the full suite, race, lint against the run's base, and every negative
-control the unit claims. The verdict's fingerprint is taken after that, so nothing
-uncertified lands.
-
-**The project review checklist.** If `.plan-guard.conf` sets `REVIEW_CHECKLIST`, or
-`docs/review-checklist.md` exists, pass its path to the builder (as requirements) and to
-every round-1 lens (as checks). It holds the defect classes this project's reviews keep
-finding. A unit that ships one of them gets the same finding in every unit until it is
-written down; `ship-loop`'s compound step keeps the file current.
-
-**Fix rounds resume this unit's builder by default.** It already holds the file map and
-its own reasoning, and the findings are external feedback, not self-review. In Claude Code, send the fix brief to the same agent with `SendMessage` (its agent ID from the first spawn) instead of spawning.
-Record each fix round with `spawn --role repair` first, resumed or new.
-The brief is yours: the finding, and the cause you traced — the builder applies the fix,
-it does not re-diagnose. A repair brief starts where the problem is. For each finding it
-gives:
-- the file and line;
-- the cause you traced;
-- the test that shows the problem (or the failing scenario to write as that test).
-
-Findings in the same flow go into one repair, not one each. The repair re-runs the tests
-of every flow it touched: the project's impact-aware runner on its changed files. It also
-checks the unit's state table if there is one. In a measured run, the median repair made
-15 calls before its first edit, re-finding what the review had already found. Spawn a
-**new** `builder`, resolved as in the Delegation section, when any of these hold:
-
-- the verdict was `drift` — the approach is wrong, and its author will defend or patch it;
-- `findings` returned `REPEATING` with route `new-builder`;
-- the builder's context is large or has been compacted, so its memory of the unit is a
-  summary;
-- the fix lands in files another unit owns.
-
-The reviewer is never resumed: every re-review is a new clean-context agent. Keep the
-builder open until this unit has a clean verdict; close it at commit.
-
-**Record every review round before you fix it.** Write the round's merged findings as
-`{"unit":"<U-ID>","findings":[{"file":"…","title":"…","severity":"…","reachable":true,"origin":"…"}]}`
-(an empty list when the review is clean) and run
-`plan-guard.py findings --run-id <id> --unit <U-ID> --file <json>`. A finding with no
-severity counts as blocking. The controller compares this round's blocking findings with
-the last round's, ignoring line numbers and wording noise.
-
-- `FINDINGS_CLEAR` — go to the quality gauntlet, then the verdict.
-- `FINDINGS_NONBLOCKING` — batch-fix or log each, verify, go to the quality gauntlet. No
-  re-review.
-- `FINDINGS_RECORDED` — blocking findings: root-fix, then a round-2+ re-review.
-- `REPEATING` — a blocking fix did not take. Route `new-builder` spawns a new builder
-  instead of resuming.
-- `LOOP_STOP` — the cap or a loop signal was hit. Follow its route (`design-review`,
-  `escalate`, or `stop`) as described above. The cap is `MAX_REVIEW_ROUNDS` in
-  `.plan-guard.conf` (default 4).
-
-A `VERDICT_DRIFT` with `repeating: true` is the same signal as `REPEATING`, for plan
-drift. Log the route you took.
-
-**Quality gauntlet — after review is clean, before the verdict.** Review is judgement;
-the gauntlet measures the changed code mechanically. It runs once the last review round
-has no blocking findings, and it is not optional: a unit whose legs did not run is
-reported as such.
-
-1. **Rigor.** Before the first quality round record it — `quality` refuses without one:
-   `plan-guard.py rigor --run-id <id> --unit <U-ID> --level critical|normal|trivial --reason "<why>"`.
-   Use the plan's explicit rigor if it sets one; else `critical` for code the Delegation
-   section keeps with the orchestrator, `trivial` for documentation or configuration only,
-   `normal` otherwise. Judge it against the actual diff: if the change crossed into
-   critical code that the recorded rigor did not account for, record the new level first.
-   `critical` makes every surviving mutant (and a `partial` mutation run) a `high`
-   finding; `normal` raises one `high` finding when the kill rate is under
-   `MUTATION_KILL_THRESHOLD` (default 90); `trivial` skips mutation. The other legs run at
-   every rigor.
-2. **Run the legs** on the working tree, in this order. Resume the unit's builder with
-   `SendMessage` to run them and act on them (tier B: you do). With
-   `Q="python3 <skills-root>/ship-loop/scripts/quality-run.py"` and
-   `C="--repo <repo> --unit <U-ID> --plan <plan> --run-id <id>"`, each runner prints a status word and
-   then one JSON leg; `| tail -n 1 > <dir>/<leg>.json` keeps the leg. `<dir>` is outside
-   the work tree (e.g. `<run-dir>/quality/<U-ID>/`), so the measured tree stays clean.
-   With `--run-id`, mutation, dry and CRAP keep each file's complete result in the run's
-   state folder: a rerun after a fix measures only the files whose key changed (the file,
-   the tests that run for it, the settings, the tool's version) and reuses the others. The
-   leg reports each file under `cache.files` as `cached: true` (reused) or `false`
-   (measured now); its totals combine both. Report reused results as reused, never as
-   freshly measured. `--no-cache` measures everything again; use it only when a reused
-   result is in doubt, and say why.
-   1. Mutation — `<skills-root>/ship-loop/tools/bin/cpu run --width <W> --heavy -- $Q
-      mutation $C --rigor <level>`. The mutation workers are the `W` tokens the job
-      holds, and the project's test command runs with one worker inside each one
-      (`SHIP_INNER_WORKERS=1`), so the total stays within the run's CPU budget. If the
-      builder already ran this leg at build time and the tree has not changed since, its
-      leg file is reused rather than run again. Kill each survivor with a
-      test, per Test discipline, or list it under `equivalents` as
-      `{"site":"file:line original -> mutant","reason":"<why no test can kill it>"}`.
-      The mutation budget is `MUTATION_TIME_BUDGET_SECONDS` (default 600); past it the
-      leg reports `partial`.
-   2. Dry — `$Q dry $C` (pairs scoring at least `DRY_THRESHOLD`, default 0.82). A
-      production pair: reuse the helper, or record why not. A test-test pair goes to step 3.
-   3. Removal (pytest only) — for each test-test pair and each `near-duplicate:` review
-      finding, map the line ranges to pytest node ids, exempt a test that alone checks a
-      plan-stated behaviour, and run `$Q removal $C --baseline <dir>/mutation.json
-      --candidate <node id> --exempt <node id>=<reason>` (repeat both flags). Delete only
-      the tests it lists as `removable`, then run mutation again. `flagged` and
-      `unreached` candidates stay.
-   4. CRAP, last, on the final tree — `$Q crap $C`. A changed function scoring above
-      `CRAP_THRESHOLD` (default 30) is simplified or split; one whose complexity is at or
-      under `CRAP_TEST_FIX_MAX_COMPLEXITY` (default 6) may be brought under by tests
-      instead. Any code change reruns the legs from step 1; the rerun runs only what
-      changed.
-
-   An `ERROR` word or an empty leg file means the runner failed: read its message, and if
-   the leg cannot run, record it as `skipped` with that reason. A missing tool comes back
-   as a `skipped` leg on its own.
-3. **Record.** The builder returns the leg file paths and its `equivalents`; you write the
-   quality file and record it, as with `result` — the controller judges the legs, not a
-   chat summary:
-   `{"sha":"<git rev-parse HEAD>","equivalents":[…],"legs":[<each leg file's contents, as is>]}`,
-   then `plan-guard.py quality --run-id <id> --unit <U-ID> --sha <same sha> --file <json>`.
-   Severities it assigns: `high` for a surviving mutant under `critical`, a kill rate
-   under the threshold (`normal`), a `partial` run under `critical`, and a CRAP breach; `low` for
-   dryer pairs, removal candidates it could not decide, and a CRAP score of N/A. A `dry`
-   or `removal` leg never blocks.
-   - `QUALITY_CLEAR` — nothing blocking.
-   - `QUALITY_SKIPPED` — no leg evaluated the code. Skipped with a reason is not clean:
-     report each reason.
-   - `QUALITY_FINDINGS` — blocking findings go back to the builder exactly like blocking
-     review findings: your fix brief via `SendMessage`, root-fixed, tests per Test
-     discipline.
-   - `REPEATING` — a blocking finding repeats the previous round of its kind. Do not
-     resume the builder with the same instruction: spawn a new builder or take the unit
-     over.
-   - `ESCALATE` — blocking findings past `MAX_QUALITY_ROUNDS` (default 3, per leg kind,
-     separate from `MAX_REVIEW_ROUNDS`). Stop looping: take the unit over, or log a
-     decision for the finding and raise the cap in `.plan-guard.conf`.
-4. **Route by the tree, not the word.** If the gauntlet changed any file (tests added to
-   kill survivors, tests deleted by the removal check, duplicates refactored) or returned
-   `QUALITY_FINDINGS`, the changed tree goes back through review (a round-2+ scoped
-   re-review of those changes), and the legs run again on the final reviewed tree before
-   `verdict`. Only a pass that changed nothing and returned `QUALITY_CLEAR` or
-   `QUALITY_SKIPPED` goes straight to the verdict.
-
-`QUALITY_HARD_GATE` (default off) in `.plan-guard.conf` makes `verdict` itself refuse
-until the last review round and the last round of each quality kind have no blocking
-findings, and every applicable leg — mutation unless `trivial`, dry, crap — has a
-recorded round (ran, partial, or skipped with a reason). With it off, this skill is the
-gate.
-
-The legs need `mutator`, `dryer` and `crapper` in the tools venv, which
-`quality-run.py` finds in `skills.ship-loop-tools` beside the skills root (`QUALITY_TOOLS_DIR` points elsewhere, for a checkout of the
-skill outside the skills folder); that venv needs Python 3.11+. The scripts themselves run
-under plain `python3`. PHP, JavaScript and CoffeeScript get the dry leg from `jscpd`, which
-`ship-loop/tools/scripts/jscpd-sync.py` installs beside that venv; only JavaScript of
-those has a CRAP leg. A language the `mutator` tool does not read gets its mutation leg
-from an adapter module in `ship-loop/scripts/mutation_adapters/`, one per mutation tool,
-with the contract in `quality-run.py`. When a project's language has none, the driver
-writes one (`ship-loop/references/run-tooling.md` section 2). A leg skipped as
-"unsupported language" is a gap to close, not a result. `quality` records it as a blocking finding, and so is a leg skipped because its adapter cannot run, its tool is missing, or its coverage tooling is missing. A trivial unit is exempt, and so is a project that states `MUTATION_GAP_REASON` in `.plan-guard.conf`. CoffeeScript is compared by exact token
-sequence only. Further duplication tools are modules in `ship-loop/scripts/dry_adapters/`.
-
-**Every code-changing pass happens before Step 6.** `verdict` fingerprints the declared
-files at the moment it runs, and the audit compares what landed against that fingerprint.
-A fix applied *after* the verdict is a change nobody certified, and the audit reports it
-as exactly that.
-
-# Step 6 — Verdict, then commit
-
-```
-plan-guard.py verdict --run-id <id> --unit <U-ID> --file <json>
-```
-
-It refuses a stale `plan_digest` — proof the reviewer read the *locked* plan, not a
-remembered one — refuses a `conforms` verdict that contradicts its own findings, refuses
-a unit with no recorded review round or whose last round still has blocking findings
-(with `QUALITY_HARD_GATE` on, also an unclean gauntlet), and on success mints the
-**commit token**. Non-blocking findings open at that point are
-written to the log, so the accounting lists them.
-
-`VERDICT_DRIFT` routes back to Step 5, exactly like a Critical finding: drift is a
-defect, not a preference. **Never route a drift verdict to a commit.** Re-read the plan
-section, re-derive the approach from the code, and fix it — then re-review and re-submit.
-The controller counts each drift and will `ESCALATE` rather than let the loop spin.
-
-Then commit. Stage **by path** — only this unit's files, never `git add -A`, so unrelated
-uncommitted work stays untouched. The unit's files are exactly its declared files plus
-its claims (`plan-guard.py claims --run-id <id> --unit <U-ID>`), never a result list
-taken whole. The `commit-msg` hook refuses a staged file that another open unit claims,
-and a file this unit neither declares nor claims. The recovery it prints is `claim`, or
-leaving the file to its owner. Follow the repo's existing commit convention (mirror
-`git log --oneline`); add no model or `Co-Authored-By` trailer unless the repo already
-uses one. **Two trailers are required and are the exception to that rule** — they are
-machine-readable run state, not attribution:
-
-```
-Plan-Unit: U1
-Ship-Token: <token from plan-guard.py verdict>
-```
-
-The `commit-msg` hook rejects the commit if they are missing or the token does not match.
-If the token is refused, this unit has no clean verdict — go back to Step 5 rather than
-reaching for `--no-verify`. When a commit genuinely must land without a verdict,
-`plan-guard.py override --run-id <id> --unit <U-ID> --reason "<why>"` mints one and writes
-the reason into the decision log **and into the audit**, so the exception is read rather
-than discovered.
-
-**Never push, and never create a remote,** unless explicitly told to: those are the
-human's decisions.
-
-**Do not touch the plan file.** Progress is the commit trailer; `audit` derives coverage
-from git. The only sanctioned mid-run plan edit is a deliberate scope change through
-`relock --acknowledge "<reason>"`, which expires the certification of every unit whose
-spec moved.
-
-# Step 7 — Close out
-
-**Driven mode** — return to the driver: the unit, its commit sha, the verdict, and
-anything you logged. Do **not** audit, do **not** release; the driver owns both.
-
-**Standalone mode** — audit, then release, then account:
-
-```
-plan-guard.py audit --run-id <id>
-plan-guard.py release --run-id <id>
-```
-
-`AUDIT_CLEAN` is the goal, but it is **not** the only correct terminal state. An audit
-whose findings are exactly the exceptions you deliberately took and recorded — an
-`override`, an `allow-dependency` — is `AUDIT_DRIFT` **by design**: those count as drift
-so that they get read. Do not loop trying to make such a run come back clean, and do not
-reach for a second exception to silence the first. Report the findings and why each one
-is there. Every *other* finding — a unit with no commit, a commit with no unit, files
-touched that the plan never named, content that changed after the verdict — is a real
-divergence to reconcile before you finish.
-
-Then state: what shipped with its sha; what `audit` flagged and why; every decision you
-made under ambiguity (from `log --render`, one line each, so it can be vetoed); what
-could not be verified and why; and any failing test or build **reported as failing, with
-its output**; and, per unit, the quality gauntlet: the rigor and its reason, the kill
-rate with survivors and recorded equivalents, tests deleted by the removal check, `dryer`
-findings and their disposition, CRAP breaches, and every skipped leg with its reason
-(from `plan-guard.py status --run-id <id> --unit <U-ID>` and the log). A leg skipped with
-a reason is reported as skipped, never as clean. A unit is not done until it is green,
-review-clean, and has no blocking quality finding open. Never claim more than was
-verified.
+**Standalone**: `plan-guard.py audit --run-id <id>`, then `release`, then state: what
+shipped with its commit; what `audit` flagged and why (recorded exceptions are expected
+drift; anything else is reconciled first); every decision under ambiguity, one line each;
+the acceptance result and what it measured; the quality legs with skipped ones and their
+reasons; what could not be verified; failing tests or checks, as failing, with output. A
+unit is done when it is reviewed, read, accepted on realistic data and committed. Never
+claim more than was verified.
 
 # Operating notes
 
-- **Cite, don't restate.** Where `ce-work` or `ce-plan` owns a rule — worker briefing,
-  worker discipline, tree inspection, the result schema, plan immutability — read the
-  owner at the step that needs it. A second copy of a rule drifts independently from the
-  original (`ce-plan/references/plan-sections.md:365`), which is the failure this skill
-  exists to prevent in code.
-- **The controller ships with `ship-loop`, not with this skill.** Resolve it, and
-  `quality-run.py` beside it, as a sibling: `<skills-root>/ship-loop/scripts/`, where
-  `<skills-root>` is the directory that holds this skill's folder. Every refusal it prints
-  carries its own recovery command; a refusal is a gate to satisfy, never a reason to
-  stop.
-- **Log decisions durably as you make them**, not at the end:
-  `log --run-id <id> --kind decision --unit <U-ID> --text "<what>" --because "<why>"`.
-  The transcript is not a record — it is the first thing the harness compacts. The log is
-  append-only and hash-chained. Never reverse a logged decision without logging the
-  reversal and its reason.
-- **Role → model is `/ship-models`.** Resolve via `ship-models.py` as in the Delegation
-  section; do not keep a mapping table in this file. Workers never `set` or `reset`.
+- **Cite, don't restate.** `ce-work` and `ce-plan` own worker briefing, tree inspection,
+  the result schema and plan immutability; read them at the step that needs them.
+- **The controller ships with `ship-loop`**: `<skills-root>/ship-loop/scripts/plan-guard.py`
+  and `quality-run.py`. Every refusal prints its recovery.
+- **Log decisions as you make them**: `plan-guard.py log --run-id <id> --kind decision --unit <U> --text "<what>" --because "<why>"`.
+  A decision that sets a business rule is a question for the user, not a log line.
+- **Role → model is `/ship-models`**; workers never `set` or `reset` it.

@@ -4,7 +4,7 @@
 # No real agent is spawned. The script plays the driver's commands in the order
 # ship-loop/SKILL.md, ship-unit/SKILL.md and references/run-tooling.md give them,
 # and asserts the controller's status word (line 1) and exit code for each one.
-# Eight scenarios, one PASS/FAIL/SKIP line each; exit status 1 if any failed. Where the
+# Nine scenarios, one PASS/FAIL/SKIP line each; exit status 1 if any failed. Where the
 # skill text and the controller disagree, the script lists it under "FINDINGS".
 #
 # Usage: dry-run.sh            (set TMPDIR to put the throwaway project elsewhere)
@@ -34,9 +34,9 @@ export SHIP_LOOP_RUNS_ROOT="$WORK/runs"
 export CPU_POOL_DIR="$WORK/cpu-pool"
 # quality-run.py finds its tools venv as a sibling of the skills root; a checkout
 # outside an installed skills folder has none, so look in the Claude Code location.
-if [ -z "${QUALITY_TOOLS_DIR:-}" ] && [ ! -d "$(dirname "$SKILL")/../$(basename "$(dirname "$SKILL")").ship-loop-tools" ] \
-   && [ -d "$HOME/.claude/skills.ship-loop-tools" ]; then
-  export QUALITY_TOOLS_DIR="$HOME/.claude/skills.ship-loop-tools"
+if [ -z "${QUALITY_TOOLS_DIR:-}" ] && [ ! -d "$(dirname "$SKILL")/../$(basename "$(dirname "$SKILL")").wonderful-ce-tools" ] \
+   && [ -d "$HOME/.claude/skills.wonderful-ce-tools" ]; then
+  export QUALITY_TOOLS_DIR="$HOME/.claude/skills.wonderful-ce-tools"
 fi
 RUN="dry-run"
 LAST_OUT=""
@@ -51,15 +51,64 @@ finding() { printf -- '- %s\n' "$*" >>"$FINDINGS_FILE"; }
 expect() {
   local want_word="$1" want_exit="$2" rc word
   shift 3
+  prepare "$@"
   set +e
   LAST_OUT="$("$@" 2>"$ERR")"
   rc=$?
   set -e
+  keep_key "$@"
   word="$(printf '%s\n' "$LAST_OUT" | sed -n '1p')"
   [ "$rc" = "$want_exit" ] || fail "$* -> exit $rc (wanted $want_exit); word=$word; stderr=$(head -c 400 "$ERR")"
   [ "$word" = "$want_word" ] || fail "$* -> word '$word' (wanted '$want_word'); stderr=$(head -c 400 "$ERR")"
 }
 # jq over line 2 (the JSON detail) of the last command
+# The reviewer's side of the controller's rules. A spawn prints the reviewer's key; the
+# reviewer submits its own findings and verdict with it; the driver records that it read the
+# diff before a verdict. This script plays the driver and its reviewers, so before a findings
+# round it submits the round's file for each spawn that has not, and before a verdict it
+# spawns a review, submits the verdict file as that review's and records a read.
+guard_parts() {  # guard_parts <guard args...>: sets G_CMD G_RUN G_UNIT G_FILE
+  local prev="" a
+  G_CMD=""; G_RUN=""; G_UNIT=""; G_FILE=""
+  for a in "$@"; do
+    [ "$prev" != "$GUARD" ] || G_CMD="$a"
+    [ "$prev" != --run-id ] || G_RUN="$a"
+    [ "$prev" != --unit ] || G_UNIT="$a"
+    [ "$prev" != --file ] || G_FILE="$a"
+    prev="$a"
+  done
+}
+keep_key() {
+  guard_parts "$@"
+  [ "$G_CMD" = spawn ] || return 0
+  local key
+  key="$(printf '%s\n' "$LAST_OUT" | sed -n '2p' | jq -r '.key // empty' 2>/dev/null)"
+  [ -z "$key" ] || printf '%s\n' "$key" >>"$WORK/keys-$G_UNIT"
+  return 0
+}
+prepare() {
+  guard_parts "$@"
+  [ -n "$G_RUN" ] && [ -n "$G_UNIT" ] && [ -f "$G_FILE" ] || return 0
+  local key out
+  case "$G_CMD" in
+    findings)
+      [ -f "$WORK/keys-$G_UNIT" ] || return 0
+      while read -r key; do
+        "$PY" "$GUARD" submit --run-id "$G_RUN" --unit "$G_UNIT" --key "$key" --kind findings --file "$G_FILE" >/dev/null 2>&1 || true
+      done <"$WORK/keys-$G_UNIT" ;;
+    verdict)
+      out="$("$PY" "$GUARD" spawn --run-id "$G_RUN" --unit "$G_UNIT" --role review --agent "verdict-reviewer" 2>/dev/null || true)"
+      if [ "$(printf '%s\n' "$out" | sed -n '1p')" = SPAWNED ]; then
+        key="$(printf '%s\n' "$out" | sed -n '2p' | jq -r .key)"
+        printf '%s\n' "$key" >>"$WORK/keys-$G_UNIT"
+        "$PY" "$GUARD" submit --run-id "$G_RUN" --unit "$G_UNIT" --key "$key" --kind verdict --file "$G_FILE" >/dev/null 2>&1 || true
+      fi
+      "$PY" "$GUARD" read --run-id "$G_RUN" --unit "$G_UNIT" \
+        --note "dry run: read the whole diff of $G_UNIT, the data each statement reads, the states it handles and what would be refused; nothing is left unchecked." >/dev/null 2>&1 || true ;;
+  esac
+  return 0
+}
+
 j() { printf '%s\n' "$LAST_OUT" | sed -n '2p' | jq -rc "$1"; }
 pg() { "$PY" "$GUARD" "$@"; }
 digest() { pg status --run-id "$RUN" | sed -n '2p' | jq -r .plan_digest; }
@@ -69,10 +118,10 @@ scenario() {  # scenario <number> <title> <function>
   local n="$1" title="$2" fn="$3" out rc
   out="$( ( set -e; "$fn" ) 2>&1 )"
   rc=$?
-  if [ "$rc" = 77 ]; then
-    printf 'SKIP  %s. %s: %s\n' "$n" "$title" "$(printf '%s\n' "$out" | tail -n 1)"
-  elif [ "$rc" = 0 ]; then
+  if [ "$rc" = 0 ]; then
     printf 'PASS  %s. %s\n' "$n" "$title"
+  elif [ "$rc" = 77 ]; then
+    printf 'SKIP  %s. %s: %s\n' "$n" "$title" "$(printf '%s\n' "$out" | tail -n 1)"
   else
     printf 'FAIL  %s. %s\n' "$n" "$title"
     printf '%s\n' "$out" | tail -n 8 | sed 's/^/      /'
@@ -162,6 +211,16 @@ PLAN
 
 setup_project() {
   mkdir -p "$REPO/docs"
+  cat >"$WORK/plan-check.md" <<'PCHK'
+## Request
+The dry-run project: five units on a throwaway Go module.
+## Size
+Five units, one area.
+## Design risks
+None; the project is a test double.
+## Cuts proposed
+None.
+PCHK
   git_q init -q
   git_q config user.email dry@example.com
   git_q config user.name "dry run"
@@ -169,6 +228,7 @@ setup_project() {
   printf 'module dry\n\ngo 1.21\n' >"$REPO/go.mod"
   printf 'package dry\n' >"$REPO/doc.go"
   cat >"$REPO/.plan-guard.conf" <<'CONF'
+QUALITY_HARD_GATE=off
 MAX_REVIEW_ROUNDS=4
 IDLE_ALERT_MINUTES=20
 CPU_BUDGET=4
@@ -182,7 +242,7 @@ CONF
 s1_lock_and_order() {
   cd "$REPO"
   # a fixed clock: the run starts at 10:00 UTC
-  PLAN_GUARD_NOW=2026-03-01T10:00:00Z expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id "$RUN" --plan docs/plan.md
+  PLAN_GUARD_NOW=2026-03-01T10:00:00Z expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id "$RUN" --plan docs/plan.md --plan-check "$WORK/plan-check.md" --approval "dry run"
   [ "$(j '.units | length')" = 5 ] || fail "lock: expected 5 units, got $(j '.units | length')"
   [ "$(j '.units[3].unit')" = U4 ] || fail "lock: unit index order"
   [ "$(j '.units[1].dependencies | join(",")')" = U1 ] || fail "lock: U2 dependency with the **Files:** format not parsed"
@@ -364,13 +424,6 @@ s4_crap_at_build_time() {
   [ "$rc" = 0 ] || fail "quality-run crap exit $rc: $(head -c 300 "$ERR") $(head -c 300 "$out")"
   local status
   status="$(sed -n 1p "$out")"
-  if [ "$status" = SKIPPED ] && tail -n 1 "$out" | grep -q 'is not installed'; then
-    # The quality tools are optional: without them the CRAP leg cannot run, which is a skip, not a failure.
-    rm -f "$REPO/grade.go" "$REPO/grade_test.go"
-    "$PY" "$GUARD" release-flight --run-id "$RUN" --unit U5 >/dev/null 2>&1
-    echo "crapper is not installed; install the quality tools with ship-loop/tools/scripts/tools-sync.sh, or set QUALITY_TOOLS_DIR"
-    exit 77
-  fi
   if [ "$status" != RAN ]; then
     finding "scenario 4: crapper on Go: \`quality-run.py crap\` answered '$status' ($(tail -n 1 "$out" | jq -r '.reason // .status' 2>/dev/null | head -c 200)); the CRAP leg could not run on Go here."
     fail "the crap leg did not run: $status $(tail -n 1 "$out" | head -c 300)"
@@ -382,10 +435,11 @@ s4_crap_at_build_time() {
   sha="$(git_q rev-parse HEAD)"
   jq -n --arg sha "$sha" --slurpfile leg "$WORK/crap-leg.json" '{sha:$sha,equivalents:[],legs:$leg}' >"$WORK/quality-U5.json"
   # a review round must exist first? record rigor, then the quality round
-  expect RIGOR_RECORDED 0 -- "$PY" "$GUARD" rigor --run-id "$RUN" --unit U5 --level normal --reason "plain code"
+  expect RIGOR_RECORDED 0 -- "$PY" "$GUARD" rigor --run-id "$RUN" --unit U5 --level critical --reason "a CRAP breach blocks only critical code"
   # the quality gate wants the real commands of the heavy legs judged first; on Go both are per package
   expect EQUIP_OK 0 -- "$PY" "$GUARD" equip-check --run-id "$RUN" --sample grade.go
   expect QUALITY_FINDINGS 0 -- "$PY" "$GUARD" quality --run-id "$RUN" --unit U5 --sha "$sha" --file "$WORK/quality-U5.json"
+  case "$LAST_OUT" in *"CRAP score"*) ;; *) fail "the CRAP breach is a finding under critical rigor: $LAST_OUT" ;; esac
   rm -f "$REPO/grade.go" "$REPO/grade_test.go"
   expect RELEASED 0 -- "$PY" "$GUARD" release-flight --run-id "$RUN" --unit U5
 }
@@ -423,7 +477,7 @@ s5_loop_ladder() {
     else
       expect LOOP_STOP 1 -- "$PY" "$GUARD" findings --run-id "$RUN" --unit U5 --file "$WORK/u5-cap-$k.json"
       [ "$(j '.signals | join(",")')" = cap ] || fail "round 4: signals '$(j '.signals | join(",")')', wanted cap"
-      [ "$(j .route)" = design-review ] || fail "the cap routes to '$(j .route)'"
+      [ "$(j .route)" = escalate ] || fail "the cap routes to '$(j .route)', not escalate"
     fi
   done
   expect LOOP_STOPPED 1 -- "$PY" "$GUARD" spawn --run-id "$RUN" --unit U5 --role review
@@ -436,6 +490,7 @@ s5_loop_ladder() {
     expect SPAWNED 0 -- "$PY" "$GUARD" spawn --run-id "$RUN" --unit U4 --role review --agent "rev-$n"
     local origin=""; [ "$n" -gt 1 ] && origin=fix
     set +e
+    prepare "$PY" "$GUARD" findings --run-id "$RUN" --unit U4 --file "$(loop_round "$n" report-totals "${titles[$((n-1))]}" "$origin")"
     LAST_OUT="$(pg findings --run-id "$RUN" --unit U4 --file "$(loop_round "$n" report-totals "${titles[$((n-1))]}" "$origin")" 2>"$ERR")"
     local rc=$?
     set -e
@@ -449,29 +504,24 @@ s5_loop_ladder() {
     expect SPAWNED 0 -- "$PY" "$GUARD" spawn --run-id "$RUN" --unit U4 --role repair --agent "fix-$n"
   done
   [ "$stopped" -ge 1 ] || fail "four blocking rounds in one flow never gave LOOP_STOP"
-  [ "$(j .route)" = design-review ] || fail "first stop routes to '$(j .route)', not design-review"
+  [ "$(j .route)" = escalate ] || fail "first stop routes to '$(j .route)', not escalate"
   [ "$(j '.signals | length')" -ge 1 ] || fail "LOOP_STOP names no signal"
   local sig; sig="$(j '.signals | join(",")')"
   case "$sig" in *same-flow*|*cap*) ;; *) fail "signal '$sig' is neither same-flow nor cap";; esac
   echo "      (stop at round $stopped, signals: $sig)" >>"$WORK/s5.notes"
 
-  # the next review is refused until the design review is recorded
-  expect LOOP_STOPPED 1 -- "$PY" "$GUARD" spawn --run-id "$RUN" --unit U4 --role review
-  grep -q "design-review --run-id $RUN --unit U4" "$ERR" || fail "the refused spawn does not name the design-review command"
-  expect SPAWNED 0 -- "$PY" "$GUARD" spawn --run-id "$RUN" --unit U4 --role repair --agent design-fix
-  expect DESIGN_REVIEW_RECORDED 0 -- "$PY" "$GUARD" design-review --run-id "$RUN" --unit U4 --file "$WORK/u4-table.md" --reason "report totals tabled"
-  [ "$(j .loop_state)" = open ] || fail "design review did not reopen the loop"
-
-  # after it, one more blocking round escalates
-  expect SPAWNED 0 -- "$PY" "$GUARD" spawn --run-id "$RUN" --unit U4 --role review --agent rev-after-design
-  expect LOOP_STOP 1 -- "$PY" "$GUARD" findings --run-id "$RUN" --unit U4 --file "$(loop_round 5 report-totals "Totals are stale" fix)"
-  [ "$(j .route)" = escalate ] || fail "after a design review the route is '$(j .route)', not escalate"
+  # no review and no repair until a takeover is recorded
   [ "$(j .step)" = 1 ] || fail "first escalation step is $(j .step)"
   case "$(j .resolve)" in
     *"ship-models.py resolve"*"--role exceptional --step 1"*) ;;
     *) fail "the escalate detail does not name the resolve command: $(j .resolve)";;
   esac
   expect LOOP_STOPPED 1 -- "$PY" "$GUARD" spawn --run-id "$RUN" --unit U4 --role review
+  grep -q "role takeover" "$ERR" || fail "the refused review does not name the takeover"
+  expect LOOP_STOPPED 1 -- "$PY" "$GUARD" spawn --run-id "$RUN" --unit U4 --role repair
+  # the driver's state table is optional input for the takeover and reopens nothing
+  expect DESIGN_REVIEW_RECORDED 0 -- "$PY" "$GUARD" design-review --run-id "$RUN" --unit U4 --file "$WORK/u4-table.md" --reason "report totals tabled"
+  [ "$(j .loop_state)" = escalation-required ] || fail "the state table reopened the loop"
   expect REFUSED 1 -- "$PY" "$GUARD" spawn --run-id "$RUN" --unit U4 --role takeover
   grep -q "role takeover --step 1" "$ERR" || fail "a takeover without --step does not name the step"
   expect SPAWNED 0 -- "$PY" "$GUARD" spawn --run-id "$RUN" --unit U4 --role takeover --step 1 --agent take-1
@@ -614,7 +664,7 @@ only_related() {  # <log>: every test file that was loaded is one of the two tha
 survivors() { jq -r '[.data.survived[] | "\(.file):\(.line) \(.description)"] | sort | .[]' "$1"; }
 
 s8_related_tests_only() {
-  VT_TOOLS="${QUALITY_TOOLS_DIR:-$(dirname "$SKILL").ship-loop-tools}"
+  VT_TOOLS="${QUALITY_TOOLS_DIR:-$(dirname "$SKILL").wonderful-ce-tools}"
   [ -x "$VT_TOOLS/venv/bin/mutator" ] || skip "mutator is not installed at $VT_TOOLS; run the tools sync"
   local modules; modules="$(vitest_modules)"
   [ -n "$modules" ] || skip "no vitest with @vitest/coverage-v8: set DRY_RUN_NODE_MODULES, or allow npm to install vitest@$VITEST_PIN into the cache"
@@ -659,6 +709,69 @@ s8_related_tests_only() {
   ! only_related "$WORK/vt-broken.log" || fail "with the default switched off the related-only check should fail, and it passed"
 }
 
+# A unit orchestrator works from its brief alone: the top level fills the brief, the unit's
+# whole review ladder runs in the unit's own context, and the top level sees one summary row.
+s9_unit_orchestrator() {
+  local O="$WORK/orch" R=dry-orch rd brief
+  mkdir -p "$O" && cd "$O"
+  git init -q && git config user.email dry@example.com && git config user.name "dry run" && git config commit.gpgsign false
+  printf 'QUALITY_HARD_GATE=off\nMAX_REVIEW_ROUNDS=3\n' >.plan-guard.conf
+  printf 'package orch\n' >o.go
+  cat >plan.md <<'PLAN'
+## Implementation Units
+
+### U1. One unit
+
+**Goal** - g
+**Dependencies** - none
+**Files** - `o.go`
+**Approach** - straight-line
+PLAN
+  git add -A && git commit -qm seed
+  # the top level: lock (T3 delegation), fill the unit orchestrator's brief, start it
+  expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id "$R" --plan "$O/plan.md" --repo "$O" --no-plan-check "dry run" --delegation t3
+  rd="$SHIP_LOOP_RUNS_ROOT/$R"; mkdir -p "$rd/briefs"
+  brief="$("$SKILL/tools/bin/brief-fill" unit-orchestrator-brief --out "$rd/briefs/U1-orchestrator.md" \
+    --set RUN_ID="$R" --set UNIT=U1 --set REPO="$O" --set RUN_DIR="$rd" \
+    --set SHIP_UNIT="$SKILL/../ship-unit/SKILL.md" --set SHIP_LOOP="$SKILL")"
+  grep -q "run $R" "$brief" && grep -q "ship-unit/SKILL.md" "$brief" || fail "the brief lacks the run id or ship-unit's path"
+  [ "$(tail -n 5 "$brief" | grep -c 'at most 15 lines')" = 1 ] || fail "the brief does not end with the 15-line return"
+  # the unit orchestrator: finds its unit with status --order, packets it, reviews it three times
+  expect STATUS 0 -- "$PY" "$GUARD" status --run-id "$R" --order
+  [ "$(j '.order[0].unit')" = U1 ] || fail "status --order does not list U1 first"
+  expect PREPARED 0 -- "$PY" "$GUARD" packet --run-id "$R" --unit U1
+  local k
+  for k in 1 2 3; do
+    expect SPAWNED 0 -- "$PY" "$GUARD" spawn --run-id "$R" --unit U1 --role review --agent "r$k"
+    jq -n --arg t "Defect $k" --arg f "flow-$k" '{unit:"U1",findings:[{file:"o.go",title:$t,severity:"high",reachable:true,flow:$f}]}' >"$WORK/orch-$k.json"
+    if [ "$k" -lt 3 ]; then
+      expect FINDINGS_RECORDED 0 -- "$PY" "$GUARD" findings --run-id "$R" --unit U1 --file "$WORK/orch-$k.json"
+      expect SPAWNED 0 -- "$PY" "$GUARD" spawn --run-id "$R" --unit U1 --role repair --agent "fix$k"
+    else
+      expect LOOP_STOP 1 -- "$PY" "$GUARD" findings --run-id "$R" --unit U1 --file "$WORK/orch-$k.json"
+      [ "$(j .route)" = escalate ] || fail "the third blocking round routes '$(j .route)', not escalate"
+    fi
+  done
+  # no fourth review or repair; the takeover needs its provider note in T3
+  expect LOOP_STOPPED 1 -- "$PY" "$GUARD" spawn --run-id "$R" --unit U1 --role review
+  expect LOOP_STOPPED 1 -- "$PY" "$GUARD" spawn --run-id "$R" --unit U1 --role repair
+  expect REFUSED 1 -- "$PY" "$GUARD" spawn --run-id "$R" --unit U1 --role takeover --step 1
+  expect REFUSED 1 -- "$PY" "$GUARD" spawn --run-id "$R" --unit U1 --role takeover --step 1 --note "provider=claude model=m effort=high avoid=claude"
+  expect SPAWNED 0 -- "$PY" "$GUARD" spawn --run-id "$R" --unit U1 --role takeover --step 1 --note "provider=codex model=m effort=high avoid=claude"
+  # its brief is filled from what is on disk (reviews, results), then the verify review
+  "$SKILL/tools/bin/brief-fill" takeover-brief --out "$rd/briefs/U1-takeover.md" --set UNIT=U1 --set RUN_ID="$R" --set RUN_DIR="$rd" \
+    --set REPO="$O" --set PACKET="$rd/packets/U1-attempt-1.md" --set NOTE="$rd/notes/U1.md" --set GUARD="$GUARD" --set CHECKLIST=none \
+    --list "HISTORY=$WORK/orch-*.json" >/dev/null || fail "the takeover brief did not fill"
+  expect SPAWNED 0 -- "$PY" "$GUARD" spawn --run-id "$R" --unit U1 --role verify --note "provider=claude model=m"
+  printf '{"unit":"U1","findings":[]}\n' >"$WORK/orch-clear.json"
+  expect FINDINGS_CLEAR 0 -- "$PY" "$GUARD" findings --run-id "$R" --unit U1 --file "$WORK/orch-clear.json"
+  # the top level reads one row, not the unit's files
+  expect STATUS 0 -- "$PY" "$GUARD" status --run-id "$R" --order
+  [ "$(j '.order[] | select(.unit=="U1") | .state')" != "looping:escalation-required" ] || fail "U1 is still looping after a clean verify"
+  expect RELEASED 0 -- "$PY" "$GUARD" release --run-id "$R"
+  cd "$REPO"
+}
+
 # ------------------------------------------------------------------------- run
 setup_project
 scenario 1 "lock and order (idle alert on a fixed clock)" s1_lock_and_order
@@ -669,6 +782,7 @@ scenario 5 "a loop sent up the ladder by itself" s5_loop_ladder
 scenario 6 "the CPU budget" s6_cpu_budget
 scenario 7 "mine on the run" s7_mine
 scenario 8 "mutation runs only the related tests (real vitest)" s8_related_tests_only
+scenario 9 "a unit orchestrator ships its unit from its brief alone" s9_unit_orchestrator
 
 [ -s "$WORK/s5.notes" ] && { printf '\nNOTES (scenario 5):\n'; cat "$WORK/s5.notes"; }
 printf '\nFINDINGS (skill text vs controller):\n'

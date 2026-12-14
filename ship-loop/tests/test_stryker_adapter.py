@@ -23,7 +23,7 @@ SPEC.loader.exec_module(stryker)
 QSPEC = importlib.util.spec_from_file_location("quality_run_for_stryker", str(HERE.parent / "scripts" / "quality-run.py"))
 quality = importlib.util.module_from_spec(QSPEC)
 QSPEC.loader.exec_module(quality)
-STRYKER_HOME = Path(os.environ.get("STRYKER_HOME") or "/nonexistent")  # the real-Stryker tests run only when it names an install
+STRYKER_HOME = Path(os.environ.get("STRYKER_HOME", "/export/home/dcb/work/tools/stryker"))
 STRYKER_CORE = STRYKER_HOME / "node_modules" / "@stryker-mutator" / "core" / "dist" / "src"
 # reads [[pattern, file name], ...] on stdin; prints, for each, whether Stryker's own FileMatcher (as project-reader.js
 # uses it for a `mutate` entry: the range suffix cut off by its MUTATION_RANGE_REGEX, hidden files not allowed) matches it

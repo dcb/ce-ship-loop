@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# brief-fill - fill a brief template from references/ into a file, in one call.
+#
+# Usage:
+#   brief-fill TEMPLATE --out FILE [--set NAME=VALUE]... [--file NAME=PATH]...
+#                       [--list NAME=GLOB]... [--flag NAME]...
+# TEMPLATE is a path, or a bare name from ship-loop/references (takeover-brief,
+# unit-orchestrator-brief, review-brief). Only the text after the line
+# `=== BRIEF ===` is used. {{NAME}} is replaced by: the --set value, the contents
+# of the --file path, or one `- path` line per file matching the --list glob
+# (sorted; none matching gives `- (none)`). A block `@@if A,B` ... `@@end` is
+# kept when every named --flag is given (a name with a leading ! must NOT be
+# given). Refuses, writes nothing and exits 1 when the template still holds a
+# {{NAME}} that no option filled, or names an option the template lacks.
+# Writes FILE with mode 600 and prints its path. Never edits the repository.
+# Exit: 0 written, 1 refused, 64 usage.
+
+here=$(dirname "$(readlink -f "$0")")
+. "$here/_conf.sh"
+
+tpl=; out=; names=(); flags=()
+add() { # NAME=VALUE kind
+  local n="${1%%=*}" v="${1#*=}"
+  [[ "$n" =~ ^[A-Z][A-Z0-9_]*$ ]] && [ "$n" != "$1" ] || { echo "brief-fill: bad NAME=VALUE: $1" >&2; exit 64; }
+  case "$2" in
+    set) export "BF_$n=$v" ;;
+    file) [ -f "$v" ] || { echo "brief-fill: no file $v for $n" >&2; exit 1; }; export "BF_$n=$(cat "$v")" ;;
+    list) local f l=; for f in $(compgen -G "$v" | sort); do l="$l- $f"$'\n'; done
+          [ -n "$l" ] || l="- (none)"$'\n'; export "BF_$n=${l%$'\n'}" ;;
+  esac
+  names+=("$n")
+}
+[ $# -ge 1 ] || usage_exit "$0"
+case "$1" in -h|--help) usage_exit "$0" ;; esac
+tpl="$1"; shift
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --out) [ $# -ge 2 ] || usage_exit "$0"; out="$2"; shift 2 ;;
+    --set|--file|--list) [ $# -ge 2 ] || usage_exit "$0"; add "$2" "${1#--}"; shift 2 ;;
+    --flag) [ $# -ge 2 ] || usage_exit "$0"; flags+=("$2"); shift 2 ;;
+    -h|--help) usage_exit "$0" ;;
+    *) usage_exit "$0" ;;
+  esac
+done
+[ -n "$out" ] || usage_exit "$0"
+[ -f "$tpl" ] || tpl="$(tools_home)/references/$tpl.md"
+[ -f "$tpl" ] || { echo "brief-fill: no template $tpl" >&2; exit 1; }
+grep -q '^=== BRIEF ===$' "$tpl" || { echo "brief-fill: $tpl has no '=== BRIEF ===' line" >&2; exit 1; }
+
+tmp=$(mktemp "${TMPDIR:-/tmp}/brief-fill.XXXXXX"); trap 'rm -f "$tmp"' EXIT
+export BF_NAMES="${names[*]}"
+awk -v flags="${flags[*]}" '
+  function rep(s, k, v,   o, i) { o = ""; while ((i = index(s, k)) > 0) { o = o substr(s, 1, i - 1) v; s = substr(s, i + length(k)) } return o s }
+  BEGIN { nf = split(flags, fl, " "); for (i = 1; i <= nf; i++) on[fl[i]] = 1
+          nn = split(ENVIRON["BF_NAMES"], nm, " "); for (i = 1; i <= nn; i++) known[nm[i]] = 1; keep = 1 }
+  /^=== BRIEF ===$/ { started = 1; next }
+  !started { next }
+  /^@@if / { c = substr($0, 6); m = split(c, cs, ","); keep = 1
+             for (i = 1; i <= m; i++) { w = cs[i]; if (substr(w, 1, 1) == "!") { if (substr(w, 2) in on) keep = 0 } else if (!(w in on)) keep = 0 }
+             next }
+  /^@@end$/ { keep = 1; next }
+  keep { line = $0
+         for (i = 1; i <= nn; i++) if (index(line, "{{" nm[i] "}}")) { seen[nm[i]] = 1; line = rep(line, "{{" nm[i] "}}", ENVIRON["BF_" nm[i]]) }
+         while (match(line, /\{\{[A-Z][A-Z0-9_]*\}\}/)) { print "unfilled " substr(line, RSTART + 2, RLENGTH - 4) > "/dev/stderr"; bad = 1; line = substr(line, RSTART + RLENGTH) }
+         print line > OUT }
+  END { for (i = 1; i <= nn; i++) if (!(nm[i] in seen)) { print "unused option " nm[i] > "/dev/stderr"; bad = 1 }; exit bad }
+' OUT="$tmp" "$tpl" 2>"$tmp.err"
+rc=$?
+# awk wrote the brief to OUT via print > OUT; show why it refused
+if [ $rc -ne 0 ]; then
+  { echo "brief-fill: refused, nothing written:"; sed 's/^/  /' "$tmp.err"; } >&2; rm -f "$tmp.err"; exit 1
+fi
+rm -f "$tmp.err"
+mkdir -p "$(dirname "$out")" && cp "$tmp" "$out" && chmod 600 "$out" && printf '%s\n' "$out"

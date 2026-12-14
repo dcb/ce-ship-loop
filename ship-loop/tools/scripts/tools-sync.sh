@@ -3,15 +3,18 @@
 # Install the three quality tools -- mutator, crapper, dryer -- at pinned
 # commits into one virtualenv BESIDE the skills root, or skip and say why.
 #
-# tools.pin records a commit AND a tarball digest, the digest is verified
-# before a byte is extracted, and ownership is recorded in a manifest that sits
-# next to SKILL_ROOT, never in it. SKILL_ROOT holds nothing but skill
-# directories, so the tools live beside it:
+# Same shape as ce-sync.sh, and for the same reasons: tools.pin records a
+# commit AND a tarball digest, the digest is verified before a byte is
+# extracted, and ownership is recorded in a manifest that sits next to
+# SKILL_ROOT, never in it. SKILL_ROOT is enumerated by the Wonderful Code
+# server and every entry is joined with SKILL.md, so any non-directory in it
+# stops the app from starting (docs/solutions/workflow-issues/
+# state-in-a-directory-someone-else-enumerates.md). The tools therefore live in
 #
-#   ${SKILL_ROOT%/}.ship-loop-tools/        the venv and the installed pins
-#   ${SKILL_ROOT%/}.ship-loop-tools.json    the ownership manifest
+#   ${SKILL_ROOT%/}.wonderful-ce-tools/        the venv and the installed pins
+#   ${SKILL_ROOT%/}.wonderful-ce-tools.json    the ownership manifest
 #
-# What is installed, and how:
+# What is installed, and how (KTD4):
 #   * dependencies and the build backend come from tools.requirements.txt with
 #     `pip install --require-hashes`: every distribution file is hash-pinned;
 #   * each tool then installs with `--no-deps --no-build-isolation`, so the
@@ -19,7 +22,7 @@
 #
 # Python 3.11+ is required by the tools. When none is found this script prints
 # the reason on stderr and exits 0: the quality phases skip rather than the
-# whole install failing.
+# whole install failing (R18).
 #
 # KNOWN LIMITS, stated rather than implied:
 #   * TOOLS_PIN_FILE, TOOLS_REQUIREMENTS_FILE, TOOLS_TARBALL_DIR,
@@ -47,7 +50,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SELF="$REPO_ROOT/scripts/tools-sync.sh"
 
 # An EMPTY SKILL_ROOT is a failed expansion, not a request for the default;
-# ${SKILL_ROOT+x} distinguishes set-but-
+# see the matching guard in ce-sync.sh. ${SKILL_ROOT+x} distinguishes set-but-
 # empty from unset, which ${SKILL_ROOT:-default} cannot.
 if [ -n "${SKILL_ROOT+x}" ] && [ -z "$SKILL_ROOT" ]; then
   printf 'tools-sync: SKILL_ROOT is set but empty; refusing to fall back to the default.\n' >&2
@@ -76,8 +79,8 @@ SKILL_ROOT="$(normalize_root "$SKILL_ROOT")"
 PIN_FILE="${TOOLS_PIN_FILE:-$REPO_ROOT/tools.pin}"
 REQ_FILE="${TOOLS_REQUIREMENTS_FILE:-$REPO_ROOT/tools.requirements.txt}"
 # SKILL_ROOT is normalized above, so these are always siblings of it.
-TOOLS_DIR="$SKILL_ROOT.ship-loop-tools"
-MANIFEST="$SKILL_ROOT.ship-loop-tools.json"
+TOOLS_DIR="$SKILL_ROOT.wonderful-ce-tools"
+MANIFEST="$SKILL_ROOT.wonderful-ce-tools.json"
 case "$TOOLS_DIR" in
   "$SKILL_ROOT"|"$SKILL_ROOT"/*) printf 'tools-sync: refusing: the tools directory %s would be inside %s\n' "$TOOLS_DIR" "$SKILL_ROOT" >&2; exit 1 ;;
 esac
@@ -226,7 +229,7 @@ elif op == "write":
         tools[name] = {"ref": ref, "sha256": sha}
     doc = {"schema": 1, "tools_dir": tools_dir, "python": args[0], "tools": tools}
     parent = os.path.dirname(path) or "."
-    fd, tmp = tempfile.mkstemp(dir=parent, prefix=".ship-loop-tools-")
+    fd, tmp = tempfile.mkstemp(dir=parent, prefix=".wonderful-ce-tools-")
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         json.dump(doc, fh, indent=2, sort_keys=True)
         fh.write("\n")
@@ -704,7 +707,7 @@ PY
   cat "$new_pin" > "$PIN_FILE"
   cat "$cand_req" > "$REQ_FILE"
   note "updated $PIN_FILE and $REQ_FILE"
-  note "commit them, and re-run ship-loop/tests/tools-selftest.sh before relying on them"
+  note "commit them, and re-run 'make selftest' before relying on them"
 }
 
 # -------------------------------------------------------------- dispatch -----

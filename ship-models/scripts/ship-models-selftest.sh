@@ -58,23 +58,76 @@ bytes_of() {
   fi
 }
 
+ROSTER="$WORK/roster.txt"
+cat >"$ROSTER" <<'EOF'
+wonderful-ai/claude-opus-4-8
+wonderful-ai/claude-opus-5
+wonderful-ai/claude-opus-5-5
+wonderful-ai/claude-sonnet-5
+wonderful-ai/claude-fable-5-1
+wonderful-ai/grok-4.6
+wonderful-ai/grok-4.7
+wonderful-ai/zai-org/GLM-5.2
+wonderful-ai/zai-org/GLM-5.3
+wonderful-ai/zai-org/GLM-5.3-Flash
+wonderful-ai/gpt-5.6-sol
+wonderful-ai/gpt-6-sol
+wonderful-ai/gpt-5.6-luna
+wonderful-ai/gpt-6-luna
+wonderful-ai/gpt-5.6-terra
+wonderful-ai/gpt-6-astra
+EOF
+pi_resolve() { invoke resolve --roster-file "$ROSTER" "$@"; }
+
+# ---------------------------------------------- T3: a provider other than the author's
+expect RESOLVED 0 -- invoke resolve --harness claude --role exceptional --t3
+[ "$(jget "['provider_rule']")" = "other-than-author" ] || fail "t3 exceptional: provider rule"
+expect RESOLVED 0 -- invoke resolve --harness claude --role alternate-reviewer --t3
+[ "$(jget "['provider_rule']")" = "other-than-author" ] || fail "t3 alternate-reviewer: provider rule"
+expect RESOLVED 0 -- invoke resolve --harness claude --role builder --t3
+[ "$(jget ".get('provider_rule')")" = "None" ] || fail "t3 builder: no provider rule"
+expect RESOLVED 0 -- invoke resolve --harness claude --role exceptional
+[ "$(jget ".get('provider_rule')")" = "None" ] || fail "no --t3: no provider rule, one-provider harnesses keep their default"
+
 # --------------------------------------------------------------- AE1: no file
 rm -f "$SHIP_MODELS_PATH"
 expect SHOWN 0 -- invoke show
 [ "$(jget "['exists']")" = "False" ] || fail "show exists should be False"
+[ "$(jget "['harnesses']['pi']['builder']['source']")" = "default" ] || fail "pi builder source"
+[ "$(jget "['harnesses']['pi']['builder']['models']")" = "['grok']" ] || fail "pi builder default"
 [ "$(jget "['harnesses']['claude']['orchestrator']['models']")" = "['opus']" ] || fail "claude orchestrator default"
+[ "$(jget "['harnesses']['openai']['scout']['models']")" = "['luna']" ] || fail "openai scout default"
+[ "$(jget "['harnesses']['pi']['exceptional']['models']")" = "['astra', 'fable']" ] || fail "pi exceptional ladder"
 [ ! -e "$SHIP_MODELS_PATH" ] || fail "show created the file"
 
-expect RESOLVED 0 -- invoke resolve --role builder
-[ "$(jget "['harness']")" = "claude" ] || fail "harness defaults to claude"
-expect REFUSED 1 -- invoke resolve --harness claude --role exceptional --step 2
-expect REFUSED 1 -- invoke resolve --harness claude --role builder --step fast
+expect ROSTER 1 -- invoke resolve --harness pi --role builder
+expect RESOLVED 0 -- pi_resolve --harness pi --role builder
+[ "$(jget "['alias']")" = "grok" ] || fail "builder alias"
+[ "$(jget "['model']")" = "wonderful-ai/grok-4.7" ] || fail "latest grok, not 4.6"
+[ "$(jget "['step']")" = "1" ] || fail "default step"
+[ "$(jget "['source']")" = "default" ] || fail "resolve source default"
+[ ! -e "$SHIP_MODELS_PATH" ] || fail "resolve created the file"
+
+expect RESOLVED 0 -- pi_resolve --harness pi --role orchestrator
+[ "$(jget "['model']")" = "wonderful-ai/claude-opus-5-5" ] || fail "latest opus"
+expect RESOLVED 0 -- pi_resolve --harness pi --role alternate-reviewer
+[ "$(jget "['model']")" = "wonderful-ai/gpt-6-sol" ] || fail "latest sol, not 5.6"
+expect RESOLVED 0 -- pi_resolve --harness pi --role scout
+[ "$(jget "['model']")" = "wonderful-ai/gpt-6-luna" ] || fail "latest luna"
+expect RESOLVED 0 -- pi_resolve --harness pi --role exceptional --step 1
+[ "$(jget "['alias']")" = "astra" ] || fail "exceptional step 1 alias"
+[ "$(jget "['model']")" = "wonderful-ai/gpt-6-astra" ] || fail "exceptional step 1 slug"
+expect RESOLVED 0 -- pi_resolve --harness pi --role exceptional --step 2
+[ "$(jget "['alias']")" = "fable" ] || fail "exceptional step 2 alias"
+[ "$(jget "['model']")" = "wonderful-ai/claude-fable-5-1" ] || fail "exceptional step 2 slug"
+expect REFUSED 1 -- pi_resolve --harness pi --role exceptional --step 3
+expect REFUSED 1 -- pi_resolve --harness pi --role builder --step fast
 expect RESOLVED 0 -- invoke resolve --harness claude --role builder
 [ "$(jget "['model']")" = "sonnet" ] || fail "claude resolve returns the alias"
 
 # --------------------------------------------------------------- AE2: unknown role
 before="$(bytes_of)"
-expect UNKNOWN_ROLE 1 -- invoke set --harness claude --role judge --model opus
+expect UNKNOWN_ROLE 1 -- invoke set --harness pi --role judge --model sol
 [ "$(bytes_of)" = "$before" ] || fail "unknown role mutated file"
 grep -q '/ship-models' "$ERR" || fail "UNKNOWN_ROLE stderr missing /ship-models"
 
@@ -85,12 +138,12 @@ grep -q '/ship-models' "$ERR" || fail "FLOOR stderr missing /ship-models"
 expect FLOOR 1 -- invoke set --harness claude --role reviewer --model mini
 expect SET 0 -- invoke set --harness claude --role scout --model haiku
 expect SET 0 -- invoke set --harness claude --role builder --model haiku
-expect SET 0 -- invoke set --harness claude --role scout --model haiku
+expect SET 0 -- invoke set --harness pi --role scout --model haiku
 expect RESET 0 -- invoke reset --harness claude --role scout
 expect RESET 0 -- invoke reset --harness claude --role builder
-expect RESET 0 -- invoke reset --harness claude --role scout
-expect FLOOR 1 -- invoke set --harness claude --role reviewer --model nano
-expect FLOOR 1 -- invoke set --harness claude --role reviewer --model flash
+expect RESET 0 -- invoke reset --harness pi --role scout
+expect FLOOR 1 -- invoke set --harness openai --role reviewer --model nano
+expect FLOOR 1 -- invoke set --harness pi --role reviewer --model flash
 
 expect CATALOG 1 -- invoke set --harness claude --role builder --model sol
 [ "$(jget "['recovery']")" = "/ship-models" ] || fail "CATALOG recovery"
@@ -106,34 +159,38 @@ expect SYNTAX 1 -- invoke set --harness claude --role builder --model sonnet-202
 expect SYNTAX 1 -- invoke set --harness claude --role builder --model ""
 
 # --------------------------------------------------------------- set then show
-expect SET 0 -- invoke set --harness claude --role reviewer --model opus
+expect SET 0 -- invoke set --harness pi --role reviewer --model sol
 [ -f "$SHIP_MODELS_PATH" ] || fail "set did not write"
 [ "$(jget "['source']")" = "file" ] || fail "SET source"
-"$PY" -c "import json,sys; d=json.load(open(sys.argv[1])); assert d['version']==1; assert d['harnesses']=={'claude':{'reviewer':['opus']}}" "$SHIP_MODELS_PATH" \
+"$PY" -c "import json,sys; d=json.load(open(sys.argv[1])); assert d['version']==1; assert d['harnesses']=={'pi':{'reviewer':['sol']}}" "$SHIP_MODELS_PATH" \
   || fail "v1 overrides-only list shape"
 
 expect SHOWN 0 -- invoke show
 [ "$(jget "['exists']")" = "True" ] || fail "show exists after set"
-[ "$(jget "['harnesses']['claude']['reviewer']['source']")" = "file" ] || fail "reviewer file-sourced"
-[ "$(jget "['harnesses']['claude']['builder']['source']")" = "default" ] || fail "builder still default"
+[ "$(jget "['harnesses']['pi']['reviewer']['source']")" = "file" ] || fail "reviewer file-sourced"
+[ "$(jget "['harnesses']['pi']['builder']['source']")" = "default" ] || fail "builder still default"
 [ "$(jget "['harnesses']['claude']['orchestrator']['source']")" = "default" ] || fail "other harness default"
 
-expect RESOLVED 0 -- invoke resolve --harness claude --role reviewer
+expect RESOLVED 0 -- pi_resolve --harness pi --role reviewer
 [ "$(jget "['source']")" = "file" ] || fail "resolve file source"
-[ "$(jget "['alias']")" = "opus" ] || fail "resolve override alias"
-[ "$(jget "['model']")" = "opus" ] || fail "resolve returns the alias"
+[ "$(jget "['alias']")" = "sol" ] || fail "resolve override alias"
+[ "$(jget "['model']")" = "wonderful-ai/gpt-6-sol" ] || fail "resolve expands file alias"
 
-expect SET 0 -- invoke set --harness claude --role exceptional --model fable --model opus
-[ "$(jget "['models']")" = "['fable', 'opus']" ] || fail "set stores the ladder"
+expect SET 0 -- invoke set --harness pi --role exceptional --model astra --model fable
+[ "$(jget "['models']")" = "['astra', 'fable']" ] || fail "set stores the ladder"
 
-expect SET 0 -- invoke set --harness claude --role builder --model haiku --model sonnet
-expect RESOLVED 0 -- invoke resolve --harness claude --role builder --step 2
-[ "$(jget "['alias']")" = "sonnet" ] || fail "builder step 2 alias"
-expect RESET 0 -- invoke reset --harness claude --role builder
+expect SET 0 -- invoke set --harness pi --role builder --model luna --model glm --model sonnet
+expect RESOLVED 0 -- pi_resolve --harness pi --role builder --step 2
+[ "$(jget "['alias']")" = "glm" ] || fail "builder step 2 alias"
+[ "$(jget "['model']")" = "wonderful-ai/zai-org/GLM-5.3" ] || fail "latest glm, not 5.2 or Flash"
+FLASH_ROSTER="$WORK/roster-flash.txt"
+printf 'wonderful-ai/zai-org/GLM-5.3-Flash\n' >"$FLASH_ROSTER"
+expect ROSTER 1 -- invoke resolve --harness pi --role builder --step 2 --roster-file "$FLASH_ROSTER"
+expect RESET 0 -- invoke reset --harness pi --role builder
 
 # AE2 against an existing file: refusals must leave bytes unchanged
 before="$(bytes_of)"
-expect UNKNOWN_ROLE 1 -- invoke set --harness claude --role judge --model opus
+expect UNKNOWN_ROLE 1 -- invoke set --harness pi --role judge --model sol
 [ "$(bytes_of)" = "$before" ] || fail "unknown role mutated existing file"
 expect UNKNOWN_HARNESS 1 -- invoke set --harness grok --role reviewer --model opus
 [ "$(bytes_of)" = "$before" ] || fail "unknown harness mutated existing file"
@@ -145,15 +202,15 @@ expect SYNTAX 1 -- invoke set --harness claude --role builder --model "son net"
 [ "$(bytes_of)" = "$before" ] || fail "SYNTAX mutated existing file"
 
 # --------------------------------------------------------------- reset scoped then unlink
-expect RESET 0 -- invoke reset --harness claude --role exceptional
-expect RESET 0 -- invoke reset --harness claude --role reviewer
+expect RESET 0 -- invoke reset --harness pi --role exceptional
+expect RESET 0 -- invoke reset --harness pi --role reviewer
 [ "$(jget "['unlinked']")" = "True" ] || fail "last override should unlink"
 [ "$(jget "['scope']")" = "role" ] || fail "role scope"
 [ ! -e "$SHIP_MODELS_PATH" ] || fail "empty overrides left a file"
 
-expect SET 0 -- invoke set --harness claude --role reviewer --model opus
+expect SET 0 -- invoke set --harness pi --role reviewer --model sol
 expect SET 0 -- invoke set --harness claude --role scout --model opus
-expect RESET 0 -- invoke reset --harness claude --role reviewer
+expect RESET 0 -- invoke reset --harness pi --role reviewer
 [ "$(jget "['unlinked']")" = "False" ] || fail "other override should keep file"
 [ -f "$SHIP_MODELS_PATH" ] || fail "file vanished with remaining override"
 
@@ -168,33 +225,33 @@ expect RESET 0 -- invoke reset
 
 # --------------------------------------------------------------- malformed JSON
 printf '{not json' >"$SHIP_MODELS_PATH"
-expect UNREADABLE 4 -- invoke resolve --harness claude --role builder
+expect UNREADABLE 4 -- invoke resolve --harness pi --role builder
 expect UNREADABLE 4 -- invoke show
-expect REFUSED 1 -- invoke set --harness claude --role builder --model sonnet
+expect REFUSED 1 -- invoke set --harness pi --role builder --model grok
 grep -qi 'reset' "$ERR" || fail "set-on-malformed should name reset"
 before="$(bytes_of)"
-expect REFUSED 1 -- invoke reset --harness claude --role builder
+expect REFUSED 1 -- invoke reset --harness pi --role builder
 grep -qi 'reset' "$ERR" || fail "scoped reset-on-malformed should name whole reset"
 [ "$(bytes_of)" = "$before" ] || fail "scoped reset mutated malformed file"
 expect RESET 0 -- invoke reset
 [ ! -e "$SHIP_MODELS_PATH" ] || fail "whole reset did not unlink malformed"
 
 # missing version is unreadable
-printf '{"harnesses":{"claude":{"reviewer":["opus"]}}}\n' >"$SHIP_MODELS_PATH"
-expect UNREADABLE 4 -- invoke resolve --harness claude --role reviewer
+printf '{"harnesses":{"pi":{"reviewer":["sol"]}}}\n' >"$SHIP_MODELS_PATH"
+expect UNREADABLE 4 -- invoke resolve --harness pi --role reviewer
 expect RESET 0 -- invoke reset
 
 # a string cell is the old shape, not a one-element list
-printf '{"version":1,"harnesses":{"claude":{"builder":"grok"}}}\n' >"$SHIP_MODELS_PATH"
+printf '{"version":1,"harnesses":{"pi":{"builder":"grok"}}}\n' >"$SHIP_MODELS_PATH"
 expect UNREADABLE 4 -- invoke show
 expect RESET 0 -- invoke reset
 
 # unknown harness/role/top-level keys are unreadable, not silently dropped
 printf '{"version":1,"harnesses":{"grok":{"reviewer":["opus"]}}}\n' >"$SHIP_MODELS_PATH"
 expect UNREADABLE 4 -- invoke show
-printf '{"version":1,"harnesses":{"claude":{"judge":["opus"]}}}\n' >"$SHIP_MODELS_PATH"
+printf '{"version":1,"harnesses":{"pi":{"judge":["sol"]}}}\n' >"$SHIP_MODELS_PATH"
 expect UNREADABLE 4 -- invoke show
-printf '{"version":1,"harnesses":{"claude":{"reviewer":["opus"]}},"extra":true}\n' >"$SHIP_MODELS_PATH"
+printf '{"version":1,"harnesses":{"pi":{"reviewer":["sol"]}},"extra":true}\n' >"$SHIP_MODELS_PATH"
 expect UNREADABLE 4 -- invoke show
 expect RESET 0 -- invoke reset
 
@@ -209,7 +266,7 @@ expect FLOOR 1 -- invoke set --harness claude --role reviewer --model flash
 NEST="$WORK/a/b/c/ship-models.json"
 SHIP_MODELS_PATH="$NEST" expect SHOWN 0 -- invoke show
 [ ! -e "$WORK/a" ] || fail "show created parent dirs"
-SHIP_MODELS_PATH="$NEST" expect SET 0 -- invoke set --harness claude --role builder --model sonnet
+SHIP_MODELS_PATH="$NEST" expect SET 0 -- invoke set --harness openai --role builder --model terra
 [ -f "$NEST" ] || fail "set did not create nested path"
 
 # --------------------------------------------------------------- grep gates (U3–U5)
@@ -229,8 +286,8 @@ if grep -n 'AGENTS.md' "$SKILLS_ROOT/ship-loop/SKILL.md" \
   fail "consumer still cites AGENTS.md"
 fi
 spawn_pin_ok() {
-  grep -q 'set the spawn model argument to that return' "$1"
-
+  grep -q 'returned alias as the `Agent`' "$1" \
+    || grep -q 'set the `model` argument of `sessions.create` to that return' "$1"
 }
 for f in ship-loop ship-unit; do
   path="$SKILLS_ROOT/$f/SKILL.md"
@@ -238,11 +295,11 @@ for f in ship-loop ship-unit; do
   grep -q 'resolve' "$path" || fail "$f missing resolve"
   spawn_pin_ok "$path" || fail "$f missing spawn-pin phrase"
 done
-grep -q 'Do not delegate correctness- or security-critical code' \
+grep -q '^\*\*Critical code\*\*' \
   "$SKILLS_ROOT/ship-unit/SKILL.md" || fail "ship-unit missing critical-code rule"
-grep -q 'fall back \*\*up\*\*' "$SKILLS_ROOT/ship-unit/SKILL.md" \
+grep -q 'A missing or exhausted role fails closed' "$SKILLS_ROOT/ship-unit/SKILL.md" \
   || fail "ship-unit missing missing-tier fail-closed"
-grep -q 'Independent review in Claude Code' "$SKILLS_ROOT/ship-unit/SKILL.md" \
+grep -q '`alternate-reviewer`, \*\*adversarial\*\*' "$SKILLS_ROOT/ship-unit/SKILL.md" \
   || fail "ship-unit missing independent (alternate-reviewer) review"
 grep -q 'ship-unit' "$SKILLS_ROOT/ship-loop/SKILL.md" \
   || fail "ship-loop does not cite ship-unit"
@@ -252,20 +309,135 @@ if grep -E "$SLUG_RE" "$SKILLS_ROOT/ship-models/SKILL.md" >/dev/null; then
   fail "compiled slugs in ship-models SKILL.md"
 fi
 
-# --------------------------------------------------------------- spawn-wording gate
+# --------------------------------------------------------------- U6: sessions.models roster, family, spawn-wording gate
+SESSIONS="$WORK/sessions-models.json"
+cat >"$SESSIONS" <<'JSONEOF'
+{"instanceId":"wonderful-pi","driver":"pi","models":[
+{"slug":"wonderful-ai/auto","name":"Router","supportedThinking":[]},
+{"slug":"wonderful-ai/auto","name":"Router - automatic","supportedThinking":[]},
+{"slug":"wonderful-ai/claude-fable-5","name":"Claude Fable 5","supportedThinking":[],"disabledReason":"Disabled by your administrator"},
+{"slug":"wonderful-ai/claude-fable-5-1","name":"Claude Fable 5.1","supportedThinking":[]},
+{"slug":"wonderful-ai/claude-opus-5-5","name":"Claude Opus 5.5","supportedThinking":[]},
+{"slug":"wonderful-ai/claude-sonnet-5-5","name":"Claude Sonnet 5.5","supportedThinking":[]},
+{"slug":"wonderful-ai/gpt-6-sol","name":"GPT 6 Sol","supportedThinking":[]},
+{"slug":"wonderful-ai/gpt-6.1-sol","name":"GPT 6.1 Sol","supportedThinking":[]},
+{"slug":"wonderful-ai/gpt-6-astra","name":"GPT 6 Astra","supportedThinking":[]},
+{"slug":"wonderful-ai/grok-4.6","name":"Grok 4.6","supportedThinking":[]},
+{"slug":"wonderful-ai/grok-4.7","name":"Grok 4.7","supportedThinking":[]},
+{"slug":"wonderful-ai/grok-4.7-fast","name":"Grok 4.7 Fast","supportedThinking":[],"disabledReason":"Disabled by your administrator"},
+{"slug":"wonderful-ai/zai-org/GLM-5.3","name":"GLM 5.3","supportedThinking":[]},
+{"slug":"wonderful-ai/zai-org/GLM-5.3-Flash","name":"GLM 5.3 Flash","supportedThinking":[]}
+]}
+JSONEOF
 rm -f "$SHIP_MODELS_PATH"
+sessions_resolve() { invoke resolve --roster-file "$SESSIONS" "$@"; }
+expect RESOLVED 0 -- sessions_resolve --harness pi --role builder
+[ "$(jget "['model']")" = "wonderful-ai/grok-4.7" ] || fail "builder grok should be the newest enabled grok slug, got $(jget "['model']")"
+[ "$(jget "['family']")" = "xai" ] || fail "builder family"
+expect RESOLVED 0 -- sessions_resolve --harness pi --role reviewer
+[ "$(jget "['model']")" = "wonderful-ai/claude-opus-5-5" ] || fail "reviewer slug: $(jget "['model']")"
+expect RESOLVED 0 -- sessions_resolve --harness pi --role alternate-reviewer
+[ "$(jget "['model']")" = "wonderful-ai/gpt-6.1-sol" ] || fail "alternate-reviewer slug: $(jget "['model']")"
+expect RESOLVED 0 -- sessions_resolve --harness pi --role exceptional --step 2
+[ "$(jget "['model']")" = "wonderful-ai/claude-fable-5-1" ] || fail "fable should resolve to the enabled slug: $(jget "['model']")"
+BARE="$WORK/bare.txt"
+printf 'grok-4.6\ngrok-4.7\nclaude-opus-5-5\ngpt-6.1-sol\n' >"$BARE"
+expect RESOLVED 0 -- invoke resolve --harness pi --role builder --roster-file "$BARE"
+[ "$(jget "['model']")" = "grok-4.7" ] || fail "bare grok ids should resolve, got $(jget "['model']")"
+NOGROK="$WORK/nogrok.json"
+printf '{"models":[{"slug":"wonderful-ai/claude-sonnet-5-5"},{"slug":"wonderful-ai/gpt-6.1-sol"}]}\n' >"$NOGROK"
+expect ROSTER 1 -- invoke resolve --harness pi --role builder --roster-file "$NOGROK"
+expect SET 0 -- invoke set --harness pi --role builder --model grok --model sonnet
+expect ROSTER 1 -- invoke resolve --harness pi --role builder --step 1 --roster-file "$NOGROK"
+expect RESOLVED 0 -- invoke resolve --harness pi --role builder --step 2 --roster-file "$NOGROK"
+[ "$(jget "['model']")" = "wonderful-ai/claude-sonnet-5-5" ] || fail "step 2 should fall back to sonnet"
+expect REFUSED 1 -- invoke resolve --harness pi --role builder --step 3 --roster-file "$NOGROK"
+expect RESET 0 -- invoke reset
+printf '{"models":[{"slug":"wonderful-ai/grok-4.7","disabledReason":"off"}]}\n' >"$WORK/alloff.json"
+expect ROSTER 1 -- invoke resolve --harness pi --role builder --roster-file "$WORK/alloff.json"
+printf '{"models":[]}\n' >"$WORK/emptyjson.json"
+expect ROSTER 1 -- invoke resolve --harness pi --role builder --roster-file "$WORK/emptyjson.json"
+expect FAMILY 0 -- invoke family --model wonderful-ai/claude-opus-5-5
+FAM_A="$(jget "['family']")"
+expect FAMILY 0 -- invoke family --model claude-sonnet-5-5
+[ "$FAM_A" = "claude" ] && [ "$(jget "['family']")" = "claude" ] || fail "two Claude ids should share a family"
+expect FAMILY 0 -- invoke family --model wonderful-ai/gpt-6.1-sol
+[ "$(jget "['family']")" = "openai" ] || fail "gpt family"
+for pair in "wonderful-ai/zai-org/GLM-5.3:zai" "grok-4.7:xai" "wonderful-ai/deepseek-v4-pro:deepseek" "wonderful-ai/moonshotai/Kimi-K3:moonshot" "mystery-1:unknown"; do
+  expect FAMILY 0 -- invoke family --model "${pair%%:*}"
+  [ "$(jget "['family']")" = "${pair##*:}" ] || fail "family of ${pair%%:*}: $(jget "['family']")"
+done
+expect SYNTAX 1 -- invoke family --model "has space"
+expect RESOLVED 0 -- invoke resolve --harness claude --role builder
+[ "$(jget "['family']")" = "claude" ] || fail "alias family on claude"
 for f in ship-loop ship-unit; do
   spawn_pin_ok "$SKILLS_ROOT/$f/SKILL.md" || fail "$f spawn wording gate"
-  sed -e 's/set the spawn model argument to that return/pick a model/' \
+  sed -e 's/returned alias as the `Agent`/a model for the/' -e 's/set the `model` argument of `sessions.create` to that return/pick a model/' \
     "$SKILLS_ROOT/$f/SKILL.md" >"$WORK/$f-stripped.md"
   if spawn_pin_ok "$WORK/$f-stripped.md"; then fail "$f gate accepted text without the spawn wording"; fi
 done
-# Claude Code install: spawning is the Agent tool.
+printf 'x set the `model` argument of `sessions.create` to that return y\n' >"$WORK/newwording.md"
+spawn_pin_ok "$WORK/newwording.md" || fail "the sessions.create wording should pass the gate"
+# Claude Code install: spawning is the Agent tool; the Pi roster step (sessions.models) is not documented.
 grep -q '`Agent` tool' "$SKILLS_ROOT/ship-unit/SKILL.md" || fail "ship-unit SKILL.md should name the Agent tool"
 if grep -q 'sessions.models' "$SKILLS_ROOT/ship-unit/SKILL.md"; then fail "ship-unit SKILL.md still names sessions.models"; fi
 for f in ship-models ship-unit ship-loop; do
   if grep -q 'list_agent_models' "$SKILLS_ROOT/$f/SKILL.md"; then fail "$f SKILL.md still names list_agent_models"; fi
 done
+
+# --- t3 harness: <driver>:<alias>[@<effort>], model ids from the live catalog ---
+T3CAPS="$WORK/caps.json"
+cat >"$T3CAPS" <<'EOF'
+{"structuredContent":{"inheritedProviderInstanceId":"claudeAgent","providers":[
+ {"providerInstanceId":"claudeAgent","driverKind":"claudeAgent","canRunChildTask":true,"canRunCrossProviderChildTask":true,"models":[]},
+ {"providerInstanceId":"codex","driverKind":"codex","canRunChildTask":true,"canRunCrossProviderChildTask":true,
+  "models":[{"id":"gpt-6.3-astra","options":[{"id":"reasoningEffort","values":["low","medium","high","xhigh","max"]}]},{"id":"gpt-6.3-luna"}]},
+ {"providerInstanceId":"antigravity","driverKind":"antigravity","canRunChildTask":true,"canRunCrossProviderChildTask":true,
+  "models":[{"id":"gemini-pro-orchestrator-neon"},{"id":"gemini-5-pro-orchestrator-neon"},
+   {"id":"gemini-4-neon","options":[{"id":"thought_level","values":["low","medium","high","xhigh"]}]}]}]}}
+EOF
+t3_resolve() { invoke resolve --harness t3 --roster "$T3CAPS" "$@"; }
+expect SHOWN 0 -- invoke show --harness t3
+[ "$(jget "['harnesses']['t3']['alternate-reviewer']['models']")" = "['codex:astra@high']" ] || fail "t3 default alternate-reviewer"
+# set: accept / refuse
+expect SET 0 -- invoke set --harness t3 --role reviewer --model antigravity:neon@high
+expect SET 0 -- invoke set --harness t3 --role scout --model claudeAgent:haiku --model codex:luna
+expect FLOOR 1 -- invoke set --harness t3 --role reviewer --model claudeAgent:haiku
+expect FLOOR 1 -- invoke set --harness t3 --role orchestrator --model codex:luna
+expect SYNTAX 1 -- invoke set --harness t3 --role reviewer --model neon
+expect SYNTAX 1 -- invoke set --harness t3 --role reviewer --model antigravity:neon@ultra
+expect CATALOG 1 -- invoke set --harness t3 --role reviewer --model gemini:neon
+expect CATALOG 1 -- invoke set --harness t3 --role reviewer --model antigravity:opus
+# resolve against the fixture catalog
+expect RESOLVED 0 -- t3_resolve --role reviewer
+[ "$(jget "['target']['providerInstanceId']")" = antigravity ] || fail "t3 reviewer provider"
+[ "$(jget "['target']['model']")" = gemini-4-neon ] || fail "t3 reviewer must be gemini-4-neon, never the orchestrator-neon model: $(jget "['target']")"
+[ "$(jget "['target']['options']")" = "{'thought_level': 'high'}" ] || fail "t3 reviewer options"
+[ "$(jget "['family']")" = google ] || fail "t3 neon family"
+expect RESOLVED 0 -- t3_resolve --role alternate-reviewer
+[ "$(jget "['target']['model']")" = gpt-6.3-astra ] || fail "t3 alternate-reviewer model"
+[ "$(jget "['provider_rule']")" = other-than-author ] || fail "t3 alternate-reviewer provider_rule"
+expect SET 0 -- invoke set --harness t3 --role builder --model codex:astra
+expect RESOLVED 0 -- t3_resolve --role builder
+[ "$(jget "['target']['options']")" = "{}" ] || fail "t3 effort-less entry carries no options"
+# refusals
+expect SET 0 -- invoke set --harness t3 --role scout --model codex:luna@high
+expect NO_MATCH 1 -- t3_resolve --role scout   # luna lists no options: a requested effort is refused, never dropped
+expect ROSTER 1 -- invoke resolve --harness t3 --role reviewer
+expect ROSTER 1 -- invoke resolve --harness t3 --role reviewer --roster "$WORK/does-not-exist.json"
+expect NO_MATCH 1 -- t3_resolve --role orchestrator   # claudeAgent lists no models: ask for a search call
+[ "$(jget "['search']")" = opus ] || fail "NO_MATCH should name search=opus"
+expect SET 0 -- invoke set --harness t3 --role reviewer --model antigravity:neon@max
+expect NO_MATCH 1 -- t3_resolve --role reviewer   # neon lists thought_level low..xhigh only
+expect RESET 0 -- invoke reset
+# red: break the neon matcher in a copy; the same assertion must now fail
+BROKEN="$WORK/ship-models-broken.py"
+sed 's/ and "orchestrator" not in leaf//' "$SCRIPT" >"$BROKEN"
+cmp -s "$SCRIPT" "$BROKEN" && fail "t3 red copy was not changed"
+expect SET 0 -- invoke set --harness t3 --role reviewer --model antigravity:neon@high
+broken_model="$("$PY" "$BROKEN" resolve --harness t3 --role reviewer --roster "$T3CAPS" | sed -n '2p')"
+case "$broken_model" in *gemini-5-pro-orchestrator-neon*) ;; *) fail "t3 red copy should pick the orchestrator-neon model: $broken_model";; esac
+expect RESET 0 -- invoke reset
 
 # (install non-touch section removed: skills are installed by copy into ~/.claude/skills, no install.sh)
 OPERATOR_MID="$(operator_state)"

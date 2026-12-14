@@ -39,11 +39,21 @@ Python 3.11+. Start a new session before invoking the updated skills.
 The three harnesses use the same ship skill source and controller. Each has
 its own installation and uses the tool instructions for its harness. The
 bundled transcript miner and model-routing configuration support Claude Code.
-Codex and Antigravity use worker reports and controller events for round analysis.
+T3 Code, native Codex, and native Antigravity use worker reports and controller
+events for round analysis.
 
 Other flags include `--no-tools`, `--no-plugin`, `--yes` for missing system
 dependencies, `--ref <tag or commit>` to install a remote revision, and
 `--dir <folder>` for a single destination.
+
+## Cross-provider reviews in T3 Code
+
+Start the ship loop from a Codex, Claude Code, or Antigravity thread. The lead
+uses T3's live delegation catalog to route the independent review lens to a
+different harness and model family from the author. A reviewer can inspect
+the unit's uncommitted changes in the shared checkout. To require a particular
+reviewer, name its provider and, optionally, its model when invoking the skill.
+See [T3 delegation](ship-loop/references/t3-delegation.md).
 
 ## The skills
 

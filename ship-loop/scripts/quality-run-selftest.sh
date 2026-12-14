@@ -20,7 +20,7 @@ fail() { echo "QUALITY-RUN SELFTEST FAIL: $*" >&2; exit 1; }
 if [ "${1:-}" = "--smoke" ]; then
   ROOT="${SKILL_ROOT:-$HOME/.claude/skills}"
   ROOT="${ROOT%/}"
-  TOOLS="$ROOT.ship-loop-tools"
+  TOOLS="$ROOT.wonderful-ce-tools"
   if [ ! -x "$TOOLS/venv/bin/mutator" ]; then
     echo "quality-smoke: skipped (mutator is not installed at $TOOLS; run the tools sync)"
     exit 0
@@ -97,7 +97,7 @@ expect() {   # <word> <exit> -- cmd...
   rc=$?
   set -e
   word="$(printf '%s\n' "$LAST_OUT" | sed -n '1p')"
-  [ "$rc" = "$want_exit" ] || fail "$* -> exit $rc (wanted $want_exit); word=$word; stderr=$(cat "$ERR")"
+  [ "$rc" = "$want_exit" ] || fail "$* -> exit $rc (wanted $want_exit); word=$word; out=$LAST_OUT; stderr=$(cat "$ERR")"
   [ "$word" = "$want_word" ] || fail "$* -> word '$word' (wanted '$want_word'); out=$LAST_OUT; stderr=$(cat "$ERR")"
 }
 jget() { printf '%s\n' "$LAST_OUT" | sed -n '2p' | "$PY" -c "import json,sys;print(json.load(sys.stdin)$1)"; }
@@ -358,6 +358,13 @@ expect PARTIAL 0 -- run_mutation --budget-seconds 2
 "$PY" -c "import sys; sys.exit(0 if float(sys.argv[1]) >= 0 else 1)" "$(jget '["data"]["overrun_seconds"]')" || fail "overrun should be a non-negative number"
 : >"$WORK/scan"
 
+# a budget spent before any site is measured is partial too, never a skip: a skip would read as nothing to test
+reset_stub
+: >"$STUB_OUT"
+export STUB_SLEEP=30
+expect PARTIAL 0 -- run_mutation --budget-seconds 2
+[ "$(jget '["data"]["killed"]')" = 0 ] || fail "an exhausted run that reached nothing should be partial with nothing killed: $LAST_OUT"
+
 # only the unit's changed lines are mutated: a changed line in one of two functions reaches the mutator as --lines,
 # and a declared file whose diff holds no line (a mode change) is not mutated at all
 reset_stub
@@ -488,9 +495,9 @@ git -C "$R" checkout -q other/z.py
 printf 'z = 2\n' >"$R/other/z.py"
 
 # the tools are found beside SKILL_ROOT, as tools-sync derives them, with or without a trailing slash
-mkdir -p "$WORK/skills" "$WORK/skills.ship-loop-tools/venv/bin"
-cp "$TOOLS/venv/bin/mutator" "$WORK/skills.ship-loop-tools/venv/bin/mutator"
-fake_python "$WORK/skills.ship-loop-tools"
+mkdir -p "$WORK/skills" "$WORK/skills.wonderful-ce-tools/venv/bin"
+cp "$TOOLS/venv/bin/mutator" "$WORK/skills.wonderful-ce-tools/venv/bin/mutator"
+fake_python "$WORK/skills.wonderful-ce-tools"
 reset_stub
 for spelling in "$WORK/skills" "$WORK/skills/"; do
   expect RAN 0 -- env SKILL_ROOT="$spelling" "$PY" "$RUNNER" mutation --repo "$R" --unit U1 --plan "$R/plan.md"
@@ -904,7 +911,7 @@ import importlib.util, json, sys
 spec = importlib.util.spec_from_file_location("pg", sys.argv[2])
 pg = importlib.util.module_from_spec(spec); spec.loader.exec_module(pg)
 leg = json.loads(sys.argv[1].splitlines()[1])
-errors = pg.validate_quality({"legs": [leg]})
+errors = pg.validate_quality({"legs": [leg]}, require_sha=False)
 assert not errors, errors
 VALEOF
 expect RAN 0 -- run_dry --threshold 0.96
@@ -997,7 +1004,7 @@ assert leg["data"]["pairs"] == want, leg["data"]["pairs"]
 assert sorted(leg["excluded"]) == ["js/lib.min.js", "js/vendor/lib.js"], leg["excluded"]
 spec = importlib.util.spec_from_file_location("pg", sys.argv[2])
 pg = importlib.util.module_from_spec(spec); spec.loader.exec_module(pg)
-assert not pg.validate_quality({"legs": [leg]})
+assert not pg.validate_quality({"legs": [leg]}, require_sha=False)
 JPAIREOF
 grep -q -- "--similarity=0.82 " "$STUB_LOG" && grep -q -- "--config " "$STUB_LOG" || fail "jscpd should get the threshold and its own config: $(cat "$STUB_LOG")"
 [ "$(wc -l <"$STUB_LOG" | tr -d ' ')" = 1 ] || fail "only jscpd should run for this unit: $(cat "$STUB_LOG")"
@@ -1032,13 +1039,39 @@ printf 'KILLED src/a.py:2 0 -> 1\nSURVIVED src/a.py:6 > -> >=\n' >"$STUB_OUT"
 expect RAN 0 -- run_mutation
 printf '{"legs":[%s]}\n' "$(printf '%s\n' "$LAST_OUT" | sed -n '2p')" >"$WORK/leg.json"
 printf 'REQUIRE_EQUIP=0\n' >"$R/.plan-guard.conf"   # this case is about the leg format, not the equip gate (plan-guard-selftest covers that)
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id qr-run --plan "$R/plan.md" --repo "$R"
+expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id qr-run --plan "$R/plan.md" --repo "$R" --no-plan-check "selftest"
 expect RIGOR_RECORDED 0 -- "$PY" "$GUARD" rigor --run-id qr-run --unit U1 --level critical --reason "selftest"
 expect QUALITY_FINDINGS 0 -- "$PY" "$GUARD" quality --run-id qr-run --unit U1 --sha abc1234 --file "$WORK/leg.json"
 [ "$(jget '["blocking"][0]["severity"]')" = high ] && [ "$(jget '["blocking"].__len__()')" = 1 ] || fail "the survivor should be one high: $LAST_OUT"
 expect QUALITY_SKIPPED 0 -- "$PY" "$GUARD" quality --run-id qr-run --unit U1 --sha abc1234 --file "$WORK/uncovered-leg.json"
 case "$LAST_OUT" in *"no coverage data"*) ;; *) fail "the skip reason should reach the controller: $LAST_OUT" ;; esac
 expect RELEASED 0 -- "$PY" "$GUARD" release --run-id qr-run --repo "$R"
+rm -f "$R/.plan-guard.conf"
+
+# ---- acceptance mode: the project's own command, with {unit} replaced, judged by plan-guard
+run_acceptance() { "$PY" "$RUNNER" acceptance --repo "$R" --unit "${UNIT:-U1}" --plan "$R/plan.md"; }
+leg_get() { printf '%s\n' "$LAST_OUT" | sed -n '2p' | "$PY" -c "import json,sys;print(json.load(sys.stdin)$1)"; }
+rm -f "$R/.plan-guard.conf"
+expect SKIPPED 0 -- run_acceptance
+[ "$(leg_get '["kind"]')" = acceptance ] && [ "$(leg_get '["status"]')" = skipped ] || fail "acceptance without a command: $LAST_OUT"
+[ "$(leg_get '["reason"]')" = "ACCEPTANCE_COMMAND is not set" ] || fail "the reason names the key: $LAST_OUT"
+printf 'ACCEPTANCE_COMMAND=echo "ran for {unit}"; echo "tail line" >&2\n' >"$R/.plan-guard.conf"
+expect RAN 0 -- run_acceptance
+[ "$(leg_get '["status"]')" = pass ] && [ "$(leg_get '["data"]["exit_code"]')" = 0 ] || fail "acceptance pass: $LAST_OUT"
+case "$(leg_get '["data"]["output_tail"]')" in *"ran for U1"*"tail line"*) ;; *) fail "stdout and stderr are kept, {unit} replaced: $LAST_OUT" ;; esac
+[ "$(leg_get '["data"]["command"]')" = 'echo "ran for U1"; echo "tail line" >&2' ] || fail "the command as run: $LAST_OUT"
+UNIT=U7 expect RAN 0 -- run_acceptance
+case "$(leg_get '["data"]["output_tail"]')" in *"ran for U7"*) ;; *) fail "the unit id is the one asked for: $LAST_OUT" ;; esac
+printf 'ACCEPTANCE_COMMAND=i=0; while [ $i -lt 120 ]; do echo "line $i"; i=$((i+1)); done; echo "budget broken" >&2; exit 3\n' >"$R/.plan-guard.conf"
+expect RAN 0 -- run_acceptance
+[ "$(leg_get '["status"]')" = fail ] && [ "$(leg_get '["data"]["exit_code"]')" = 3 ] || fail "acceptance fail: $LAST_OUT"
+[ "$(leg_get '["data"]["output_tail"].count(chr(10))')" = 79 ] || fail "the tail is the last 80 lines: $LAST_OUT"
+case "$(leg_get '["data"]["output_tail"]')" in *"budget broken") ;; *) fail "the tail ends with the last line: $LAST_OUT" ;; esac
+printf 'ACCEPTANCE_COMMAND=sleep 30\nACCEPTANCE_TIMEOUT_SECONDS=1\n' >"$R/.plan-guard.conf"
+expect RAN 0 -- run_acceptance
+[ "$(leg_get '["status"]')" = fail ] && [ "$(leg_get '["reason"]')" = "timed out after 1 s" ] || fail "acceptance timeout: $LAST_OUT"
+printf 'ACCEPTANCE_COMMAND=true\nACCEPTANCE_TIMEOUT_SECONDS=soon\n' >"$R/.plan-guard.conf"
+expect ERROR 1 -- run_acceptance
 rm -f "$R/.plan-guard.conf"
 
 # ---- crap mode: a stub crapper writes recorded .metrics/crap.edn rows, which carry no path
@@ -1143,7 +1176,7 @@ grep -q -- "^--root $C src/big.py src/dd.py src/old.py src/x/dup.py src/y/dup.py
 import importlib.util, json, sys
 spec = importlib.util.spec_from_file_location("pg", sys.argv[2])
 pg = importlib.util.module_from_spec(spec); spec.loader.exec_module(pg)
-errors = pg.validate_quality({"legs": [json.loads(sys.argv[1].splitlines()[1])]})
+errors = pg.validate_quality({"legs": [json.loads(sys.argv[1].splitlines()[1])]}, require_sha=False)
 assert not errors, errors
 VALEOF
 # missing coverage tooling is a skip, and crapper never runs
@@ -1202,12 +1235,14 @@ reset_stub
 sed -i.bak '4,5d' "$C2/src/core.py" && rm "$C2/src/core.py.bak"
 expect RAN 0 -- run_crap2
 [ "$(crap_names)" = "['branchy']" ] || fail "deleting a branch should score the function it came from, and only it: $LAST_OUT"
-"$PY" - "$LAST_OUT" "$GUARD" <<'DELEOF' || fail "the deletion-only function should be a high over the threshold"
+"$PY" - "$LAST_OUT" "$GUARD" <<'DELEOF' || fail "the deletion-only function should be a high over the threshold under critical rigor and low under normal"
 import importlib.util, json, sys
 spec = importlib.util.spec_from_file_location("pg", sys.argv[2])
 pg = importlib.util.module_from_spec(spec); spec.loader.exec_module(pg)
-status, reason, findings, summary = pg._judge_crap(json.loads(sys.argv[1].splitlines()[1]), 30, 6)
+status, reason, findings, summary = pg._judge_crap(json.loads(sys.argv[1].splitlines()[1]), 30, 6, "critical")
 assert [f["severity"] for f in findings] == ["high"] and summary["breaches"] == 1, (findings, summary)
+_, _, soft, _ = pg._judge_crap(json.loads(sys.argv[1].splitlines()[1]), 30, 6, "normal")
+assert [f["severity"] for f in soft] == ["low"], soft
 DELEOF
 git -C "$C2" checkout -q -- src/core.py
 # a deletion between two functions marks the functions on either side, and no others
@@ -1222,6 +1257,14 @@ reset_stub
 STUB_PYC=1 expect RAN 0 -- run_crap2
 [ "$(cat "$STUB_LOG.env")" = 1 ] || fail "tools should run with PYTHONDONTWRITEBYTECODE=1"
 [ -z "$(find "$C2" -name __pycache__ -not -path '*/.git/*')" ] || fail "a bytecode cache the run created should be removed: $(find "$C2" -name __pycache__)"
+"$PY" - "$C2" "$GUARD" <<'DIRTEOF' || fail "plan-guard should see only the unit's own untracked file as dirt"
+import importlib.util, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("pg", sys.argv[2])
+pg = importlib.util.module_from_spec(spec); spec.loader.exec_module(pg)
+dirt = pg.worktree_dirt(Path(sys.argv[1]))
+assert dirt == ["?? src/new.py"], dirt
+DIRTEOF
 mkdir -p "$C2/src/__pycache__"; printf 'old\n' >"$C2/src/__pycache__/keep.pyc"
 STUB_PYC=1 expect RAN 0 -- run_crap2
 [ "$(cat "$C2/src/__pycache__/keep.pyc")" = old ] && [ "$(ls "$C2/src/__pycache__" | wc -l | tr -d ' ')" = 1 ] || fail "a pre-existing cache keeps its files and loses only what the run added: $(ls "$C2/src/__pycache__")"
@@ -1670,5 +1713,76 @@ cmd_is 0 template None; cmd_is 0 selection whole-suite; cmd_is 0 source tool-def
 case "$(jget '["legs"][0]["why"]')" in *"WHOLE_SUITE_REASON: all of it"*) ;; *) fail "the reason is said: $LAST_OUT" ;; esac
 [ "$(jget '["settings_digest"]')" != "$FIRST_DIGEST" ] || fail "WHOLE_SUITE_REASON must change the digest"
 rm -f "$J/.plan-guard.conf"
+
+# ---- generated files are not the unit's code: GENERATED_PATHS leaves them out of every leg
+G="$WORK/genrepo"
+mkdir -p "$G/app" "$G/gonly"
+git -C "$G" init -q
+git -C "$G" config user.email selftest@example.com
+git -C "$G" config user.name selftest
+git -C "$G" config commit.gpgsign false
+printf 'seed\n' >"$G/seed.txt"
+cat >"$G/plan.md" <<'GPLANEOF'
+## Implementation Units
+
+### U1. Hand-written Go beside a generated client
+**Goal** - g
+**Dependencies** - none
+**Files** - `app/`
+**Approach** - x
+
+### U2. Only generated
+**Goal** - g
+**Dependencies** - none
+**Files** - `gonly/`
+**Approach** - x
+GPLANEOF
+git -C "$G" add -A && git -C "$G" commit -qm seed
+printf 'module app\n' >"$G/app/go.mod"; printf 'package main\n\nfunc main() {}\n' >"$G/app/main.go"
+printf 'export const x = 1;\n' >"$G/app/api.gen.ts"; printf 'export const y = 1;\n' >"$G/gonly/y.gen.ts"
+run_gen() { env PATH="$WORK/bin:$PATH" "$PY" "$RUNNER" mutation --repo "$G" --unit "${UNIT:-U1}" --plan "$G/plan.md" --tools-dir "$TOOLS"; }
+reset_stub
+printf 'KILLED app/main.go:3 a -> b\n' >"$STUB_OUT"
+# the planted fault: without GENERATED_PATHS the .ts has no package.json, and the whole leg skips
+expect SKIPPED 0 -- run_gen
+case "$(jget '["reason"]')" in *"coverage tooling missing"*) ;; *) fail "without GENERATED_PATHS the generated .ts should stop the leg: $LAST_OUT" ;; esac
+# with it, the Go leg runs and only the hand-written file is measured
+printf 'GENERATED_PATHS=**/*.gen.ts\n' >"$G/.plan-guard.conf"
+reset_stub
+expect RAN 0 -- run_gen
+[ "$(jget '["files"]')" = "['app/main.go']" ] || fail "only the hand-written Go file should be measured: $LAST_OUT"
+grep -q "api.gen.ts" "$STUB_LOG" && fail "the mutator must never be given a generated file: $(cat "$STUB_LOG")"
+# AUTO_ALLOW_GENERATED is the fallback name
+printf 'AUTO_ALLOW_GENERATED=app/*.gen.ts\n' >"$G/.plan-guard.conf"
+reset_stub
+expect RAN 0 -- run_gen
+[ "$(jget '["files"]')" = "['app/main.go']" ] || fail "AUTO_ALLOW_GENERATED should work when GENERATED_PATHS is unset: $LAST_OUT"
+# a unit whose changes are all generated has nothing to measure, and says why
+printf 'GENERATED_PATHS=**/*.gen.ts\n' >"$G/.plan-guard.conf"
+reset_stub
+UNIT=U2 expect SKIPPED 0 -- run_gen
+case "$(jget '["reason"]')" in "only generated files changed"*) ;; *) fail "an all-generated unit should say so: $LAST_OUT" ;; esac
+[ ! -e "$STUB_LOG" ] || fail "the mutator must not start for an all-generated unit"
+# generated duplicates make no dry pairs
+mkdir -p "$D/gen"
+printf '\n### U5. Generated twins\n**Goal** - g\n**Dependencies** - none\n**Files** - `gen/`\n**Approach** - x\n' >>"$D/plan.md"
+printf 'def twin():\n    return 1\n\n\ndef twin2():\n    return 2\n' >"$D/gen/a.py"; cp "$D/gen/a.py" "$D/gen/b.py"
+cat >"$WORK/dry-gen.edn" <<'DGENEOF'
+{:candidates [
+ {:score 0.99
+  :language "python"
+  :left {:file "gen/a.py", :start-line 1, :end-line 6}
+  :right {:file "gen/b.py", :start-line 1, :end-line 6}
+  :left-nodes 24
+  :right-nodes 24}
+]}
+DGENEOF
+reset_stub
+STUB_EDN="$WORK/dry-gen.edn" UNIT=U5 expect RAN 0 -- run_dry
+[ "$(jget '["data"]["pairs"]' | grep -o "'class'" | wc -l | tr -d ' ')" = 1 ] || fail "the planted generated twins should be a pair without GENERATED_PATHS: $LAST_OUT"
+printf 'GENERATED_PATHS=gen/\n' >"$D/.plan-guard.conf"
+STUB_EDN="$WORK/dry-gen.edn" UNIT=U5 expect SKIPPED 0 -- run_dry
+case "$(jget '["reason"]')" in "only generated files changed"*) ;; *) fail "generated twins should yield no dry pairs: $LAST_OUT" ;; esac
+rm -f "$D/.plan-guard.conf"
 
 echo "QUALITY-RUN SELFTEST PASS"

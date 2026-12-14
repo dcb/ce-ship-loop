@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+# quality-legs - run a unit's quality legs and assemble quality.json, in one call.
+#
+# Usage:
+#   quality-legs --run-id R --unit U --rigor critical|normal|trivial
+#                [--equivalents FILE] [--width N] [--legs LIST]
+# Runs, in this order, the documented quality-run commands on the working tree:
+# acceptance, mutation (through `cpu run --width N --heavy`; N defaults to 4),
+# dry, crap. --legs LIST (comma-separated) picks others, for example --legs crap
+# to repeat one. Each leg's full output is saved as <run dir>/quality/U/<leg>.out
+# and its JSON line as <leg>.json. Then <run dir>/quality/U/quality.json is
+# assembled: {"sha": HEAD, "equivalents": FILE or [], "legs": [every leg]}.
+# --equivalents FILE is a JSON list of {"site": "file:line original -> mutant",
+# "reason": ...}: mutants no test can kill.
+# Prints one summary line per leg: status, and per leg the kill rate and
+# survivors, the dry pairs, the highest CRAP score, the acceptance exit code.
+#
+# IT DOES NOT RECORD. It never calls `plan-guard.py quality`: each call of that
+# command is one quality round, counted against MAX_QUALITY_ROUNDS. Record once
+# per real round, by hand: plan-guard.py quality --run-id R --unit U --sha SHA
+# --file <run dir>/quality/U/quality.json. Never record the same data twice.
+# A leg that ends ERROR is listed, quality.json is not written, exit is 1.
+
+here=$(dirname "$(readlink -f "$0")")
+. "$here/_conf.sh"
+
+run=; unit=; rigor=; equiv=; width=4; legs="acceptance,mutation,dry,crap"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h|--help) usage_exit "$0" ;;
+    --run-id) [ $# -ge 2 ] || usage_exit "$0"; run="$2"; shift 2 ;;
+    --unit) [ $# -ge 2 ] || usage_exit "$0"; unit="$2"; shift 2 ;;
+    --rigor) [ $# -ge 2 ] || usage_exit "$0"; rigor="$2"; shift 2 ;;
+    --equivalents) [ $# -ge 2 ] || usage_exit "$0"; equiv="$2"; shift 2 ;;
+    --width) [ $# -ge 2 ] || usage_exit "$0"; width="$2"; shift 2 ;;
+    --legs) [ $# -ge 2 ] || usage_exit "$0"; legs="$2"; shift 2 ;;
+    *) usage_exit "$0" ;;
+  esac
+done
+{ [ -n "$run" ] && [ -n "$unit" ] && [ -n "$rigor" ]; } || usage_exit "$0"
+case "$rigor" in critical|normal|trivial) ;; *) echo "quality-legs: --rigor is critical, normal or trivial" >&2; exit 64 ;; esac
+command -v jq >/dev/null || { echo "quality-legs: jq is required" >&2; exit 1; }
+top=$(git rev-parse --show-toplevel 2>/dev/null) || { echo "quality-legs: not in a git repository" >&2; exit 1; }
+cd "$top" || exit 1
+conf_load
+if [ -n "$equiv" ]; then
+  jq -e 'type == "array"' "$equiv" >/dev/null 2>&1 || { echo "quality-legs: --equivalents must be a JSON list: $equiv" >&2; exit 1; }
+fi
+
+st=$(plan_guard status --run-id "$run" 2>/dev/null | sed -n 2p)
+plan_rel=$(printf '%s' "$st" | jq -r '.plan_rel // empty' 2>/dev/null)
+[ -n "$plan_rel" ] || { echo "quality-legs: the controller has no run $run" >&2; exit 1; }
+plan="$top/$plan_rel"
+out="$(run_dir "$run")/quality/$unit"
+mkdir -p "$out"
+Q=(python3 "$(tools_home)/scripts/quality-run.py")
+C=(--repo "$top" --unit "$unit" --plan "$plan" --run-id "$run")
+sha=$(git rev-parse HEAD)
+
+summary() { # leg json-file
+  jq -r --arg leg "$1" '
+    def d: .data // {};
+    (.status // "?") as $s |
+    if $leg == "mutation" then
+      (d.killed // 0) as $k | ((d.survived // []) | length) as $sv |
+      "\($s) kill rate \(if ($k + $sv) > 0 then (100 * $k / ($k + $sv) | floor | tostring) + "%" else "n/a" end) (\($k) killed), survivors \($sv), uncovered \((d.uncovered // []) | length)"
+    elif $leg == "dry" then "\($s) pairs \((d.pairs // []) | length)"
+    elif $leg == "crap" then "\($s) max CRAP \([(d.functions // [])[] | .score // empty] | (max // "n/a"))"
+    elif $leg == "acceptance" then "\($s) exit \(d.exit_code // "n/a")"
+    else $s end
+    + (if .reason then " (" + .reason + ")" else "" end)
+    + " findings \((.findings // []) | length)"' "$2" 2>/dev/null
+}
+
+legfiles=(); bad=0
+IFS=',' read -ra want <<<"$legs"
+for leg in "${want[@]}"; do
+  case "$leg" in
+    acceptance) cmd=("${Q[@]}" acceptance "${C[@]}" --rigor "$rigor") ;;
+    mutation) cmd=("$here/cpu" run --width "$width" --heavy --label "mutation $unit" -- "${Q[@]}" mutation "${C[@]}" --rigor "$rigor") ;;
+    dry) cmd=("${Q[@]}" dry "${C[@]}") ;;
+    crap) cmd=("${Q[@]}" crap "${C[@]}") ;;
+    *) echo "quality-legs: unknown leg: $leg (acceptance, mutation, dry, crap)" >&2; exit 64 ;;
+  esac
+  "${cmd[@]}" > "$out/$leg.out" 2> "$out/$leg.err"
+  rc=$?
+  word=$(sed -n 1p "$out/$leg.out")
+  sed -n '$p' "$out/$leg.out" > "$out/$leg.json"
+  if [ "$rc" != 0 ] || [ "$word" = ERROR ] || ! jq -e 'type == "object" and has("kind")' "$out/$leg.json" >/dev/null 2>&1; then
+    printf '%-10s ERROR (exit %s, %s): %s\n' "$leg" "$rc" "${word:-no output}" "$(tail -n 1 "$out/$leg.err" | cut -c1-200)"
+    bad=1; continue
+  fi
+  printf '%-10s %s\n' "$leg" "$(summary "$leg" "$out/$leg.json")"
+  legfiles+=("$out/$leg.json")
+done
+
+if [ "$bad" = 1 ]; then
+  echo "quality.json not written: fix the leg above and run again (outputs are in $out)"
+  exit 1
+fi
+eq='[]'; [ -n "$equiv" ] && eq=$(jq -c . "$equiv")
+jq -s --arg sha "$sha" --argjson eq "$eq" '{sha: $sha, equivalents: $eq, legs: .}' "${legfiles[@]}" > "$out/quality.json"
+echo "quality.json: $out/quality.json (sha ${sha:0:12}); not recorded: run plan-guard.py quality --run-id $run --unit $unit --sha $sha --file $out/quality.json once per round"

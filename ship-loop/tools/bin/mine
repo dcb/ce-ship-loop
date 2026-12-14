@@ -21,7 +21,16 @@
 # Input: Claude Code agent transcripts, one JSONL file per agent (events with
 # `timestamp`; assistant tool_use blocks; user tool_result blocks).
 # Output in --out: calls.tsv, patterns.tsv, sequences.tsv, refusals.tsv,
-# agents.tsv, rereads.tsv, totals.tsv and report.md (with a Proposals section).
+# agents.tsv, rereads.tsv, totals.tsv, cost.tsv, cost_models.tsv and report.md
+# (with a Cost section and a Proposals section).
+# Cost: per agent and per model, input, cache creation, cache read and output
+# tokens from the transcripts' usage fields (one turn per assistant message id),
+# turns, median and max context per turn, and an estimated cost from
+# tools/prices.conf (MINE_PRICES names another file). The prices are ASSUMPTIONS
+# kept in that file, never in code; a model with no price line is reported
+# unpriced. The driver is the agent whose transcript is a top-level session (not
+# under a subagents/ folder), else the most expensive agent. A driver share over
+# 35% of the total cost is a proposal: move work out of the driver.
 # Quoted strings, paths, ids, numbers and values of credential-like flags are
 # normalized away, so no output holds the text of a command's strings.
 # Test files: for Bash calls whose result shows a test summary (vitest, jest,
@@ -176,6 +185,9 @@ if [ -n "$cpu_log" ]; then
     awk -f "$here/_mine_norm.awk" -f "$here/_mine_cpu.awk" "$cpu_log" | sort -t$'\t' -k3,3nr -k1,1; } > "$out/cpu.tsv"
 fi
 rm -f "$out"/*.raw
+
+# tokens, turns, context and estimated cost per agent and model, from the usage fields
+. "$here/_mine_cost.sh"
 
 source_report() { . "$here/_mine_report.sh"; }
 source_report

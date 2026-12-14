@@ -4,13 +4,14 @@
 set -eu
 
 GUARD="$(cd "$(dirname "$0")" && pwd)/plan-guard.py"
-# Where a CE tree actually is, resolved the same way the controller resolves
-# it: a sibling of this skill in the installed layout, otherwise the caller's
-# SKILL_ROOT, otherwise the compound-engineering Claude Code plugin. Section 71
-# needs a real one to point SKILL_ROOT at, and every section that exercises
-# `result` needs CE's schema at all, so a suite that cannot find one says so
-# here rather than failing obscurely later.
+# Where a synced CE tree actually is, resolved the same way the controller
+# resolves it: a sibling of this skill in the installed layout, otherwise the
+# caller's SKILL_ROOT, which is how a clean checkout points at a throwaway
+# tree. Section 71 needs a real one to point SKILL_ROOT at, and every section
+# that exercises `result` needs CE's schema at all, so a suite that cannot
+# find one says so here rather than failing obscurely later.
 SKILL_HOME="$(cd "$(dirname "$0")/../.." && pwd)"
+DEFAULT_SKILLS="$HOME/.wonderful-code/skills"  # upstream default; plugin install is the Claude Code fallback
 if [ -d "$SKILL_HOME/ce-work" ]; then
   CE_HOME="$SKILL_HOME"
 elif [ -n "${SKILL_ROOT:-}" ]; then
@@ -20,6 +21,12 @@ elif [ -n "${SKILL_ROOT:-}" ]; then
   [ -d "${SKILL_ROOT}/ce-work" ] \
     || { printf 'SELFTEST FAIL: SKILL_ROOT=%s holds no ce-work\n' "$SKILL_ROOT" >&2; exit 1; }
   CE_HOME="$SKILL_ROOT"
+elif [ -d "$DEFAULT_SKILLS/ce-work" ]; then
+  # The platform's own skills directory, which is where CE is on every machine
+  # running Wonderful Code. Without this, `make selftest` from a repo clone
+  # failed for anyone who had not exported SKILL_ROOT -- which is nobody, so
+  # the documented command did not work.
+  CE_HOME="$DEFAULT_SKILLS"
 elif PLUGIN_CE="$(/usr/bin/python3 - <<'PYEOF'
 import json, os, sys
 try:
@@ -36,13 +43,13 @@ for key, installs in (data.get("plugins") or {}).items():
             sys.exit(0)
 PYEOF
 )" && [ -n "$PLUGIN_CE" ]; then
-  # CE is the compound-engineering plugin, not a skills-root sibling.
+  # Claude Code: CE is the compound-engineering plugin, not a skills-root sibling.
   CE_HOME="$PLUGIN_CE"
 else
-  printf 'SELFTEST FAIL: no CE tree beside %s, at SKILL_ROOT=%s, or in the Claude Code plugins;\n' \
-    "$SKILL_HOME" "${SKILL_ROOT:-<unset>}" >&2
-  printf '  install the compound-engineering Claude Code plugin, or run with\n' >&2
-  printf '  SKILL_ROOT=<dir> naming a skills root that holds the ce-* skills\n' >&2
+  printf 'SELFTEST FAIL: no CE tree beside %s, at SKILL_ROOT=%s, or at %s;\n' \
+    "$SKILL_HOME" "${SKILL_ROOT:-<unset>}" "$DEFAULT_SKILLS" >&2
+  printf '  install Compound Engineering, or sync a throwaway copy:\n' >&2
+  printf '    make ce-sync SKILL_ROOT=<dir> && SKILL_ROOT=<dir> make selftest\n' >&2
   exit 1
 fi
 PY=/usr/bin/python3
@@ -55,6 +62,19 @@ unset PLAN_GUARD_CPU_CMD
 # equip-check reads these; a value from the caller's shell must not leak into the fixtures.
 unset PLAN_GUARD_QUALITY_CMD CPU_AFFINITY PLAN_GUARD_NOW
 ERR="$WORK/stderr"
+# `lock` wants the plan check (headings Request, Size, Design risks, Cuts proposed); every
+# fixture run is locked with this one, and an approval, so audit has no skipped-check drift.
+cat >"$WORK/plan-check.md" <<'PCHK'
+## Request
+Selftest fixture: the plan under test.
+## Size
+As many units as the fixture plan has.
+## Design risks
+None; the fixture is a test double.
+## Cuts proposed
+None.
+PCHK
+PC=(--plan-check "$WORK/plan-check.md" --approval "selftest approval")
 REPO="$WORK/repo"
 RUN="selftest-run"
 LAST_OUT=""
@@ -65,7 +85,8 @@ trap cleanup EXIT
 FAILS=0
 fail() { printf 'SELFTEST FAIL: %s\n' "$*" >&2; if [ -n "${KEEP_GOING:-}" ]; then FAILS=$((FAILS+1)); return 0; fi; exit 1; }
 
-# A conforming verdict requires a recorded review round. Scenarios that only need a verdict to
+# A conforming verdict now requires a recorded review round (the local gate;
+# upstream let the verdict stand alone). Scenarios that only need a verdict to
 # mint a commit token record one clean round first; scenarios that exercise the
 # gate itself set NO_AUTO_ROUND=1 or expect a non-VERDICT_CLEAN word.
 auto_round() {
@@ -83,18 +104,96 @@ auto_round() {
   done
   [ "$_ar_seen" = 1 ] || return 0
   printf '{"unit":"%s","findings":[]}\n' "$_ar_unit" >"$WORK/auto-round-findings.json"
+  rework_prepare "${_ar_cmd[@]}"
   "${_ar_cmd[@]}" >"$WORK/auto-round.out" 2>"$WORK/auto-round.err" \
     || fail "auto review round failed: ${_ar_cmd[*]}: $(cat "$WORK/auto-round.out" "$WORK/auto-round.err")"
+}
+
+# Reviewer keys and the driver's read (the controller no longer takes a verdict or a
+# merged findings round the reviewer did not submit, nor a verdict for a diff nobody read).
+# `expect` plays that part for the scenarios that are about something else: a spawn's key is
+# kept, a findings call first submits its file for each spawn of the round that has not
+# submitted, a verdict call first spawns a review, submits the verdict file as that review's
+# and records a read. The scenarios that test these rules set NO_REWORK_PREP=1 and call
+# the controller themselves.
+KEYS="$WORK/keys"; mkdir -p "$KEYS"
+cat >"$WORK/rework.py" <<'RWPY'
+import json, os, sys
+mode, run, unit = sys.argv[1:4]
+keys = os.environ["KEYS_DIR"]
+if mode == "keep":
+    body = json.loads(sys.stdin.read().splitlines()[1])
+    if body.get("key"):
+        index = body["reviews"] + body["verifies"] + body["repairs"] + body["takeovers"] - 1
+        open(os.path.join(keys, "%s.%s.%d" % (run, unit, index)), "w").write(body["key"])
+elif mode == "pending":
+    man = json.load(open(os.path.join(os.environ["SHIP_LOOP_RUNS_ROOT"], run, "manifest.json")))
+    state = man.get("unit_state", {}).get(unit) or {}
+    rounds = state.get("review_rounds") or []
+    mark = rounds[-1].get("spawn_mark", 0) if rounds else 0
+    for i, sp in enumerate(state.get("spawns") or []):
+        path = os.path.join(keys, "%s.%s.%d" % (run, unit, i))
+        if i >= mark and sp.get("key_sha") and not sp.get("used_findings") and os.path.exists(path):
+            print(open(path).read())
+elif mode == "latest":
+    print(sorted((f for f in os.listdir(keys) if f.startswith("%s.%s." % (run, unit))), key=lambda f: int(f.rsplit(".", 1)[1]))[-1])
+RWPY
+rw() { KEYS_DIR="$KEYS" "$PY" "$WORK/rework.py" "$@"; }
+rework_prepare() {
+  [ -z "${NO_REWORK_PREP:-}" ] || return 0
+  _rp_cmd=""; _rp_run=""; _rp_unit=""; _rp_file=""; _rp_prev=""
+  for _rp_a in "$@"; do
+    [ "$_rp_prev" != "$GUARD" ] || _rp_cmd="$_rp_a"
+    [ "$_rp_prev" != --run-id ] || _rp_run="$_rp_a"
+    [ "$_rp_prev" != --unit ] || _rp_unit="$_rp_a"
+    [ "$_rp_prev" != --file ] || _rp_file="$_rp_a"
+    _rp_prev="$_rp_a"
+  done
+  [ -n "$_rp_run" ] && [ -n "$_rp_unit" ] || return 0
+  case "$_rp_cmd" in
+    findings)
+      [ -f "$_rp_file" ] || return 0
+      for _rp_key in $(rw pending "$_rp_run" "$_rp_unit" 2>/dev/null || true); do
+        "$PY" "$GUARD" submit --run-id "$_rp_run" --unit "$_rp_unit" --key "$_rp_key" --kind findings --file "$_rp_file" >/dev/null 2>&1 || true
+      done ;;
+    verdict)
+      [ -f "$_rp_file" ] || return 0
+      _rp_out="$("$PY" "$GUARD" spawn --run-id "$_rp_run" --unit "$_rp_unit" --role review 2>/dev/null || true)"
+      if [ "$(printf '%s\n' "$_rp_out" | sed -n 1p)" = NOT_FOUND ]; then
+        # a unit no packet briefed cannot be reviewed; a driver always briefs first, so brief it
+        _rp_att="$("$PY" "$GUARD" status --run-id "$_rp_run" 2>/dev/null | sed -n 2p | "$PY" -c "import json,sys;print(json.load(sys.stdin)['units']['$_rp_unit']['next_attempt'])" 2>/dev/null || echo 1)"
+        "$PY" "$GUARD" packet --run-id "$_rp_run" --unit "$_rp_unit" --attempt "$_rp_att" >/dev/null 2>&1 || true
+        _rp_out="$("$PY" "$GUARD" spawn --run-id "$_rp_run" --unit "$_rp_unit" --role review 2>/dev/null || true)"
+      fi
+      if [ "$(printf '%s\n' "$_rp_out" | sed -n 1p)" = SPAWNED ]; then
+        printf '%s\n' "$_rp_out" | rw keep "$_rp_run" "$_rp_unit"
+        _rp_key="$(cat "$KEYS/$(rw latest "$_rp_run" "$_rp_unit")")"
+        "$PY" "$GUARD" submit --run-id "$_rp_run" --unit "$_rp_unit" --key "$_rp_key" --kind verdict --file "$_rp_file" >/dev/null 2>&1 || true
+      fi
+      "$PY" "$GUARD" read --run-id "$_rp_run" --unit "$_rp_unit" --note "selftest: the diff of $_rp_unit was read for what it reads, the states it handles and what would be refused; nothing is missing." >/dev/null 2>&1 || true ;;
+  esac
 }
 
 # expect <word> <exit> -- <command...>
 expect() {
   want_word="$1"; want_exit="$2"; shift 3
   if [ "$want_word" = VERDICT_CLEAN ]; then auto_round "$@"; fi
+  rework_prepare "$@"
   set +e
   LAST_OUT="$("$@" 2>"$ERR")"
   rc=$?
   set -e
+  case " $* " in *" $GUARD spawn "*)
+    if [ "$(printf '%s\n' "$LAST_OUT" | sed -n 1p)" = SPAWNED ]; then
+      _ke_run=""; _ke_unit=""; _ke_prev=""
+      for _ke_a in "$@"; do
+        [ "$_ke_prev" != --run-id ] || _ke_run="$_ke_a"
+        [ "$_ke_prev" != --unit ] || _ke_unit="$_ke_a"
+        _ke_prev="$_ke_a"
+      done
+      printf '%s\n' "$LAST_OUT" | rw keep "$_ke_run" "$_ke_unit"
+    fi ;;
+  esac
   word="$(printf '%s\n' "$LAST_OUT" | sed -n '1p')"
   if [ "$rc" != "$want_exit" ]; then
     fail "$* -> exit $rc (wanted $want_exit); word=$word; stderr=$(cat "$ERR")"
@@ -164,23 +263,26 @@ git -C "$REPO" config user.name "plan-guard selftest"
 git -C "$REPO" config commit.gpgsign false
 write_plan
 printf 'print("seed")\n' >"$REPO/src/seed.py"
+# The quality gate is on by default; the scenarios that are about other rules keep it off
+# (the ones about the gate itself turn it on), so every config this file writes starts with it.
+printf 'QUALITY_HARD_GATE=off\n' >"$REPO/.plan-guard.conf"
 git -C "$REPO" add -A
 git -C "$REPO" commit -qm "seed"
 
 cd "$REPO"
 
 # ------------------------------------------------------------------ 1. lock
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id "$RUN" --plan docs/plan.md
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id "$RUN" --plan docs/plan.md
 [ "$(jget '["plan_rel"]')" = "docs/plan.md" ] || fail "lock: wrong plan_rel"
 [ "$(jget '["units"][0]["unit"]')" = "U1" ] || fail "lock: first unit is not U1"
 [ "$(jget '["units"][2]["unit"]')" = "U5" ] || fail "lock: U-ID gap not preserved"
 [ "$(jget '["units"][1]["dependencies"][0]')" = "U1" ] || fail "lock: U2 dependency not parsed"
 [ "$(jget '["units"][0]["files"][0]')" = "src/a.py" ] || fail "lock: U1 files not parsed"
 
-expect RESUMED 0 -- "$PY" "$GUARD" lock --run-id "$RUN" --plan docs/plan.md
+expect RESUMED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id "$RUN" --plan docs/plan.md
 
 printf '\nsneaky edit\n' >>docs/plan.md
-expect REFUSED 1 -- "$PY" "$GUARD" lock --run-id "$RUN" --plan docs/plan.md
+expect REFUSED 1 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id "$RUN" --plan docs/plan.md
 write_plan
 
 # ---------------------------------------------------------------- 2. packet
@@ -206,6 +308,8 @@ expect REFUSED 1 -- "$PY" "$GUARD" result --run-id "$RUN" --unit U1 --file "$WOR
 
 printf '{"terminal_status":"done","summary":"parser","changed_files":["src/a.py"],"evidence":["x"],"scope_expansion":null}\n' >"$WORK/r-enum.json"
 expect REFUSED 1 -- "$PY" "$GUARD" result --run-id "$RUN" --unit U1 --file "$WORK/r-enum.json"
+grep -q "expected shape: {terminal_status: completed|blocked|scope_expansion, summary: string, changed_files: \[string\], evidence: \[string\], scope_expansion: null | {requested_paths: \[string\], reason: string}}" "$ERR" \
+  || fail "result: a refused result should print the expected shape in one line, got: $(cat "$ERR")"
 
 printf '{"terminal_status":"completed","summary":"parser","changed_files":["src/a.py"],"evidence":[],"scope_expansion":null}\n' >"$WORK/r-noev.json"
 expect REFUSED 1 -- "$PY" "$GUARD" result --run-id "$RUN" --unit U1 --file "$WORK/r-noev.json"
@@ -375,6 +479,7 @@ new_fixture_repo() {
   git -C "$1" config user.name "plan-guard selftest"
   git -C "$1" config commit.gpgsign false
   printf 'seed\n' >"$1/seed.txt"
+  printf 'QUALITY_HARD_GATE=off\n' >"$1/.plan-guard.conf"
   git -C "$1" add -A
   git -C "$1" commit -qm seed
 }
@@ -393,7 +498,7 @@ cat >"$REL1/plan.md" <<'PLAN'
 **Approach** - straight-line
 PLAN
 
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id rel-run --plan "$REL1/plan.md" --repo "$REL1"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id rel-run --plan "$REL1/plan.md" --repo "$REL1"
 expect HOOK_INSTALLED 0 -- "$PY" "$GUARD" install-hook --run-id rel-run
 grep -q "installed by ship-loop plan-guard" "$REL1/.git/hooks/commit-msg" || fail "release: hook not installed before test"
 
@@ -420,7 +525,7 @@ cat >"$REL2/plan.md" <<'PLAN'
 **Approach** - straight-line
 PLAN
 
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id rel-run-2 --plan "$REL2/plan.md" --repo "$REL2"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id rel-run-2 --plan "$REL2/plan.md" --repo "$REL2"
 expect HOOK_INSTALLED 0 -- "$PY" "$GUARD" install-hook --run-id rel-run-2
 rm -f "$SHIP_LOOP_RUNS_ROOT/rel-run-2/manifest.json"
 expect RELEASED 0 -- "$PY" "$GUARD" release --run-id rel-run-2 --repo "$REL2"
@@ -431,7 +536,7 @@ git -C "$REL2" add -A
 git -C "$REL2" commit -qm "chore: after release with deleted manifest" \
   || fail "release: commit should succeed after a deleted-manifest release"
 
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id rel-run-3 --plan "$REL2/plan.md" --repo "$REL2"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id rel-run-3 --plan "$REL2/plan.md" --repo "$REL2"
 expect HOOK_INSTALLED 0 -- "$PY" "$GUARD" install-hook --run-id rel-run-3
 printf 'not json{{{' >"$SHIP_LOOP_RUNS_ROOT/rel-run-3/manifest.json"
 expect RELEASED 0 -- "$PY" "$GUARD" release --run-id rel-run-3 --repo "$REL2"
@@ -456,7 +561,7 @@ cat >"$TTL1/plan.md" <<'PLAN'
 **Approach** - straight-line
 PLAN
 
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id ttl-run --plan "$TTL1/plan.md" --repo "$TTL1"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id ttl-run --plan "$TTL1/plan.md" --repo "$TTL1"
 TTL1_REPO="$(jget '["repo"]')"
 expect HOOK_INSTALLED 0 -- "$PY" "$GUARD" install-hook --run-id ttl-run
 
@@ -494,7 +599,7 @@ grep -q "needs both trailers" "$WORK/ttl1-live.log" \
 OLDTS="$("$PY" -c 'import time; print(time.time() - 4000)')"
 printf 'ttl-run\t%s\t%s\n' "$OLDTS" "$DEADPID" >"$POINTER_FILE"
 SHIP_LOOP_DEAD_PID_GRACE_SECONDS=60 \
-  "$PY" "$GUARD" lock --run-id ttl-run-next --plan "$TTL1/plan.md" --repo "$TTL1" >/dev/null \
+  "$PY" "$GUARD" lock "${PC[@]}" --run-id ttl-run-next --plan "$TTL1/plan.md" --repo "$TTL1" >/dev/null \
   || fail "lock: should succeed alongside an abandoned run"
 grep -q '^ttl-run	' "$POINTER_FILE" \
   && fail "lock: a dead pid past the grace period should have reaped the abandoned run"
@@ -517,7 +622,7 @@ cat >"$TTL3/plan.md" <<'PLAN'
 **Approach** - straight-line
 PLAN
 
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id hb-run --plan "$TTL3/plan.md" --repo "$TTL3"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id hb-run --plan "$TTL3/plan.md" --repo "$TTL3"
 TTL3_REPO="$(jget '["repo"]')"
 HB_POINTER="$SHIP_LOOP_RUNS_ROOT/$("$PY" -c "import hashlib,sys; print('active-' + hashlib.sha256(sys.argv[1].encode('utf-8')).hexdigest()[:16])" "$TTL3_REPO")"
 STALE="$("$PY" -c 'import time; print(time.time() - 4000)')"
@@ -548,7 +653,7 @@ cat >"$TTL2/plan.md" <<'PLAN'
 **Approach** - straight-line
 PLAN
 
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id ttl-run-2 --plan "$TTL2/plan.md" --repo "$TTL2"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id ttl-run-2 --plan "$TTL2/plan.md" --repo "$TTL2"
 expect HOOK_INSTALLED 0 -- "$PY" "$GUARD" install-hook --run-id ttl-run-2
 
 printf 'blocked attempt\n' >"$TTL2/blocked.txt"
@@ -578,7 +683,7 @@ This plan never declares a ### U<N>. unit heading.
 
 N/A
 PLAN
-expect REFUSED 1 -- "$PY" "$GUARD" lock --run-id nou-run --plan "$NOU/plan.md" --repo "$NOU"
+expect REFUSED 1 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id nou-run --plan "$NOU/plan.md" --repo "$NOU"
 grep -q '### U<N>\.' "$ERR" || fail "lock: zero-unit refusal must name the heading grammar"
 
 # ----------------------------------- 17. lock refuses a requirements-only plan
@@ -599,7 +704,7 @@ execution: requirements-only
 **Files** - `src/a.py`
 **Approach** - straight-line
 PLAN
-expect REFUSED 1 -- "$PY" "$GUARD" lock --run-id ro-run --plan "$RO/plan.md" --repo "$RO"
+expect REFUSED 1 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id ro-run --plan "$RO/plan.md" --repo "$RO"
 grep -q "execution" "$ERR" || fail "lock: readiness refusal must name the execution key"
 grep -q "requirements-only" "$ERR" || fail "lock: readiness refusal must name the offending value"
 
@@ -616,7 +721,7 @@ cat >"$MF/plan.md" <<'PLAN'
 **Files** - `src/a.py`
 **Approach** - straight-line
 PLAN
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id mf-run --plan "$MF/plan.md" --repo "$MF"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id mf-run --plan "$MF/plan.md" --repo "$MF"
 
 MF2="$WORK/mf2"
 new_fixture_repo "$MF2"
@@ -634,7 +739,7 @@ owner: someone else entirely
 **Files** - `src/a.py`
 **Approach** - straight-line
 PLAN
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id mf2-run --plan "$MF2/plan.md" --repo "$MF2"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id mf2-run --plan "$MF2/plan.md" --repo "$MF2"
 
 RDY="$WORK/rdy"
 new_fixture_repo "$RDY"
@@ -653,7 +758,7 @@ execution: code
 **Files** - `src/a.py`
 **Approach** - straight-line
 PLAN
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id rdy-run --plan "$RDY/plan.md" --repo "$RDY"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id rdy-run --plan "$RDY/plan.md" --repo "$RDY"
 
 # ------------------------- 19. extract_files keeps bare and dotted paths whole
 EF="$WORK/ef"
@@ -668,7 +773,7 @@ cat >"$EF/plan.md" <<'PLAN'
 **Files** - `Makefile`, `.gitignore` and `.github/workflows/ci.yml`
 **Approach** - straight-line
 PLAN
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id ef-run --plan "$EF/plan.md" --repo "$EF"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id ef-run --plan "$EF/plan.md" --repo "$EF"
 [ "$(jget '["units"][0]["files"][0]')" = "Makefile" ] || fail "extract_files: Makefile must survive verbatim"
 [ "$(jget '["units"][0]["files"][1]')" = ".gitignore" ] || fail "extract_files: .gitignore must keep its leading dot"
 [ "$(jget '["units"][0]["files"][2]')" = ".github/workflows/ci.yml" ] || fail "extract_files: nested dotfile path must not be mangled"
@@ -687,8 +792,8 @@ cat >"$ALL1/plan.md" <<'PLAN'
 **Approach** - straight-line
 PLAN
 
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id all-run-a --plan "$ALL1/plan.md" --repo "$ALL1"
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id all-run-b --plan "$ALL1/plan.md" --repo "$ALL1"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id all-run-a --plan "$ALL1/plan.md" --repo "$ALL1"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id all-run-b --plan "$ALL1/plan.md" --repo "$ALL1"
 expect HOOK_INSTALLED 0 -- "$PY" "$GUARD" install-hook --run-id all-run-a
 
 expect RELEASED 0 -- "$PY" "$GUARD" release --all --repo "$ALL1"
@@ -719,7 +824,7 @@ cat >"$HC1/plan.md" <<'PLAN'
 **Approach** - straight-line
 PLAN
 
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id hc-run --plan "$HC1/plan.md" --repo "$HC1"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id hc-run --plan "$HC1/plan.md" --repo "$HC1"
 HC1_REPO="$(jget '["repo"]')"
 expect HOOK_INSTALLED 0 -- "$PY" "$GUARD" install-hook --run-id hc-run
 HC_POINTER="$SHIP_LOOP_RUNS_ROOT/$("$PY" -c "import hashlib,sys; print('active-' + hashlib.sha256(sys.argv[1].encode('utf-8')).hexdigest()[:16])" "$HC1_REPO")"
@@ -764,8 +869,8 @@ cat >"$TWO/plan.md" <<'PLAN'
 **Approach** - straight-line
 PLAN
 
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id two-a --plan "$TWO/plan.md" --repo "$TWO"
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id two-b --plan "$TWO/plan.md" --repo "$TWO"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id two-a --plan "$TWO/plan.md" --repo "$TWO"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id two-b --plan "$TWO/plan.md" --repo "$TWO"
 expect HOOK_INSTALLED 0 -- "$PY" "$GUARD" install-hook --run-id two-a
 
 expect RELEASED 0 -- "$PY" "$GUARD" release --run-id two-b --repo "$TWO"
@@ -801,7 +906,7 @@ OTHER="$WORK/otherrepo"
 new_fixture_repo "$OWN"
 new_fixture_repo "$OTHER"
 cp "$TWO/plan.md" "$OWN/plan.md"
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id own-run --plan "$OWN/plan.md" --repo "$OWN"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id own-run --plan "$OWN/plan.md" --repo "$OWN"
 OWN_REPO="$(jget '["repo"]')"
 OWN_POINTER="$SHIP_LOOP_RUNS_ROOT/$("$PY" -c "import hashlib,sys; print('active-' + hashlib.sha256(sys.argv[1].encode('utf-8')).hexdigest()[:16])" "$OWN_REPO")"
 [ -s "$OWN_POINTER" ] || fail "lock: expected a pointer for the run's own repo"
@@ -814,12 +919,12 @@ expect RELEASED 0 -- "$PY" "$GUARD" release --run-id own-run --repo "$OTHER"
 BD="$WORK/bodydigest"
 new_fixture_repo "$BD"
 cp "$TWO/plan.md" "$BD/plan.md"
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id bd-run --plan "$BD/plan.md" --repo "$BD"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id bd-run --plan "$BD/plan.md" --repo "$BD"
 BD_MAN="$SHIP_LOOP_RUNS_ROOT/bd-run/manifest.json"
 BD_FIRST="$("$PY" -c "import json,sys;print(json.load(open(sys.argv[1]))['units']['U1']['body_digest'])" "$BD_MAN")"
 printf '%s' "$BD_FIRST" | grep -Eq '^[0-9a-f]{64}$' \
   || fail "lock: U1 should carry a 64-hex body_digest, got '$BD_FIRST'"
-expect RESUMED 0 -- "$PY" "$GUARD" lock --run-id bd-run --plan "$BD/plan.md" --repo "$BD"
+expect RESUMED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id bd-run --plan "$BD/plan.md" --repo "$BD"
 BD_AGAIN="$("$PY" -c "import json,sys;print(json.load(open(sys.argv[1]))['units']['U1']['body_digest'])" "$BD_MAN")"
 [ "$BD_FIRST" = "$BD_AGAIN" ] || fail "lock: body_digest must be stable for unchanged text"
 
@@ -827,13 +932,13 @@ BD_AGAIN="$("$PY" -c "import json,sys;print(json.load(open(sys.argv[1]))['units'
 expect RELEASED 0 -- "$PY" "$GUARD" release --run-id bd-run --repo "$BD"
 [ -f "$SHIP_LOOP_RUNS_ROOT/bd-run/collectable" ] \
   || fail "release: should mark the run's state directory collectable"
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id prune-run --plan "$BD/plan.md" --repo "$BD"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id prune-run --plan "$BD/plan.md" --repo "$BD"
 [ -d "$SHIP_LOOP_RUNS_ROOT/bd-run" ] \
   || fail "prune: collectable state should survive while inside the retention window"
 SHIP_LOOP_STATE_RETENTION_SECONDS=0 \
   "$PY" "$GUARD" status --run-id prune-run >/dev/null 2>&1 || true
 SHIP_LOOP_STATE_RETENTION_SECONDS=0 \
-  "$PY" "$GUARD" lock --run-id prune-run --plan "$BD/plan.md" --repo "$BD" >/dev/null 2>&1
+  "$PY" "$GUARD" lock "${PC[@]}" --run-id prune-run --plan "$BD/plan.md" --repo "$BD" >/dev/null 2>&1
 [ ! -d "$SHIP_LOOP_RUNS_ROOT/bd-run" ] \
   || fail "prune: collectable state past the retention window should be removed"
 [ -d "$SHIP_LOOP_RUNS_ROOT/prune-run" ] || fail "prune: must never remove the active run's state"
@@ -847,7 +952,7 @@ new_fixture_repo "$OPEN1"
   printf 'execution: code\n'
   cat "$TWO/plan.md"
 } >"$OPEN1/plan.md"
-expect REFUSED 1 -- "$PY" "$GUARD" lock --run-id openfm-run --plan "$OPEN1/plan.md" --repo "$OPEN1"
+expect REFUSED 1 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id openfm-run --plan "$OPEN1/plan.md" --repo "$OPEN1"
 grep -q "never closed" "$ERR" \
   || fail "lock: an unterminated frontmatter block should be refused by name, got: $(cat "$ERR")"
 
@@ -861,7 +966,7 @@ new_fixture_repo "$RDY"
   printf -- '---\n'
   cat "$TWO/plan.md"
 } >"$RDY/plan.md"
-expect REFUSED 1 -- "$PY" "$GUARD" lock --run-id rdy-run --plan "$RDY/plan.md" --repo "$RDY"
+expect REFUSED 1 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id rdy-run --plan "$RDY/plan.md" --repo "$RDY"
 grep -q "artifact_readiness" "$ERR" \
   || fail "lock: the refusal should name artifact_readiness, got: $(cat "$ERR")"
 grep -q "requirements-only" "$ERR" \
@@ -883,7 +988,7 @@ git -C "$WTLINK" config user.email selftest@example.com
 git -C "$WTLINK" config user.name "plan-guard selftest"
 git -C "$WTLINK" config commit.gpgsign false
 
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id wt-run --plan "$WTLINK/plan.md" --repo "$WTLINK"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id wt-run --plan "$WTLINK/plan.md" --repo "$WTLINK"
 expect HOOK_INSTALLED 0 -- "$PY" "$GUARD" install-hook --run-id wt-run
 WT_HOOK="$WTMAIN/.git/hooks/commit-msg"
 [ -f "$WT_HOOK" ] || fail "worktree: install-hook should write into the shared git dir"
@@ -917,8 +1022,8 @@ expect RELEASED 0 -- "$PY" "$GUARD" release --run-id wt-run --repo "$WTLINK"
 UH="$WORK/uninst"
 new_fixture_repo "$UH"
 cp "$TWO/plan.md" "$UH/plan.md"
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id uh-a --plan "$UH/plan.md" --repo "$UH"
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id uh-b --plan "$UH/plan.md" --repo "$UH"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id uh-a --plan "$UH/plan.md" --repo "$UH"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id uh-b --plan "$UH/plan.md" --repo "$UH"
 expect HOOK_INSTALLED 0 -- "$PY" "$GUARD" install-hook --run-id uh-a
 expect REFUSED 1 -- "$PY" "$GUARD" uninstall-hook --run-id uh-b
 grep -q "uh-a" "$ERR" || fail "uninstall-hook: the refusal should name the surviving run"
@@ -929,7 +1034,7 @@ expect RELEASED 0 -- "$PY" "$GUARD" release --all --repo "$UH"
 
 # The installed shim must point at release, not at the command that would
 # disarm a hook another run needs.
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id shim-run --plan "$UH/plan.md" --repo "$UH"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id shim-run --plan "$UH/plan.md" --repo "$UH"
 expect HOOK_INSTALLED 0 -- "$PY" "$GUARD" install-hook --run-id shim-run
 grep -q "release --run-id" "$UH/.git/hooks/commit-msg" \
   || fail "hook shim: the removal instruction should name release"
@@ -945,7 +1050,7 @@ MIS2="$WORK/mismatch2"
 new_fixture_repo "$MIS"
 new_fixture_repo "$MIS2"
 cp "$TWO/plan.md" "$MIS/plan.md"
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id mis-run --plan "$MIS/plan.md" --repo "$MIS"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id mis-run --plan "$MIS/plan.md" --repo "$MIS"
 MIS_REPO="$(jget '["repo"]')"
 MIS_POINTER="$SHIP_LOOP_RUNS_ROOT/$("$PY" -c "import hashlib,sys; print('active-' + hashlib.sha256(sys.argv[1].encode('utf-8')).hexdigest()[:16])" "$MIS_REPO")"
 # Register the same run against a second repo's pointer, the shape a stale or
@@ -963,16 +1068,16 @@ expect RELEASED 0 -- "$PY" "$GUARD" release --all --repo "$MIS2"
 PR="$WORK/prunestate"
 new_fixture_repo "$PR"
 cp "$TWO/plan.md" "$PR/plan.md"
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id pr-run --plan "$PR/plan.md" --repo "$PR"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id pr-run --plan "$PR/plan.md" --repo "$PR"
 expect RELEASED 0 -- "$PY" "$GUARD" release --run-id pr-run --repo "$PR"
 [ -f "$SHIP_LOOP_RUNS_ROOT/pr-run/collectable" ] || fail "prune: expected a collectable marker"
 # Re-lock the SAME run id, so it is now both marked collectable and active.
 # Without that, the fixture proved nothing: an unmarked run is never a prune
 # candidate, so the active-run guard could be deleted with the suite still green.
 # The manifest survives release, so this resumes rather than locks afresh.
-expect RESUMED 0 -- "$PY" "$GUARD" lock --run-id pr-run --plan "$PR/plan.md" --repo "$PR"
+expect RESUMED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id pr-run --plan "$PR/plan.md" --repo "$PR"
 SHIP_LOOP_STATE_RETENTION_SECONDS=0 \
-  "$PY" "$GUARD" lock --run-id pr-other --plan "$PR/plan.md" --repo "$PR" >/dev/null
+  "$PY" "$GUARD" lock "${PC[@]}" --run-id pr-other --plan "$PR/plan.md" --repo "$PR" >/dev/null
 [ -d "$SHIP_LOOP_RUNS_ROOT/pr-run" ] \
   || fail "prune: must never remove the state of a run that is still active"
 expect RELEASED 0 -- "$PY" "$GUARD" release --all --repo "$PR"
@@ -986,7 +1091,7 @@ expect RELEASED 0 -- "$PY" "$GUARD" release --run-id never-ran --repo "$PR"
 UNR="$WORK/unreadable"
 new_fixture_repo "$UNR"
 cp "$TWO/plan.md" "$UNR/plan.md"
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id unr-run --plan "$UNR/plan.md" --repo "$UNR"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id unr-run --plan "$UNR/plan.md" --repo "$UNR"
 UNR_REPO="$(jget '["repo"]')"
 UNR_POINTER="$SHIP_LOOP_RUNS_ROOT/$("$PY" -c "import hashlib,sys; print('active-' + hashlib.sha256(sys.argv[1].encode('utf-8')).hexdigest()[:16])" "$UNR_REPO")"
 expect HOOK_INSTALLED 0 -- "$PY" "$GUARD" install-hook --run-id unr-run
@@ -1027,7 +1132,7 @@ git -C "$UNR" commit -qm "chore: after the pointer was reset" \
 FO="$WORK/failopen"
 new_fixture_repo "$FO"
 cp "$TWO/plan.md" "$FO/plan.md"
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id fo-a --plan "$FO/plan.md" --repo "$FO"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id fo-a --plan "$FO/plan.md" --repo "$FO"
 FO_REPO="$(jget '["repo"]')"
 FO_POINTER="$SHIP_LOOP_RUNS_ROOT/$("$PY" -c "import hashlib,sys; print('active-' + hashlib.sha256(sys.argv[1].encode('utf-8')).hexdigest()[:16])" "$FO_REPO")"
 expect HOOK_INSTALLED 0 -- "$PY" "$GUARD" install-hook --run-id fo-a
@@ -1036,7 +1141,7 @@ expect HOOK_INSTALLED 0 -- "$PY" "$GUARD" install-hook --run-id fo-a
 FO2="$WORK/failopen2"
 new_fixture_repo "$FO2"
 cp "$TWO/plan.md" "$FO2/plan.md"
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id fo-b --plan "$FO2/plan.md" --repo "$FO2"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id fo-b --plan "$FO2/plan.md" --repo "$FO2"
 FO2_REPO="$(jget '["repo"]')"
 FO2_POINTER="$SHIP_LOOP_RUNS_ROOT/$("$PY" -c "import hashlib,sys; print('active-' + hashlib.sha256(sys.argv[1].encode('utf-8')).hexdigest()[:16])" "$FO2_REPO")"
 chmod 0644 "$FO2_POINTER"
@@ -1104,7 +1209,7 @@ rl_certify() {   # mints a token for U1 against the current plan digest
 }
 
 rl_plan "original goal" '`a.txt`' "second goal"
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id rl-run --plan "$RL/plan.md" --repo "$RL"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id rl-run --plan "$RL/plan.md" --repo "$RL"
 expect HOOK_INSTALLED 0 -- "$PY" "$GUARD" install-hook --run-id rl-run
 rl_certify
 STALE_TOKEN="$RL_TOKEN"
@@ -1234,7 +1339,7 @@ cat >"$DEP/plan.md" <<'PLAN'
 **Files** - `b.txt`
 **Approach** - straight-line
 PLAN
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id dep-run --plan "$DEP/plan.md" --repo "$DEP"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id dep-run --plan "$DEP/plan.md" --repo "$DEP"
 expect STATUS 0 -- "$PY" "$GUARD" status --run-id dep-run
 DEP_DIGEST="$(jget '["plan_digest"]')"
 printf '{"terminal_status":"completed","summary":"s","changed_files":["a.txt"],"evidence":["e"],"scope_expansion":null}\n' >"$WORK/dep-res.json"
@@ -1277,7 +1382,7 @@ cat >"$DEL/plan.md" <<'PLAN'
 **Files** - `b.txt`
 **Approach** - straight-line
 PLAN
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id del-run --plan "$DEL/plan.md" --repo "$DEL"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id del-run --plan "$DEL/plan.md" --repo "$DEL"
 expect HOOK_INSTALLED 0 -- "$PY" "$GUARD" install-hook --run-id del-run
 expect STATUS 0 -- "$PY" "$GUARD" status --run-id del-run
 DEL_DIGEST="$(jget '["plan_digest"]')"
@@ -1327,7 +1432,7 @@ cp "$DEP/plan.md" "$GATE/plan.md" 2>/dev/null || cat >"$GATE/plan.md" <<'PLAN'
 **Files** - `a.txt`
 **Approach** - straight-line
 PLAN
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id gate-run --plan "$GATE/plan.md" --repo "$GATE"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id gate-run --plan "$GATE/plan.md" --repo "$GATE"
 printf '# no units at all\n' >"$GATE/plan.md"
 expect REFUSED 1 -- "$PY" "$GUARD" relock --run-id gate-run --acknowledge "empty plan"
 grep -q "no unit sections" "$ERR" \
@@ -1361,7 +1466,7 @@ cat >"$WID/plan.md" <<'PLAN'
 **Files** - `a.txt`
 **Approach** - straight-line
 PLAN
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id wid-run --plan "$WID/plan.md" --repo "$WID"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id wid-run --plan "$WID/plan.md" --repo "$WID"
 expect HOOK_INSTALLED 0 -- "$PY" "$GUARD" install-hook --run-id wid-run
 expect PREPARED 0 -- "$PY" "$GUARD" packet --run-id wid-run --unit U1
 
@@ -1394,7 +1499,8 @@ Plan-Unit: U1
 Ship-Token: $WID_TOKEN" || fail "widening: the certified commit should be accepted"
 
 # Assert the file-level checks specifically rather than overall cleanliness:
-# this section is about the Files declaration, not the content check.
+# the reviewed-diff content check still reports a known false positive for a
+# unit that creates new files, which a later unit addresses.
 set +e
 "$PY" "$GUARD" audit --run-id wid-run >"$WORK/wid-audit.json" 2>/dev/null
 set -e
@@ -1430,7 +1536,7 @@ $1
 PLAN
 }
 bnd_plan "The implementer MUST run the full test suite." '`a.txt`'
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id bnd-run --plan "$BND/plan.md" --repo "$BND"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id bnd-run --plan "$BND/plan.md" --repo "$BND"
 expect STATUS 0 -- "$PY" "$GUARD" status --run-id bnd-run
 BND_DIGEST="$(jget '["plan_digest"]')"
 printf '{"terminal_status":"completed","summary":"s","changed_files":["a.txt"],"evidence":["e"],"scope_expansion":null}\n' >"$WORK/bnd-res.json"
@@ -1474,7 +1580,7 @@ $1
 PLAN
 }
 bul_plan ""
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id bul-run --plan "$BUL/plan.md" --repo "$BUL"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id bul-run --plan "$BUL/plan.md" --repo "$BUL"
 [ "$(jget '["units"][0]["files"][0]')" = "a.py" ] \
   || fail "bulleted Files: the path list should parse from the bullets"
 expect STATUS 0 -- "$PY" "$GUARD" status --run-id bul-run
@@ -1515,7 +1621,7 @@ cat >"$NOP/plan.md" <<'PLAN'
 **Files** - `a.txt`, `b.txt`
 **Approach** - straight-line
 PLAN
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id nop-run --plan "$NOP/plan.md" --repo "$NOP"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id nop-run --plan "$NOP/plan.md" --repo "$NOP"
 expect STATUS 0 -- "$PY" "$GUARD" status --run-id nop-run
 NOP_DIGEST="$(jget '["plan_digest"]')"
 printf '{"terminal_status":"completed","summary":"s","changed_files":["a.txt"],"evidence":["e"],"scope_expansion":null}\n' >"$WORK/nop-res.json"
@@ -1560,7 +1666,7 @@ $1
 PLAN
 }
 tik_plan "- \`make install\`" '`a.txt`'
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id tik-run --plan "$TIK/plan.md" --repo "$TIK"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id tik-run --plan "$TIK/plan.md" --repo "$TIK"
 expect STATUS 0 -- "$PY" "$GUARD" status --run-id tik-run
 TIK_DIGEST="$(jget '["plan_digest"]')"
 printf '{"terminal_status":"completed","summary":"s","changed_files":["a.txt"],"evidence":["e"],"scope_expansion":null}\n' >"$WORK/tik-res.json"
@@ -1625,7 +1731,7 @@ PLAN
 }
 pos_plan '`a.txt`' "- \`AUDIT_CLEAN\`
 - \`AUDIT_DRIFT\`"
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id pos-run --plan "$POS/plan.md" --repo "$POS"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id pos-run --plan "$POS/plan.md" --repo "$POS"
 expect STATUS 0 -- "$PY" "$GUARD" status --run-id pos-run
 POS_DIGEST="$(jget '["plan_digest"]')"
 printf '{"terminal_status":"completed","summary":"s","changed_files":["a.txt"],"evidence":["e"],"scope_expansion":null}\n' >"$WORK/pos-res.json"
@@ -1661,7 +1767,7 @@ cat >"$REN/plan.md" <<'PLAN'
 **Files** - `a.txt`, `b.txt`
 **Approach** - straight-line
 PLAN
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id ren-run --plan "$REN/plan.md" --repo "$REN"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id ren-run --plan "$REN/plan.md" --repo "$REN"
 expect STATUS 0 -- "$PY" "$GUARD" status --run-id ren-run
 REN_DIGEST="$(jget '["plan_digest"]')"
 printf '{"terminal_status":"completed","summary":"s","changed_files":["a.txt"],"evidence":["e"],"scope_expansion":null}\n' >"$WORK/ren-res.json"
@@ -1700,7 +1806,7 @@ cat >"$CNV/plan.md" <<'PLAN'
 **Files** - `a.py`
 **Approach** - straight-line
 PLAN
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id cnv-run --plan "$CNV/plan.md" --repo "$CNV"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id cnv-run --plan "$CNV/plan.md" --repo "$CNV"
 expect STATUS 0 -- "$PY" "$GUARD" status --run-id cnv-run
 CNV_DIGEST="$(jget '["plan_digest"]')"
 printf '{"terminal_status":"completed","summary":"s","changed_files":["a.py"],"evidence":["e"],"scope_expansion":null}\n' >"$WORK/cnv-res.json"
@@ -1750,7 +1856,7 @@ $1
 PLAN
 }
 spn_plan ""
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id spn-run --plan "$SPN/plan.md" --repo "$SPN"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id spn-run --plan "$SPN/plan.md" --repo "$SPN"
 # The colon-inside-bold label form is what FIELD_RE parses and what this plan
 # prescribes for standalone-synthesized plans, so the path list must parse.
 [ "$(jget '["units"][0]["files"][0]')" = "a.py" ] \
@@ -1865,7 +1971,7 @@ inl_plan() {   # $1 = the Files value
 PLAN
 }
 inl_plan '`a.py`'
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id inl-run --plan "$INL/plan.md" --repo "$INL"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id inl-run --plan "$INL/plan.md" --repo "$INL"
 [ "$(jget '["units"][0]["files"][0]')" = "a.py" ] \
   || fail "inline **Files:** should parse to a path list"
 expect STATUS 0 -- "$PY" "$GUARD" status --run-id inl-run
@@ -1902,7 +2008,7 @@ cat >"$OVR/plan.md" <<'PLAN'
 **Files** - `a.txt`
 **Approach** - straight-line
 PLAN
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id ovr-run --plan "$OVR/plan.md" --repo "$OVR"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id ovr-run --plan "$OVR/plan.md" --repo "$OVR"
 expect HOOK_INSTALLED 0 -- "$PY" "$GUARD" install-hook --run-id ovr-run
 expect PREPARED 0 -- "$PY" "$GUARD" packet --run-id ovr-run --unit U1
 printf 'work\n' >"$OVR/a.txt"
@@ -1950,7 +2056,7 @@ expect RELEASED 0 -- "$PY" "$GUARD" release --all --repo "$OVR"
 NOB="$WORK/nobaseline"
 new_fixture_repo "$NOB"
 cp "$OVR/plan.md" "$NOB/plan.md"
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id nob-run --plan "$NOB/plan.md" --repo "$NOB"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id nob-run --plan "$NOB/plan.md" --repo "$NOB"
 expect HOOK_INSTALLED 0 -- "$PY" "$GUARD" install-hook --run-id nob-run
 expect PREPARED 0 -- "$PY" "$GUARD" packet --run-id nob-run --unit U1
 printf 'work\n' >"$NOB/a.txt"
@@ -1970,7 +2076,7 @@ git -C "$NOB" commit -q -m "feat: landed
 
 Plan-Unit: U1
 Ship-Token: $NOB_TOKEN" || fail "no-baseline fixture: commit should be accepted"
-# Strip the record, the state an older manifest would have.
+# Strip the record, the state a pre-U5 manifest would have.
 "$PY" - "$SHIP_LOOP_RUNS_ROOT/nob-run/manifest.json" <<'PYNOB'
 import json, os, sys
 p = sys.argv[1]
@@ -2002,7 +2108,7 @@ cat >"$NEWF/plan.md" <<'PLAN'
 **Files** - `fresh.txt`, `also-fresh.txt`
 **Approach** - straight-line
 PLAN
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id newf-run --plan "$NEWF/plan.md" --repo "$NEWF"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id newf-run --plan "$NEWF/plan.md" --repo "$NEWF"
 expect HOOK_INSTALLED 0 -- "$PY" "$GUARD" install-hook --run-id newf-run
 expect PREPARED 0 -- "$PY" "$GUARD" packet --run-id newf-run --unit U1
 printf 'one\n' >"$NEWF/fresh.txt"
@@ -2026,7 +2132,7 @@ expect AUDIT_CLEAN 0 -- "$PY" "$GUARD" audit --run-id newf-run
 NEWF2="$WORK/newfiles2"
 new_fixture_repo "$NEWF2"
 cp "$NEWF/plan.md" "$NEWF2/plan.md"
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id newf2-run --plan "$NEWF2/plan.md" --repo "$NEWF2"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id newf2-run --plan "$NEWF2/plan.md" --repo "$NEWF2"
 expect HOOK_INSTALLED 0 -- "$PY" "$GUARD" install-hook --run-id newf2-run
 expect PREPARED 0 -- "$PY" "$GUARD" packet --run-id newf2-run --unit U1
 printf 'one\n' >"$NEWF2/fresh.txt"
@@ -2056,15 +2162,17 @@ expect RELEASED 0 -- "$PY" "$GUARD" release --all --repo "$NEWF"
 REM="$WORK/remote"
 new_fixture_repo "$REM"
 cp "$OVR/plan.md" "$REM/plan.md"
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id rem-run --plan "$REM/plan.md" --repo "$REM"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id rem-run --plan "$REM/plan.md" --repo "$REM"
 expect AUDIT_DRIFT 1 -- "$PY" "$GUARD" audit --run-id rem-run
 printf '%s\n' "$LAST_OUT" | sed -n '2p' | "$PY" -c '
 import json, sys
 sys.exit(0 if json.load(sys.stdin)["head_on_remote"] == [] else 1)
 ' || fail "audit: no remote means head_on_remote should be empty"
 # Create the remote-tracking ref directly rather than configuring a remote and
-# pushing to it. Nothing in this test suite may create a remote or push.
-# update-ref produces the identical condition for the check under test.
+# pushing to it. Nothing in this repository may create a remote or push -- the
+# Verification Contract and the Makefile both state that absolutely, and
+# `make selftest` runs this file. update-ref produces the identical condition
+# for the check under test.
 git -C "$REM" update-ref refs/remotes/origin/main HEAD
 expect AUDIT_DRIFT 1 -- "$PY" "$GUARD" audit --run-id rem-run
 printf '%s\n' "$LAST_OUT" | sed -n '2p' | "$PY" -c '
@@ -2082,7 +2190,7 @@ expect RELEASED 0 -- "$PY" "$GUARD" release --all --repo "$REM"
 LND="$WORK/launder"
 new_fixture_repo "$LND"
 cp "$OVR/plan.md" "$LND/plan.md"
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id lnd-run --plan "$LND/plan.md" --repo "$LND"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id lnd-run --plan "$LND/plan.md" --repo "$LND"
 expect HOOK_INSTALLED 0 -- "$PY" "$GUARD" install-hook --run-id lnd-run
 expect PREPARED 0 -- "$PY" "$GUARD" packet --run-id lnd-run --unit U1
 printf 'work\n' >"$LND/a.txt"
@@ -2118,7 +2226,7 @@ expect RELEASED 0 -- "$PY" "$GUARD" release --all --repo "$LND"
 NOB2="$WORK/nobaseline2"
 new_fixture_repo "$NOB2"
 cp "$OVR/plan.md" "$NOB2/plan.md"
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id nob2-run --plan "$NOB2/plan.md" --repo "$NOB2"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id nob2-run --plan "$NOB2/plan.md" --repo "$NOB2"
 expect HOOK_INSTALLED 0 -- "$PY" "$GUARD" install-hook --run-id nob2-run
 expect PREPARED 0 -- "$PY" "$GUARD" packet --run-id nob2-run --unit U1
 printf 'work\n' >"$NOB2/a.txt"
@@ -2164,7 +2272,7 @@ cat >"$DIRU/plan.md" <<'PLAN'
 **Dependencies** - none
 **Approach** - straight-line
 PLAN
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id diru-run --plan "$DIRU/plan.md" --repo "$DIRU"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id diru-run --plan "$DIRU/plan.md" --repo "$DIRU"
 expect HOOK_INSTALLED 0 -- "$PY" "$GUARD" install-hook --run-id diru-run
 expect PREPARED 0 -- "$PY" "$GUARD" packet --run-id diru-run --unit U1
 mkdir -p "$DIRU/src"
@@ -2208,7 +2316,7 @@ cat >"$NOF/plan.md" <<'PLAN'
 **Dependencies** - none
 **Approach** - straight-line
 PLAN
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id nof-run --plan "$NOF/plan.md" --repo "$NOF"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id nof-run --plan "$NOF/plan.md" --repo "$NOF"
 expect HOOK_INSTALLED 0 -- "$PY" "$GUARD" install-hook --run-id nof-run
 expect PREPARED 0 -- "$PY" "$GUARD" packet --run-id nof-run --unit U1
 printf 'unreviewed\n' >"$NOF/whatever.txt"
@@ -2247,7 +2355,7 @@ cat >"$ESC/plan.md" <<'PLAN'
 PLAN
 # Refused at lock, before any packet can hand the escaping path to a worker as
 # its brief. Refusing only at verdict meant the work was done first.
-expect REFUSED 1 -- "$PY" "$GUARD" lock --run-id esc-run --plan "$ESC/plan.md" --repo "$ESC"
+expect REFUSED 1 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id esc-run --plan "$ESC/plan.md" --repo "$ESC"
 grep -q "outside the repository" "$ERR" \
   || fail "lock: a declared path outside the repo should be refused, got: $(cat "$ERR")"
 grep -q "lock the plan again" "$ERR" || fail "lock: the refusal should name its recovery"
@@ -2264,7 +2372,7 @@ cat >"$ESC/plan.md" <<'PLAN'
 **Files** - `a.txt`
 **Approach** - straight-line
 PLAN
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id esc2-run --plan "$ESC/plan.md" --repo "$ESC"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id esc2-run --plan "$ESC/plan.md" --repo "$ESC"
 cat >"$ESC/plan.md" <<'PLAN'
 ## Implementation Units
 
@@ -2291,7 +2399,7 @@ cat >"$ESC/plan.md" <<'PLAN'
 **Files** - `..config`, `...hidden`, `a/../b.txt`
 **Approach** - straight-line
 PLAN
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id esc3-run --plan "$ESC/plan.md" --repo "$ESC"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id esc3-run --plan "$ESC/plan.md" --repo "$ESC"
 
 # A path that normalizes to the repo root declares no file at all. Reachable
 # from a plan: the Files parser strips only a trailing run of dots, so
@@ -2306,7 +2414,7 @@ cat >"$ESC/plan.md" <<'PLAN'
 **Files** - `a/../..`
 **Approach** - straight-line
 PLAN
-expect REFUSED 1 -- "$PY" "$GUARD" lock --run-id esc4-run --plan "$ESC/plan.md" --repo "$ESC"
+expect REFUSED 1 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id esc4-run --plan "$ESC/plan.md" --repo "$ESC"
 grep -q "outside the repository" "$ERR" \
   || fail "lock: a path normalizing to the repo root should be refused, got: $(cat "$ERR")"
 
@@ -2331,7 +2439,7 @@ cat >"$EOL/plan.md" <<'PLAN'
 **Files** - `crlf.txt`
 **Approach** - straight-line
 PLAN
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id eol-run --plan "$EOL/plan.md" --repo "$EOL"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id eol-run --plan "$EOL/plan.md" --repo "$EOL"
 expect HOOK_INSTALLED 0 -- "$PY" "$GUARD" install-hook --run-id eol-run
 expect PREPARED 0 -- "$PY" "$GUARD" packet --run-id eol-run --unit U1
 printf 'first\r\nsecond\r\n' >"$EOL/crlf.txt"
@@ -2371,7 +2479,7 @@ sur_plan() {   # $1 = the Goal text
 PLAN
 }
 sur_plan "the original goal"
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id sur-run --plan "$SUR/plan.md" --repo "$SUR"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id sur-run --plan "$SUR/plan.md" --repo "$SUR"
 expect HOOK_INSTALLED 0 -- "$PY" "$GUARD" install-hook --run-id sur-run
 expect PREPARED 0 -- "$PY" "$GUARD" packet --run-id sur-run --unit U1
 printf 'work\n' >"$SUR/a.txt"
@@ -2419,7 +2527,7 @@ cat >"$MODE/plan.md" <<'PLAN'
 **Files** - `run.sh`, `link.txt`
 **Approach** - straight-line
 PLAN
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id mode-run --plan "$MODE/plan.md" --repo "$MODE"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id mode-run --plan "$MODE/plan.md" --repo "$MODE"
 expect HOOK_INSTALLED 0 -- "$PY" "$GUARD" install-hook --run-id mode-run
 expect PREPARED 0 -- "$PY" "$GUARD" packet --run-id mode-run --unit U1
 printf '#!/bin/sh\necho hi\n' >"$MODE/run.sh"
@@ -2466,7 +2574,7 @@ cat >"$MODE2/plan.md" <<'PLAN'
 **Files** - `run.sh`
 **Approach** - straight-line
 PLAN
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id mode2-run --plan "$MODE2/plan.md" --repo "$MODE2"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id mode2-run --plan "$MODE2/plan.md" --repo "$MODE2"
 expect HOOK_INSTALLED 0 -- "$PY" "$GUARD" install-hook --run-id mode2-run
 expect PREPARED 0 -- "$PY" "$GUARD" packet --run-id mode2-run --unit U1
 printf '#!/bin/sh\necho hi\n' >"$MODE2/run.sh"
@@ -2495,7 +2603,8 @@ expect RELEASED 0 -- "$PY" "$GUARD" release --all --repo "$MODE"
 
 # ...and a file that was ALREADY executable when reviewed, committed
 # unchanged, must not drift. This is what pins the worktree-side mode: reading
-# it as always-0644 would make every executable script a false positive.
+# it as always-0644 would make every executable script a false positive, which
+# matters here because the install has to keep upstream's scripts executable.
 MODE3="$WORK/modes3"
 new_fixture_repo "$MODE3"
 cat >"$MODE3/plan.md" <<'PLAN'
@@ -2508,7 +2617,7 @@ cat >"$MODE3/plan.md" <<'PLAN'
 **Files** - `run.sh`
 **Approach** - straight-line
 PLAN
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id mode3-run --plan "$MODE3/plan.md" --repo "$MODE3"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id mode3-run --plan "$MODE3/plan.md" --repo "$MODE3"
 expect HOOK_INSTALLED 0 -- "$PY" "$GUARD" install-hook --run-id mode3-run
 expect PREPARED 0 -- "$PY" "$GUARD" packet --run-id mode3-run --unit U1
 printf '#!/bin/sh\necho hi\n' >"$MODE3/run.sh"
@@ -2556,7 +2665,7 @@ git -C "$FM" commit -qm "chore: an executable script recorded 100755"
 # The disk bit now disagrees with the index, which is exactly the state
 # core.fileMode=false tells git to ignore.
 chmod 0644 "$FM/run.sh"
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id fm-run --plan "$FM/plan.md" --repo "$FM"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id fm-run --plan "$FM/plan.md" --repo "$FM"
 expect HOOK_INSTALLED 0 -- "$PY" "$GUARD" install-hook --run-id fm-run
 expect PREPARED 0 -- "$PY" "$GUARD" packet --run-id fm-run --unit U1
 printf '#!/bin/sh\necho hi there\n' >"$FM/run.sh"
@@ -2597,7 +2706,7 @@ printf '#!/bin/sh\necho hi\n' >"$FM2/run.sh"
 chmod 0644 "$FM2/run.sh"
 git -C "$FM2" add run.sh
 git -C "$FM2" commit -qm "chore: a non-executable script"
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id fm2-run --plan "$FM2/plan.md" --repo "$FM2"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id fm2-run --plan "$FM2/plan.md" --repo "$FM2"
 expect HOOK_INSTALLED 0 -- "$PY" "$GUARD" install-hook --run-id fm2-run
 expect PREPARED 0 -- "$PY" "$GUARD" packet --run-id fm2-run --unit U1
 # The unit's actual work: make it executable. Reviewed BEFORE staging.
@@ -2655,7 +2764,7 @@ cat >"$DEPO/plan.md" <<'PLAN'
 **Files** - `c.txt`
 **Approach** - straight-line
 PLAN
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id depo-run --plan "$DEPO/plan.md" --repo "$DEPO"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id depo-run --plan "$DEPO/plan.md" --repo "$DEPO"
 expect HOOK_INSTALLED 0 -- "$PY" "$GUARD" install-hook --run-id depo-run
 expect STATUS 0 -- "$PY" "$GUARD" status --run-id depo-run
 DEPO_DIGEST="$(jget '["plan_digest"]')"
@@ -2818,7 +2927,7 @@ cat >"$CAP/plan.md" <<'PLAN'
 **Files** - `a.txt`
 **Approach** - straight-line
 PLAN
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id cap-run --plan "$CAP/plan.md" --repo "$CAP"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id cap-run --plan "$CAP/plan.md" --repo "$CAP"
 expect STATUS 0 -- "$PY" "$GUARD" status --run-id cap-run
 CAP_DIGEST="$(jget '["plan_digest"]')"
 printf '{"unit":"U1","plan_digest":"%s","verdict":"drift","extra_work":["x"],"missing_work":["y"]}\n' \
@@ -2870,8 +2979,8 @@ expect RELEASED 0 -- "$PY" "$GUARD" release --all --repo "$CAP"
 CFG="$WORK/capconfig"
 new_fixture_repo "$CFG"
 cp "$CAP/plan.md" "$CFG/plan.md"
-printf '# how many drift verdicts one unit gets\nMAX_DRIFT_ATTEMPTS=3\n' >"$CFG/.plan-guard.conf"
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id cfg-run --plan "$CFG/plan.md" --repo "$CFG"
+printf 'QUALITY_HARD_GATE=off\n# how many drift verdicts one unit gets\nMAX_DRIFT_ATTEMPTS=3\n' >"$CFG/.plan-guard.conf"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id cfg-run --plan "$CFG/plan.md" --repo "$CFG"
 expect STATUS 0 -- "$PY" "$GUARD" status --run-id cfg-run
 CFG_DIGEST="$(jget '["plan_digest"]')"
 printf '{"unit":"U1","plan_digest":"%s","verdict":"drift","extra_work":["x"],"missing_work":["y"]}\n' \
@@ -2902,16 +3011,16 @@ expect ESCALATE 1 -- "$PY" "$GUARD" packet --run-id cfg-run --unit U1 --attempt 
 
 # Raising it in the tracked config file is the sanctioned way, and it is one
 # reviewable diff rather than a hidden edit under /tmp.
-printf 'MAX_DRIFT_ATTEMPTS=4\n' >"$CFG/.plan-guard.conf"
+printf 'QUALITY_HARD_GATE=off\nMAX_DRIFT_ATTEMPTS=4\n' >"$CFG/.plan-guard.conf"
 expect PREPARED 0 -- "$PY" "$GUARD" packet --run-id cfg-run --unit U1 --attempt 4
 
 # A typo does not silently fall back to the built-in cap: an operator who
 # wrote a number that is not one would read the escalation as a malfunction.
-printf 'MAX_DRIFT_ATTEMPTS=fuor\n' >"$CFG/.plan-guard.conf"
+printf 'QUALITY_HARD_GATE=off\nMAX_DRIFT_ATTEMPTS=fuor\n' >"$CFG/.plan-guard.conf"
 expect REFUSED 1 -- "$PY" "$GUARD" packet --run-id cfg-run --unit U1 --attempt 4
-printf 'MAX_DRIFT_ATTEMPTS=0\n' >"$CFG/.plan-guard.conf"
+printf 'QUALITY_HARD_GATE=off\nMAX_DRIFT_ATTEMPTS=0\n' >"$CFG/.plan-guard.conf"
 expect REFUSED 1 -- "$PY" "$GUARD" packet --run-id cfg-run --unit U1 --attempt 4
-printf 'not a config line\n' >"$CFG/.plan-guard.conf"
+printf 'QUALITY_HARD_GATE=off\nnot a config line\n' >"$CFG/.plan-guard.conf"
 expect REFUSED 1 -- "$PY" "$GUARD" packet --run-id cfg-run --unit U1 --attempt 4
 rm "$CFG/.plan-guard.conf"
 expect ESCALATE 1 -- "$PY" "$GUARD" packet --run-id cfg-run --unit U1 --attempt 4
@@ -2920,7 +3029,7 @@ expect RELEASED 0 -- "$PY" "$GUARD" release --all --repo "$CFG"
 
 # ------- 71. a missing CE prerequisite is BLOCKED, naming the recovery command
 # The controller resolves CE's result schema as a sibling of its own skill
-# directory. When CE was not installed, the old failure was a bare
+# directory. When CE has not been synced, the old failure was a bare
 # "file does not exist" naming a path under someone's skills directory, which
 # reads as a bug in this controller rather than as a missing prerequisite.
 CEL="$WORK/ce-less"
@@ -2940,23 +3049,22 @@ cat >"$PRE/plan.md" <<'PLAN'
 **Approach** - straight-line
 PLAN
 # Everything that does not need CE still works without it.
-expect LOCKED 0 -- "$PY" "$LONE" lock --run-id pre-run --plan "$PRE/plan.md" --repo "$PRE"
+expect LOCKED 0 -- "$PY" "$LONE" lock "${PC[@]}" --run-id pre-run --plan "$PRE/plan.md" --repo "$PRE"
 expect PREPARED 0 -- "$PY" "$LONE" packet --run-id pre-run --unit U1
 printf '{"terminal_status":"completed","summary":"s","changed_files":["a.txt"],"evidence":["e"],"scope_expansion":null}\n' >"$WORK/pre-res.json"
 SKILL_ROOT="$WORK/empty-root" \
   expect BLOCKED 1 -- "$PY" "$LONE" result --run-id pre-run --unit U1 --file "$WORK/pre-res.json"
 [ "$(jget '["missing"]')" = "ce-work/references/implementation-result-schema.json" ] \
   || fail "prereq: the refusal should name the missing schema"
-grep -q "compound-engineering Claude Code plugin" "$ERR" \
-  || fail "prereq: the refusal should name the plugin to install"
-grep -q "SKILL_ROOT=<dir>" "$ERR" || fail "prereq: the refusal should name SKILL_ROOT"
-# SKILL_ROOT points at another CE tree, so the same call succeeds once it
-# names one.
+grep -q "install the compound-engineering plugin" "$ERR" || fail "prereq: the refusal should say to install the compound-engineering plugin"
+# SKILL_ROOT is how a clean checkout points at a throwaway CE tree, so the
+# same call succeeds once one is synced there -- which is what lets CI run
+# `make ce-sync SKILL_ROOT=<tmp>` and then `make selftest` from the worktree.
 SKILL_ROOT="$CE_HOME" \
   expect RESULT_RECORDED 0 -- "$PY" "$LONE" result --run-id pre-run --unit U1 --file "$WORK/pre-res.json"
 expect RELEASED 0 -- "$PY" "$LONE" release --all --repo "$PRE"
 
-# Without SKILL_ROOT, the compound-engineering Claude Code plugin is the fallback.
+# The Claude Code plugin is the last default fallback, after the platform path.
 PLUG="$WORK/plugin-fallback"
 new_fixture_repo "$PLUG"
 cat >"$PLUG/plan.md" <<'PLAN'
@@ -2971,7 +3079,7 @@ cat >"$PLUG/plan.md" <<'PLAN'
 PLAN
 FAKE_HOME="$WORK/fake-home"
 mkdir -p "$FAKE_HOME"
-expect LOCKED 0 -- "$PY" "$LONE" lock --run-id plug-run --plan "$PLUG/plan.md" --repo "$PLUG"
+expect LOCKED 0 -- "$PY" "$LONE" lock "${PC[@]}" --run-id plug-run --plan "$PLUG/plan.md" --repo "$PLUG"
 expect PREPARED 0 -- "$PY" "$LONE" packet --run-id plug-run --unit U1
 printf '{"terminal_status":"completed","summary":"s","changed_files":["a.txt"],"evidence":["e"],"scope_expansion":null}\n' >"$WORK/plug-res.json"
 expect BLOCKED 1 -- env -u SKILL_ROOT HOME="$FAKE_HOME" "$PY" "$LONE" result --run-id plug-run --unit U1 --file "$WORK/plug-res.json"
@@ -3031,12 +3139,14 @@ expect BLOCKED 1 -- "$PY" "$GUARD" check-citations --skills "$CIT/skills" --ce-r
 expect NOT_FOUND 1 -- "$PY" "$GUARD" check-citations --skills "$WORK/empty-root" --ce-root "$CIT/ce"
 
 # ------ 73. the hook is written executable, and it fires on a commit
-# install-hook writes .git/hooks/commit-msg and chmods it 0755, and
-# hook-check then fires on a real commit.
+# The narrower Pi claim the README records as unverified is exactly this pair:
+# that install-hook can write .git/hooks/commit-msg and chmod it 0755, and
+# that hook-check then fires. This asserts the mechanism on this platform; a
+# managed Pi session is what settles the Pi row.
 MODEH="$WORK/hookmode"
 new_fixture_repo "$MODEH"
 cp "$PRE/plan.md" "$MODEH/plan.md"
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id hm-run --plan "$MODEH/plan.md" --repo "$MODEH"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id hm-run --plan "$MODEH/plan.md" --repo "$MODEH"
 expect HOOK_INSTALLED 0 -- "$PY" "$GUARD" install-hook --run-id hm-run
 HOOK="$MODEH/.git/hooks/commit-msg"
 [ -f "$HOOK" ] || fail "hook mode: the hook was not written"
@@ -3285,7 +3395,7 @@ expect REFUSED 1 -- "$PY" "$GUARD" check-workflow --file "$WFD/trailing.yml"
 # The deliberate asymmetry, pinned because nothing else distinguishes it: only
 # a line that IS a comment is exempt. An outward command in a TRAILING comment
 # is still reported. That is conservative on purpose -- a false positive here
-# costs a reworded comment, a false negative costs the no-push boundary -- and
+# costs a reworded comment, a false negative costs the R9 boundary -- and
 # without this fixture the guard could be quietly relaxed to strip every
 # trailing comment before scanning, which no other assertion would notice.
 wf_write trailing-comment.yml <<'WF'
@@ -3330,7 +3440,7 @@ cat >"$FLY/plan.md" <<'PLAN'
 **Files** - `package.json`
 **Approach** - straight-line
 PLAN
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id fly-run --plan "$FLY/plan.md" --repo "$FLY"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id fly-run --plan "$FLY/plan.md" --repo "$FLY"
 expect PREPARED 0 -- "$PY" "$GUARD" packet --run-id fly-run --unit U1
 expect IN_FLIGHT 1 -- "$PY" "$GUARD" packet --run-id fly-run --unit U2
 grep -q release-flight "$ERR" || fail "in-flight: refusal should name release-flight"
@@ -3362,8 +3472,8 @@ cat >"$FND/plan.md" <<'PLAN'
 **Files** - `b.txt`
 **Approach** - straight-line
 PLAN
-printf 'MAX_DRIFT_ATTEMPTS=3\nMAX_REVIEW_ROUNDS=10\n' >"$FND/.plan-guard.conf"
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id fnd-run --plan "$FND/plan.md" --repo "$FND"
+printf 'QUALITY_HARD_GATE=off\nMAX_DRIFT_ATTEMPTS=3\nMAX_REVIEW_ROUNDS=10\n' >"$FND/.plan-guard.conf"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id fnd-run --plan "$FND/plan.md" --repo "$FND"
 expect STATUS 0 -- "$PY" "$GUARD" status --run-id fnd-run
 FND_DIGEST="$(jget '["plan_digest"]')"
 expect PREPARED 0 -- "$PY" "$GUARD" packet --run-id fnd-run --unit U1
@@ -3382,10 +3492,12 @@ expect REPEATING 1 -- "$PY" "$GUARD" findings --run-id fnd-run --unit U1 --file 
 fnd r3 '{"unit":"U1","findings":[{"severity":"high","file":"a.txt","title":"null deref on empty input"}]}'
 # A third round in a row: the new builder repeated it too, which stops the loop.
 expect LOOP_STOP 1 -- "$PY" "$GUARD" findings --run-id fnd-run --unit U1 --file "$WORK/fnd-r3.json"
-[ "$(jget '["route"]')" = "design-review" ] || fail "findings: second repeat routes to a design review"
+[ "$(jget '["route"]')" = "escalate" ] || fail "findings: second repeat routes to a takeover"
 [ "$(jget '["signals"]')" = "['repeating']" ] || fail "findings: second repeat fires the repeating signal"
 printf '| input | state | must happen |\n' >"$WORK/fnd-table.md"
 expect DESIGN_REVIEW_RECORDED 0 -- "$PY" "$GUARD" design-review --run-id fnd-run --unit U1 --file "$WORK/fnd-table.md" --reason "empty input handled in one place"
+expect SPAWNED 0 -- "$PY" "$GUARD" spawn --run-id fnd-run --unit U1 --role takeover --step 1
+expect SPAWNED 0 -- "$PY" "$GUARD" spawn --run-id fnd-run --unit U1 --role verify
 fnd r5 '{"unit":"U1","findings":[]}'
 expect FINDINGS_CLEAR 0 -- "$PY" "$GUARD" findings --run-id fnd-run --unit U1 --file "$WORK/fnd-r5.json"
 # The same drift twice is flagged on the second verdict.
@@ -3399,8 +3511,8 @@ expect RELEASED 0 -- "$PY" "$GUARD" release --all --repo "$FND"
 
 # --------- review severity gating and the round cap: only critical/high/(reachable) medium block
 # Rewritten for the local semantics: no ESCALATE and no `residual` at the review
-# cap. A low-only round is FINDINGS_NONBLOCKING; the cap routes to a design pass
-# (LOOP_STOP, route design-review) and then to escalate. Deeper coverage (signals,
+# cap. A low-only round is FINDINGS_NONBLOCKING; the cap routes to a takeover
+# by a different provider (LOOP_STOP, route escalate). Deeper coverage (signals,
 # old-format rounds, medium/reachable matrix) is in tests/test_plan_guard_review.py.
 RC="$WORK/review-cap"
 new_fixture_repo "$RC"
@@ -3421,8 +3533,8 @@ cat >"$RC/plan.md" <<'PLAN'
 **Files** - `b.txt`
 **Approach** - straight-line
 PLAN
-printf 'MAX_REVIEW_ROUNDS=2\n' >"$RC/.plan-guard.conf"
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id rc-run --plan "$RC/plan.md" --repo "$RC"
+printf 'QUALITY_HARD_GATE=off\nMAX_REVIEW_ROUNDS=2\n' >"$RC/.plan-guard.conf"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id rc-run --plan "$RC/plan.md" --repo "$RC"
 expect PREPARED 0 -- "$PY" "$GUARD" packet --run-id rc-run --unit U1
 rc() { printf '%s\n' "$3" >"$WORK/rc-$2.json"; }
 rc_run() { expect "$1" "$2" -- "$PY" "$GUARD" findings --run-id rc-run --unit "$3" --file "$WORK/rc-$4.json"; }
@@ -3444,7 +3556,7 @@ rc_run FINDINGS_NONBLOCKING 0 U1 medun
 rc U1 nosev '{"unit":"U1","findings":[{"file":"a.txt","title":"No severity"}]}'
 # Round 4 on a cap of 2: the unrated finding blocks (so the cap fires) and carries the hint.
 rc_run LOOP_STOP 1 U1 nosev
-[ "$(jget '["route"]')" = "design-review" ] || fail "review cap: the cap routes to a design review"
+[ "$(jget '["route"]')" = "escalate" ] || fail "review cap: the cap routes to a takeover"
 [ "$(jget '["blocking_count"]')" = "1" ] || fail "review cap: a finding with no severity must block"
 [ "$(jget '["hint"]' | grep -c severity)" = "1" ] || fail "review cap: a finding with no severity should carry the hint"
 expect RELEASED 0 -- "$PY" "$GUARD" release-flight --run-id rc-run --unit U1
@@ -3456,22 +3568,22 @@ rc_run FINDINGS_RECORDED 0 U2 mix
 rc U2 new '{"unit":"U2","findings":[{"severity":"critical","file":"b.txt","title":"Data loss on retry"}]}'
 rc_run LOOP_STOP 1 U2 new
 [ "$(jget '["round_cap"]')" = "2" ] || fail "review cap: detail carries the cap"
-[ "$(jget '["route"]')" = "design-review" ] || fail "review cap: first cap hit routes to a design review"
+[ "$(jget '["route"]')" = "escalate" ] || fail "review cap: the first cap hit routes to a takeover"
 [ "$(jget '["signals"]')" = "['cap']" ] || fail "review cap: the signal is named cap"
 printf 'state table\n' >"$WORK/rc-table.md"
 expect DESIGN_REVIEW_RECORDED 0 -- "$PY" "$GUARD" design-review --run-id rc-run --unit U2 --file "$WORK/rc-table.md" --reason "retry path tabled"
 rc U2 new2 '{"unit":"U2","findings":[{"severity":"critical","file":"b.txt","title":"Another loss"}]}'
 rc_run LOOP_STOP 1 U2 new2
-[ "$(jget '["route"]')" = "escalate" ] || fail "review cap: a blocked round after the design review escalates"
+[ "$(jget '["route"]')" = "escalate" ] || fail "review cap: a blocked round with no takeover still escalates"
 rc U2 nits '{"unit":"U2","findings":[{"severity":"low","file":"b.txt","title":"Comment typo"}]}'
 rc_run FINDINGS_NONBLOCKING 0 U2 nits
-printf 'MAX_REVIEW_ROUNDS=zero\n' >"$RC/.plan-guard.conf"
+printf 'QUALITY_HARD_GATE=off\nMAX_REVIEW_ROUNDS=zero\n' >"$RC/.plan-guard.conf"
 rc_run REFUSED 1 U2 new
-printf 'MAX_REVIEW_ROUNDS=2\n' >"$RC/.plan-guard.conf"
+printf 'QUALITY_HARD_GATE=off\nMAX_REVIEW_ROUNDS=2\n' >"$RC/.plan-guard.conf"
 expect RELEASED 0 -- "$PY" "$GUARD" release --all --repo "$RC"
 
 # --------- review loop: spawn registry, rounds counted, signals, escalation ladder
-# No config: the default cap is 4 (one full review and three change reviews).
+# No config: the default cap is 3 (a full review and two reviews of changes).
 LOOP="$WORK/loop"
 new_fixture_repo "$LOOP"
 cat >"$LOOP/plan.md" <<'PLAN'
@@ -3512,7 +3624,7 @@ cat >"$LOOP/plan.md" <<'PLAN'
 **Files** - `l5.txt`
 **Approach** - straight-line
 PLAN
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id loop-run --plan "$LOOP/plan.md" --repo "$LOOP"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id loop-run --plan "$LOOP/plan.md" --repo "$LOOP"
 for u in U1 U2 U3 U4; do
   expect PREPARED 0 -- "$PY" "$GUARD" packet --run-id loop-run --unit "$u"
   expect RELEASED 0 -- "$PY" "$GUARD" release-flight --run-id loop-run --unit "$u"
@@ -3535,8 +3647,8 @@ expect "" 2 -- "$PY" "$GUARD" spawn --run-id loop-run --unit U1 --role builder
 # blocking finding broke the code next to the previous repair.
 spawn SPAWNED 0 U1 --role review --agent rev-1 --note "full review"
 [ "$(jget '["reviews"]')" = "1" ] || fail "spawn: one review counted"
-[ "$(jget '["round_cap"]')" = "4" ] || fail "spawn: the default cap is 4"
-[ "$(jget '["reviews_left"]')" = "3" ] || fail "spawn: three reviews left before the cap"
+[ "$(jget '["round_cap"]')" = "3" ] || fail "spawn: the default cap is 3"
+[ "$(jget '["reviews_left"]')" = "2" ] || fail "spawn: two reviews left before the cap"
 spawn REFUSED 1 U1 --role verify
 grep -q "no takeover is registered" "$ERR" || fail "spawn: verify without a takeover names why"
 spawn REFUSED 1 U1 --role takeover --step 1
@@ -3544,34 +3656,32 @@ grep -q "spawn --run-id loop-run --unit U1 --role review" "$ERR" || fail "spawn:
 expect REFUSED 1 -- "$PY" "$GUARD" design-review --run-id loop-run --unit U1 --file "$WORK/loop-table.md" --reason "too early"
 lp U1 nb '{"unit":"U1","findings":[{"severity":"high","file":"l1.txt","title":"Retry loses the cart","neighbor":true}]}'
 lp_run LOOP_STOP 1 U1 nb
-[ "$(jget '["route"]')" = "design-review" ] || fail "ladder: a first signal routes to a design review"
+[ "$(jget '["route"]')" = "escalate" ] || fail "ladder: a first signal routes straight to a takeover"
 [ "$(jget '["signals"]')" = "['neighbor']" ] || fail "ladder: the neighbor signal fires on its own"
-[ "$(jget '["loop_state"]')" = "design-review-required" ] || fail "ladder: state is design-review-required"
-grep -q "plan-guard.py design-review --run-id loop-run --unit U1" "$ERR" || fail "ladder: the stop names the design-review command"
-spawn LOOP_STOPPED 1 U1 --role review
-grep -q "design-review --run-id loop-run --unit U1" "$ERR" || fail "spawn: a review refused for a design review names it"
-loop_verdict U1 LOOP_STOPPED 1
-spawn SPAWNED 0 U1 --role repair --agent fix-1
-expect REFUSED 1 -- "$PY" "$GUARD" design-review --run-id loop-run --unit U1 --file "$WORK/loop-missing.md" --reason "x"
-expect DESIGN_REVIEW_RECORDED 0 -- "$PY" "$GUARD" design-review --run-id loop-run --unit U1 --file "$WORK/loop-table.md" --reason "cart retry tabled"
-[ "$(jget '["loop_state"]')" = "open" ] || fail "design-review: the loop reopens"
-expect LOG_RENDERED 0 -- "$PY" "$GUARD" log --run-id loop-run --render
-printf '%s\n' "$LAST_OUT" | grep -q "cart retry tabled" || fail "design-review: the decision is logged with its reason"
-spawn SPAWNED 0 U1 --role review --agent rev-2
-lp U1 r2 '{"unit":"U1","findings":[{"severity":"high","file":"l1.txt","title":"Totals stale after retry"}]}'
-lp_run LOOP_STOP 1 U1 r2
-[ "$(jget '["route"]')" = "escalate" ] || fail "ladder: a blocking round after the design review escalates"
-[ "$(jget '["signals"]')" = "[]" ] || fail "ladder: it escalates whatever the signals"
-[ "$(jget '["step"]')" = "1" ] || fail "ladder: the first escalation is step 1"
+[ "$(jget '["loop_state"]')" = "escalation-required" ] || fail "ladder: state is escalation-required"
+[ "$(jget '["step"]')" = "1" ] || fail "ladder: the first takeover is step 1"
 [ "$(jget '["resolve"]')" = "python3 <skills-root>/ship-models/scripts/ship-models.py resolve --harness claude --role exceptional --step 1" ] \
   || fail "ladder: escalate names the exact resolve command"
+grep -q "plan-guard.py spawn --run-id loop-run --unit U1 --role takeover" "$ERR" || fail "ladder: the stop names the takeover spawn"
+# No review and no repair until a takeover is recorded; no verdict either.
+spawn LOOP_STOPPED 1 U1 --role review
+grep -q "role takeover" "$ERR" || fail "spawn: a review refused for the loop names the takeover"
+spawn LOOP_STOPPED 1 U1 --role repair
+loop_verdict U1 LOOP_STOPPED 1
+# The driver's state table is optional input for the takeover and reopens nothing.
+expect REFUSED 1 -- "$PY" "$GUARD" design-review --run-id loop-run --unit U1 --file "$WORK/loop-missing.md" --reason "x"
+expect DESIGN_REVIEW_RECORDED 0 -- "$PY" "$GUARD" design-review --run-id loop-run --unit U1 --file "$WORK/loop-table.md" --reason "cart retry tabled"
+[ "$(jget '["loop_state"]')" = "escalation-required" ] || fail "state table: the loop stays halted"
 spawn LOOP_STOPPED 1 U1 --role review
 spawn REFUSED 1 U1 --role verify
 spawn REFUSED 1 U1 --role takeover
 grep -q "role takeover --step 1" "$ERR" || fail "spawn: a takeover without --step names the step"
-loop_verdict U1 LOOP_STOPPED 1
 spawn SPAWNED 0 U1 --role takeover --step 1 --agent take-1
 [ "$(jget '["takeovers"]')" = "1" ] || fail "spawn: the takeover is counted"
+expect LOG_RENDERED 0 -- "$PY" "$GUARD" log --run-id loop-run --render
+printf '%s\n' "$LAST_OUT" | grep -q "cart retry tabled" || fail "state table: the decision is logged with its reason"
+printf '%s\n' "$LAST_OUT" | grep -q "same-provider" || fail "takeover: plain Claude Code logs the same-provider fallback"
+spawn LOOP_STOPPED 1 U1 --role review
 spawn SPAWNED 0 U1 --role verify --agent ver-1
 lp U1 r3 '{"unit":"U1","findings":[{"severity":"critical","file":"l1.txt","title":"Cart emptied on retry"}]}'
 lp_run LOOP_STOP 1 U1 r3
@@ -3585,12 +3695,9 @@ grep -q "override --run-id loop-run --unit U1" "$ERR" || fail "verdict: a stoppe
 expect OVERRIDDEN 0 -- "$PY" "$GUARD" override --run-id loop-run --unit U1 --reason "owner accepts the cart risk"
 
 # U2: a clear verify round after the takeover reopens the loop; a later
-# blocking round escalates again at step 2; the verdict is then accepted.
+# blocking round (round 3: the cap) escalates again at step 2; the verdict is then accepted.
 lp U2 nb '{"unit":"U2","findings":[{"severity":"high","file":"l2.txt","title":"Edge broken by fix","neighbor":true}]}'
 lp_run LOOP_STOP 1 U2 nb
-expect DESIGN_REVIEW_RECORDED 0 -- "$PY" "$GUARD" design-review --run-id loop-run --unit U2 --file "$WORK/loop-table.md" --reason "edges tabled"
-lp U2 b2 '{"unit":"U2","findings":[{"severity":"high","file":"l2.txt","title":"Still broken"}]}'
-lp_run LOOP_STOP 1 U2 b2
 [ "$(jget '["route"]')" = "escalate" ] || fail "ladder: U2 escalates"
 spawn SPAWNED 0 U2 --role takeover --step 1
 spawn SPAWNED 0 U2 --role verify
@@ -3606,25 +3713,26 @@ spawn SPAWNED 0 U2 --role verify
 lp_run FINDINGS_CLEAR 0 U2 clear
 loop_verdict U2 VERDICT_CLEAN 0
 
-# U3: a 4-round history recorded with no agent registered reaches the cap by itself.
-for n in 1 2 3; do
+# U3: a 3-round history recorded with no agent registered reaches the cap by itself.
+for n in 1 2; do
   lp U3 "h$n" "{\"unit\":\"U3\",\"findings\":[{\"severity\":\"high\",\"file\":\"l3.txt\",\"title\":\"Defect $n\"}]}"
   lp_run FINDINGS_RECORDED 0 U3 "h$n"
   [ "$(jget '["unregistered"]')" = "True" ] || fail "history: round $n without a spawn is marked unregistered"
 done
 jget '["spawn_hint"]' | grep -q "plan-guard.py spawn" || fail "history: an unregistered round hints at spawn"
-lp U3 h4 '{"unit":"U3","findings":[{"severity":"high","file":"l3.txt","title":"Defect 4"}]}'
-lp_run LOOP_STOP 1 U3 h4
-[ "$(jget '["round"]')" = "4" ] || fail "history: the fourth round"
-[ "$(jget '["signals"]')" = "['cap']" ] || fail "history: the cap signal fires at round 4"
-[ "$(jget '["route"]')" = "design-review" ] || fail "history: the cap routes to a design review"
+lp U3 h3 '{"unit":"U3","findings":[{"severity":"high","file":"l3.txt","title":"Defect 3"}]}'
+lp_run LOOP_STOP 1 U3 h3
+[ "$(jget '["round"]')" = "3" ] || fail "history: the third round"
+[ "$(jget '["signals"]')" = "['cap']" ] || fail "history: the cap signal fires at round 3"
+[ "$(jget '["route"]')" = "escalate" ] || fail "history: the cap routes to a takeover"
 
-# U4: rounds counted from the registry. Round 1's four lenses, spawned
-# together, are one round. A review spawned after a recorded round (the
-# driver fixed it itself) starts round 2; a review after a repair starts
-# round 3. Only rounds 1 and 3 are recorded, so the recorded round is round
-# 3. A round with no spawn since the previous one still counts, marked
+# U4: rounds counted from the registry (cap raised so the count shows). Round 1's
+# four lenses, spawned together, are one round. A review spawned after a
+# recorded round (the driver fixed it itself) starts round 2; a review after a
+# repair starts round 3. Only rounds 1 and 3 are recorded, so the recorded round
+# is round 3. A round with no spawn since the previous one still counts, marked
 # unregistered.
+printf 'QUALITY_HARD_GATE=off\nMAX_REVIEW_ROUNDS=4\n' >"$LOOP/.plan-guard.conf"
 for lens in correctness adversarial security human-factors; do
   spawn SPAWNED 0 U4 --role review --note "$lens"
 done
@@ -3651,6 +3759,36 @@ expect STATUS 0 -- "$PY" "$GUARD" status --run-id loop-run
 [ "$(jget '["units"]["U4"]["spawns"]["review"]')" = "6" ] || fail "status: spawns shown"
 expect RELEASED 0 -- "$PY" "$GUARD" release --all --repo "$LOOP"
 
+# --------- a T3 run: the takeover and its verify review prove they ran on other providers
+T3="$WORK/t3run"
+new_fixture_repo "$T3"
+cat >"$T3/plan.md" <<'PLAN'
+## Implementation Units
+
+### U1. Takeover provider
+
+**Goal** - g
+**Dependencies** - none
+**Files** - `t1.txt`
+**Approach** - straight-line
+PLAN
+printf 'QUALITY_HARD_GATE=off\nMAX_REVIEW_ROUNDS=1\n' >"$T3/.plan-guard.conf"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --delegation t3 --run-id t3-run --plan "$T3/plan.md" --repo "$T3"
+expect PREPARED 0 -- "$PY" "$GUARD" packet --run-id t3-run --unit U1
+printf '{"unit":"U1","findings":[{"severity":"high","file":"t1.txt","title":"Bad one"}]}\n' >"$WORK/t3-f.json"
+expect LOOP_STOP 1 -- "$PY" "$GUARD" findings --run-id t3-run --unit U1 --file "$WORK/t3-f.json"
+[ "$(jget '["route"]')" = "escalate" ] || fail "t3: one blocking round at a cap of 1 escalates"
+t3spawn() { expect "$1" "$2" -- "$PY" "$GUARD" spawn --run-id t3-run --unit U1 "${@:3}"; }
+t3spawn REFUSED 1 --role takeover --step 1
+grep -q "provider=" "$ERR" || fail "t3: a takeover with no provider note is refused and says what to add"
+t3spawn REFUSED 1 --role takeover --step 1 --note "provider=claude model=m effort=high avoid=claude"
+grep -q "different provider" "$ERR" || fail "t3: a takeover on the author's provider is refused"
+t3spawn REFUSED 1 --role takeover --step 1 --note "provider=codex model=m effort=low avoid=claude"
+t3spawn SPAWNED 0 --role takeover --step 1 --note "provider=codex model=m effort=high avoid=claude"
+t3spawn REFUSED 1 --role verify --note "provider=codex model=m"
+t3spawn SPAWNED 0 --role verify --note "provider=claude model=m"
+expect RELEASED 0 -- "$PY" "$GUARD" release --all --repo "$T3"
+
 # --------- loop signals, one each (cap far away)
 SIG="$WORK/signals"
 new_fixture_repo "$SIG"
@@ -3660,8 +3798,8 @@ new_fixture_repo "$SIG"
     printf '\n### U%s. Signal %s\n\n**Goal** - g\n**Dependencies** - none\n**Files** - `s%s.txt`\n**Approach** - straight-line\n' "$n" "$n" "$n"
   done
 } >"$SIG/plan.md"
-printf 'MAX_REVIEW_ROUNDS=9\n' >"$SIG/.plan-guard.conf"
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id sig-run --plan "$SIG/plan.md" --repo "$SIG"
+printf 'QUALITY_HARD_GATE=off\nMAX_REVIEW_ROUNDS=9\n' >"$SIG/.plan-guard.conf"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id sig-run --plan "$SIG/plan.md" --repo "$SIG"
 for u in U1 U2 U3 U4 U5 U6; do
   expect PREPARED 0 -- "$PY" "$GUARD" packet --run-id sig-run --unit "$u"
   expect RELEASED 0 -- "$PY" "$GUARD" release-flight --run-id sig-run --unit "$u"
@@ -3750,7 +3888,7 @@ cat >"$CLM/plan.md" <<'PLAN'
 **Files** - `e.txt`
 **Approach** - straight-line
 PLAN
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id clm-run --plan "$CLM/plan.md" --repo "$CLM"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id clm-run --plan "$CLM/plan.md" --repo "$CLM"
 expect HOOK_INSTALLED 0 -- "$PY" "$GUARD" install-hook --run-id clm-run
 expect PREPARED 0 -- "$PY" "$GUARD" packet --run-id clm-run --unit U1
 [ "$(jget '["shared_declared"]')" = "[]" ] || fail "claims: nothing shared for the first holder"
@@ -3872,7 +4010,7 @@ cat >"$ORD/plan.md" <<'PLAN'
 **Files** - `o6.txt`
 **Approach** - straight-line
 PLAN
-PLAN_GUARD_NOW=2030-01-01T00:00:00Z expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id ord-run --plan "$ORD/plan.md" --repo "$ORD"
+PLAN_GUARD_NOW=2030-01-01T00:00:00Z expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id ord-run --plan "$ORD/plan.md" --repo "$ORD"
 PLAN_GUARD_NOW=2030-01-01T00:30:00Z expect PREPARED 0 -- "$PY" "$GUARD" packet --run-id ord-run --unit U5
 PLAN_GUARD_NOW=2030-01-01T00:45:00Z expect STATUS 0 -- "$PY" "$GUARD" status --run-id ord-run --order
 [ "$(jget '["order"].__len__()')" = "6" ] || fail "order: every open unit is listed"
@@ -3887,7 +4025,7 @@ ORD_ALERTS="$(printf '%s\n' "$LAST_OUT" | sed -n '2p' | "$PY" -c 'import json,sy
 PLAN_GUARD_NOW=2030-01-01T01:00:00Z expect STATUS 0 -- "$PY" "$GUARD" status --run-id ord-run --order
 ORD_ALERTS="$(printf '%s\n' "$LAST_OUT" | sed -n '2p' | "$PY" -c 'import json,sys;print(" ".join(a["unit"] for a in json.load(sys.stdin)["alerts"]))')"
 [ "$ORD_ALERTS" = "U1 U5" ] || fail "order: U1 and U5 idle at 01:00, U2 waits (got '$ORD_ALERTS')"
-printf 'IDLE_ALERT_MINUTES=90\n' >"$ORD/.plan-guard.conf"
+printf 'QUALITY_HARD_GATE=off\nIDLE_ALERT_MINUTES=90\n' >"$ORD/.plan-guard.conf"
 PLAN_GUARD_NOW=2030-01-01T01:00:00Z expect STATUS 0 -- "$PY" "$GUARD" status --run-id ord-run --order
 [ "$(jget '["alerts"]')" = "[]" ] || fail "order: IDLE_ALERT_MINUTES is read from the config"
 rm "$ORD/.plan-guard.conf"
@@ -3903,7 +4041,7 @@ grep -q -- "--release" "$WORK/help-claim.txt" || fail "help: claim shows --relea
 "$PY" "$GUARD" status --help | grep -q -- "--order" || fail "help: status shows --order"
 "$PY" "$GUARD" findings --help | grep -q "LOOP_STOP" || fail "help: findings names LOOP_STOP"
 
-# ===================================== stage machine, width, locking, migration
+# ===================================== U2. stage machine, width, locking, migration
 STG="$WORK/stages"
 new_fixture_repo "$STG"
 cat >"$STG/plan.md" <<'PLAN'
@@ -3944,7 +4082,7 @@ cat >"$STG/plan.md" <<'PLAN'
 **Files** - `package.json`
 **Approach** - straight-line
 PLAN
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id stg-run --plan "$STG/plan.md" --repo "$STG"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id stg-run --plan "$STG/plan.md" --repo "$STG"
 [ -f "$SHIP_LOOP_RUNS_ROOT/stg-run/lock" ] || fail "stages: lock should leave the run's lock file"
 expect PREPARED 0 -- "$PY" "$GUARD" packet --run-id stg-run --unit U1 --wave
 expect PREPARED 0 -- "$PY" "$GUARD" packet --run-id stg-run --unit U2 --wave
@@ -3961,26 +4099,26 @@ expect STATUS 0 -- "$PY" "$GUARD" status --run-id stg-run
 [ "$(jget '["units"]["U1"]["stage"]')" = "building" ] || fail "stages: U1 should be building"
 [ "$(jget '["units"]["U2"]["stage"]')" = "building" ] || fail "stages: U2 should be building"
 [ "$(jget '["units"]["U3"]["stage"]')" = "pending" ] || fail "stages: U3 should still be pending"
-for key in stage reviewed_shas last_event_ts; do
+for key in stage assignment_id builder_sid reviewer_sid branch worktree base_sha candidate_sha reviewed_shas last_event_ts; do
   printf '%s\n' "$LAST_OUT" | sed -n '2p' | "$PY" -c "import json,sys;sys.exit(0 if '$key' in json.load(sys.stdin)['units']['U1'] else 1)" \
     || fail "stages: status should list $key for a non-terminal unit"
 done
-printf '%s\n' "$LAST_OUT" | sed -n '2p' | "$PY" -c "import json,sys;d=json.load(sys.stdin);sys.exit(0 if d['in_flight']==['U1','U2'] and 'last_event_ts' not in d['units']['U3'] else 1)" \
-  || fail "stages: in_flight should list U1 and U2, and a pending unit carries no stage fields"
+printf '%s\n' "$LAST_OUT" | sed -n '2p' | "$PY" -c "import json,sys;d=json.load(sys.stdin);sys.exit(0 if d['in_flight']==['U1','U2'] and 'assignment_id' not in d['units']['U3'] else 1)" \
+  || fail "stages: in_flight should list U1 and U2, and a pending unit carries no owner fields"
 expect STATUS 0 -- "$PY" "$GUARD" status --run-id stg-run --unit U1
 [ "$(jget '["state"]["stage"]')" = "building" ] || fail "stages: per-unit status should carry the stage"
 [ "$(jget '["state"]["reviewed_shas"]')" = "[]" ] || fail "stages: reviewed_shas should default to a list"
 
 # the width comes from the tracked config
-printf 'MAX_PARALLEL_UNITS=3\n' >"$STG/.plan-guard.conf"
+printf 'QUALITY_HARD_GATE=off\nMAX_PARALLEL_UNITS=3\n' >"$STG/.plan-guard.conf"
 expect PREPARED 0 -- "$PY" "$GUARD" packet --run-id stg-run --unit U3 --wave
-printf 'MAX_PARALLEL_UNITS=1\n' >"$STG/.plan-guard.conf"
+printf 'QUALITY_HARD_GATE=off\nMAX_PARALLEL_UNITS=1\n' >"$STG/.plan-guard.conf"
 expect RELEASED 0 -- "$PY" "$GUARD" release-flight --run-id stg-run --unit U3
 expect REFUSED 1 -- "$PY" "$GUARD" packet --run-id stg-run --unit U3 --wave
 grep -q "width is 1" "$ERR" || fail "stages: a width of 1 should refuse --wave"
 rm -f "$STG/.plan-guard.conf"
 
-# illegal transitions and the width reader go through the module
+# illegal transitions, stale assignments and config readers go through the module
 "$PY" - "$GUARD" <<'PYSTG'
 import importlib.util, sys
 spec = importlib.util.spec_from_file_location("plan_guard_mod", sys.argv[1])
@@ -3995,6 +4133,7 @@ def check(cond, what):
 for src, dsts in pg.TRANSITIONS.items():
     check(src in pg.STAGES and all(d in pg.STAGES for d in dsts), "transition table names an unknown stage")
 check(pg.TRANSITIONS["integrated"] == (), "integrated is terminal")
+check("integrating" in pg.TRANSITIONS["integrating"], "integrating keeps its self-edge")
 check("certified" not in pg.TRANSITIONS["building"], "building has no edge to certified")
 
 man = pg.load_manifest("stg-run")
@@ -4017,7 +4156,7 @@ left = pg.transition(man, "U2", "candidate", "legal move")
 check(left == "building" and pg.unit_stage(pg.unit_state(man, "U2")) == "candidate", "a legal move should land")
 check(pg.unit_state(man, "U2").get("last_event_ts"), "a legal move should stamp last_event_ts")
 check(pg.is_in_flight(pg.unit_state(man, "U2")), "candidate is in flight")
-for stage in ("reviewing", "certified", "integrating", "integrated"):
+for stage in ("reviewing", "certified", "integrating", "integrating", "integrated"):
     pg.transition(man, "U2", stage, "walk")
 check(not pg.is_in_flight(pg.unit_state(man, "U2")), "integrated is not in flight")
 try:
@@ -4028,17 +4167,20 @@ except pg.Operational:
 pg.save_manifest(man)
 entries = pg.verify_log("stg-run")
 notes = [e for e in entries if e["kind"] == "note" and e.get("unit") == "U2" and e["text"].startswith("stage ")]
-check(len(notes) >= 6, "every stage change should append a note, saw %d" % len(notes))
+check(len(notes) >= 7, "every stage change should append a note, saw %d" % len(notes))
 
 import pathlib
 repo = pathlib.Path(man["repo"])
 check(pg.max_parallel_units(repo)[0] == 2, "MAX_PARALLEL_UNITS default")
-(repo / ".plan-guard.conf").write_text("MAX_PARALLEL_UNITS=5\n")
-check(pg.max_parallel_units(repo)[0] == 5, "config overrides")
-(repo / ".plan-guard.conf").write_text("MAX_PARALLEL_UNITS=0\n")
+check(pg.max_recoveries(repo)[0] == 2, "MAX_RECOVERIES default")
+check(pg.stall_seconds(repo)[0] == 1800, "STALL_SECONDS default")
+check(pg.max_integration_rounds(repo)[0] == 3, "MAX_INTEGRATION_ROUNDS default")
+check(pg.builder_max_units(repo)[0] == 3, "BUILDER_MAX_UNITS default")
+(repo / ".plan-guard.conf").write_text("QUALITY_HARD_GATE=off\nMAX_RECOVERIES=5\nSTALL_SECONDS=60\nBUILDER_MAX_UNITS=0\n")
+check(pg.max_recoveries(repo)[0] == 5 and pg.stall_seconds(repo)[0] == 60, "config overrides")
 try:
-    pg.max_parallel_units(repo)
-    check(False, "a zero MAX_PARALLEL_UNITS should be refused")
+    pg.builder_max_units(repo)
+    check(False, "a zero BUILDER_MAX_UNITS should be refused")
 except pg.Operational:
     pass
 (repo / ".plan-guard.conf").unlink()
@@ -4051,7 +4193,7 @@ expect RELEASED 0 -- "$PY" "$GUARD" release --all --repo "$STG"
 CON="$WORK/concurrent"
 new_fixture_repo "$CON"
 cp "$STG/plan.md" "$CON/plan.md"
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id con-run --plan "$CON/plan.md" --repo "$CON"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id con-run --plan "$CON/plan.md" --repo "$CON"
 CON_BEFORE="$("$PY" "$GUARD" log --run-id con-run --verify | sed -n '2p' | "$PY" -c "import json,sys;print(json.load(sys.stdin)['entries'])")"
 CON_PIDS=""
 for n in $(seq 1 20); do
@@ -4071,14 +4213,15 @@ expect RELEASED 0 -- "$PY" "$GUARD" release --all --repo "$CON"
 OLD="$WORK/oldmanifest"
 new_fixture_repo "$OLD"
 cp "$STG/plan.md" "$OLD/plan.md"
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id old-run --plan "$OLD/plan.md" --repo "$OLD"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id old-run --plan "$OLD/plan.md" --repo "$OLD"
 expect PREPARED 0 -- "$PY" "$GUARD" packet --run-id old-run --unit U1
 "$PY" - "$SHIP_LOOP_RUNS_ROOT/old-run/manifest.json" <<'PYOLD'
 import json, sys
 path = sys.argv[1]
 man = json.load(open(path))
 man["version"] = 1
-new_keys = ("stage", "reviewed_shas", "last_event_ts")
+new_keys = ("stage", "assignment_id", "builder_sid", "reviewer_sid", "branch", "worktree",
+            "base_sha", "candidate_sha", "reviewed_shas", "integration", "last_event_ts")
 states = man["unit_state"]
 for state in states.values():
     for key in new_keys:
@@ -4119,12 +4262,12 @@ json.dump(m, open(sys.argv[1], "w"), sort_keys=True)
 PYNEW
 expect UNREADABLE 4 -- "$PY" "$GUARD" status --run-id old-run
 
-# ===================================== pointer/hook locking
+# ===== U2 fix round 1: pointer/hook locking, assigned in-flight, release-flight guard
 ptr_of() { "$PY" -c "import hashlib,sys; print('active-' + hashlib.sha256(sys.argv[1].encode('utf-8')).hexdigest()[:16])" "$1"; }
 HLK="$WORK/hooklock"
 new_fixture_repo "$HLK"
 cp "$STG/plan.md" "$HLK/plan.md"
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id hlk-run --plan "$HLK/plan.md" --repo "$HLK"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id hlk-run --plan "$HLK/plan.md" --repo "$HLK"
 HLK_REPO="$(jget '["repo"]')"
 HLK_POINTER="$SHIP_LOOP_RUNS_ROOT/$(ptr_of "$HLK_REPO")"
 expect HOOK_INSTALLED 0 -- "$PY" "$GUARD" install-hook --run-id hlk-run
@@ -4176,7 +4319,7 @@ after_release "$HLK_END" || fail "locking: release --all finished while the run 
 if [ -f "$HLK_POINTER" ] && grep -q hlk-run "$HLK_POINTER"; then fail "locking: release --all left the run registered"; fi
 
 # concurrent heartbeats against one release leave the pointer without the released run
-expect RESUMED 0 -- "$PY" "$GUARD" lock --run-id hlk-run --plan "$HLK/plan.md" --repo "$HLK"
+expect RESUMED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id hlk-run --plan "$HLK/plan.md" --repo "$HLK"
 grep -q hlk-run "$HLK_POINTER" || fail "locking: re-lock should register the run"
 HB_PIDS=""
 for n in $(seq 1 8); do
@@ -4195,7 +4338,50 @@ import os,sys
 sys.exit(0 if (os.stat(sys.argv[1]).st_mode & 0o777)==0o600 else 1)" "$HLK_POINTER.lock" || fail "locking: pointer lock file should be 0600"
 expect RELEASED 0 -- "$PY" "$GUARD" release --all --repo "$HLK"
 
-# ===================================== reaping never deletes a record whose run lock is held
+# assigned units stay in flight through certification until integrated
+ASG="$WORK/assigned"
+new_fixture_repo "$ASG"
+cp "$STG/plan.md" "$ASG/plan.md"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id asg-run --plan "$ASG/plan.md" --repo "$ASG"
+expect PREPARED 0 -- "$PY" "$GUARD" packet --run-id asg-run --unit U1 --wave
+set_asg_state() {   # $1 = stage
+  "$PY" - "$GUARD" "$1" <<'PYASGST'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("plan_guard_mod", sys.argv[1])
+pg = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(pg)
+man = pg.load_manifest("asg-run")
+state = pg.unit_state(man, "U1")
+state["assignment_id"] = "asg-1"
+state["commit_token"] = "e" * 64
+pg._set_stage(state, sys.argv[2])
+pg.save_manifest(man)
+PYASGST
+}
+for stage in certified integrating recovering; do
+  set_asg_state "$stage"
+  expect REFUSED 1 -- "$PY" "$GUARD" packet --run-id asg-run --unit U4 --wave
+  grep -q "U1" "$ERR" || fail "in-flight: an assigned $stage unit should still block an overlapping packet"
+  printf 'QUALITY_HARD_GATE=off\nMAX_PARALLEL_UNITS=1\n' >"$ASG/.plan-guard.conf"
+  expect REFUSED 1 -- "$PY" "$GUARD" packet --run-id asg-run --unit U2 --wave
+  grep -q "width is 1" "$ERR" || fail "in-flight: an assigned $stage unit should count against the width, got: $(cat "$ERR")"
+  rm -f "$ASG/.plan-guard.conf"
+  expect STATUS 0 -- "$PY" "$GUARD" status --run-id asg-run
+  [ "$(jget '["in_flight"]')" = "['U1']" ] || fail "in-flight: status should list the assigned $stage unit"
+done
+set_asg_state integrated
+"$PY" - "$GUARD" <<'PYASGI'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("plan_guard_mod", sys.argv[1])
+pg = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(pg)
+man = pg.load_manifest("asg-run")
+assert not pg.is_in_flight(pg.unit_state(man, "U1")), "an integrated unit is not in flight"
+PYASGI
+
+expect RELEASED 0 -- "$PY" "$GUARD" release --all --repo "$ASG"
+
+# ===== U2 fix round 2: reaping never deletes a record whose run lock is held
 age_record() {   # $1 = pointer file, $2 = run id: make that record older than any TTL
   "$PY" - "$1" "$2" <<'PYAGE'
 import sys
@@ -4212,7 +4398,7 @@ PYAGE
 RPR="$WORK/reapheld"
 new_fixture_repo "$RPR"
 cp "$STG/plan.md" "$RPR/plan.md"
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id rpr-a --plan "$RPR/plan.md" --repo "$RPR"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id rpr-a --plan "$RPR/plan.md" --repo "$RPR"
 RPR_REPO="$(jget '["repo"]')"
 RPR_POINTER="$SHIP_LOOP_RUNS_ROOT/$(ptr_of "$RPR_REPO")"
 expect HOOK_INSTALLED 0 -- "$PY" "$GUARD" install-hook --run-id rpr-a
@@ -4235,8 +4421,8 @@ set -e
 if [ -f "$RPR_POINTER" ] && grep -q rpr-a "$RPR_POINTER"; then fail "reap: the stale record should be gone once the lock is free"; fi
 
 # (b) packet of a second run reaping the first
-expect RESUMED 0 -- "$PY" "$GUARD" lock --run-id rpr-a --plan "$RPR/plan.md" --repo "$RPR"
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id rpr-b --plan "$RPR/plan.md" --repo "$RPR"
+expect RESUMED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id rpr-a --plan "$RPR/plan.md" --repo "$RPR"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id rpr-b --plan "$RPR/plan.md" --repo "$RPR"
 age_record "$RPR_POINTER" rpr-a
 hold_run_lock rpr-a
 expect PREPARED 0 -- "$PY" "$GUARD" packet --run-id rpr-b --unit U1
@@ -4261,7 +4447,7 @@ cat >"$LL/plan.md" <<'PLAN'
 **Files** - `l1.txt`
 **Approach** - straight-line
 PLAN
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id ll-run --plan "$LL/plan.md" --repo "$LL"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id ll-run --plan "$LL/plan.md" --repo "$LL"
 FAKE_CPU="$WORK/fake-cpu"
 export FAKE_CPU_OUT="$WORK/fake-cpu.json" FAKE_CPU_RC=0
 cat >"$FAKE_CPU" <<'SH'
@@ -4286,10 +4472,10 @@ printf '%s\n' "$LL_TEXT" | grep "mutation U3" | grep "45.5 minutes" | grep "widt
   || fail "long leg: the alert names label, minutes, width and cores used (got: $LL_TEXT)"
 printf '%s\n' "$LL_TEXT" | grep "coverage U4" | grep "7.25 cores" | grep "2 token" | grep -q "5.0 minutes" \
   || fail "long leg: the width alert names label, cores used, width and minutes (got: $LL_TEXT)"
-printf 'LONG_LEG_MINUTES=10\n' >"$LL/.plan-guard.conf"
+printf 'QUALITY_HARD_GATE=off\nLONG_LEG_MINUTES=10\n' >"$LL/.plan-guard.conf"
 PLAN_GUARD_CPU_CMD="$FAKE_CPU" expect STATUS 0 -- "$PY" "$GUARD" status --run-id ll-run --order
 [ "$(ll_alerts long_leg)" = "mutation U3 | unit tests U5 | edge" ] || fail "long leg: LONG_LEG_MINUTES is read from the config (got '$(ll_alerts long_leg)')"
-printf 'LONG_LEG_MINUTES=60\n' >"$LL/.plan-guard.conf"
+printf 'QUALITY_HARD_GATE=off\nLONG_LEG_MINUTES=60\n' >"$LL/.plan-guard.conf"
 PLAN_GUARD_CPU_CMD="$FAKE_CPU" expect STATUS 0 -- "$PY" "$GUARD" status --run-id ll-run --order
 [ -z "$(ll_alerts long_leg)" ] || fail "long leg: nothing runs past 60 minutes"
 rm "$LL/.plan-guard.conf"
@@ -4324,7 +4510,7 @@ cat >"$HR/plan.md" <<'PLAN'
 **Approach** - straight-line
 PLAN
 HR_ROOT="$WORK/runs custom 'root'"   # a space and a single quote: the hook must quote it
-SHIP_LOOP_RUNS_ROOT="$HR_ROOT" expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id hr-run --plan "$HR/plan.md" --repo "$HR"
+SHIP_LOOP_RUNS_ROOT="$HR_ROOT" expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id hr-run --plan "$HR/plan.md" --repo "$HR"
 SHIP_LOOP_RUNS_ROOT="$HR_ROOT" expect HOOK_INSTALLED 0 -- "$PY" "$GUARD" install-hook --run-id hr-run
 printf 'x\n' >"$HR/hr.txt"
 git -C "$HR" add hr.txt
@@ -4366,7 +4552,7 @@ cat >"$FX/plan.md" <<'PLAN'
 **Files** - `fx/c.txt`
 **Approach** - straight-line
 PLAN
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id fx-run --plan "$FX/plan.md" --repo "$FX"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id fx-run --plan "$FX/plan.md" --repo "$FX"
 expect PREPARED 0 -- "$PY" "$GUARD" packet --run-id fx-run --unit U2
 expect CLAIMED 0 -- "$PY" "$GUARD" claim --run-id fx-run --unit U2 --file shared.txt
 expect HOOK_INSTALLED 0 -- "$PY" "$GUARD" install-hook --run-id fx-run
@@ -4479,7 +4665,7 @@ cat >"$FXA/plan.md" <<'PLAN'
 **Files** - `fa.txt`
 **Approach** - straight-line
 PLAN
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id fxa-run --plan "$FXA/plan.md" --repo "$FXA"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id fxa-run --plan "$FXA/plan.md" --repo "$FXA"
 FXA_DIGEST="$("$PY" "$GUARD" status --run-id fxa-run | sed -n '2p' | "$PY" -c 'import json,sys;print(json.load(sys.stdin)["plan_digest"])')"
 expect HOOK_INSTALLED 0 -- "$PY" "$GUARD" install-hook --run-id fxa-run
 expect PREPARED 0 -- "$PY" "$GUARD" packet --run-id fxa-run --unit U1
@@ -4510,6 +4696,7 @@ expect AUDIT_DRIFT 1 -- "$PY" "$GUARD" audit --run-id fxa-run
 [ "$(jget '["driver_fixes"][0]["paths"]')" = "['helper.txt', 'fa.txt']" ] || fail "fix audit: the drift is the driver fix"
 [ "$(jget '["unattributed_commits"]')" = "[]" ] || fail "fix audit: a recorded fix commit is not unattributed"
 expect RELEASED 0 -- "$PY" "$GUARD" release --all --repo "$FXA"
+
 # ===== equip-check: every heavy quality leg's real command is judged before `quality` records a round
 EQ="$WORK/equip"
 new_fixture_repo "$EQ"
@@ -4525,7 +4712,7 @@ cat >"$EQ/plan.md" <<'PLAN'
 PLAN
 printf 'e\n' >"$EQ/e1.txt"
 git -C "$EQ" add -A && git -C "$EQ" commit -qm "e1"
-expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id eq-run --plan "$EQ/plan.md" --repo "$EQ"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id eq-run --plan "$EQ/plan.md" --repo "$EQ"
 # A stand-in for `quality-run.py commands` (contract: COMMANDS, then one JSON line).
 FAKE_QR="$WORK/fake-quality-run"
 export FAKE_QR_ARGS="$WORK/fake-qr.args" FAKE_QR_RC=0 FAKE_QR_SEL_M=related FAKE_QR_SEL_C=related \
@@ -4573,7 +4760,7 @@ eq_err_has "exited 2" "a failing commands tool is named"
 FAKE_QR_SEL_M=narrow expect EQUIP_REFUSED 1 -- "$PY" "$GUARD" equip-check --run-id eq-run --sample e1.txt
 eq_err_has "malformed" "an unknown selection word is a malformed answer"
 # A logged reason accepts the whole-suite leg, as a decision.
-printf 'WHOLE_SUITE_REASON=the runner has no per-file selection\n' >"$EQ/.plan-guard.conf"
+printf 'QUALITY_HARD_GATE=off\nWHOLE_SUITE_REASON=the runner has no per-file selection\n' >"$EQ/.plan-guard.conf"
 FAKE_QR_SEL_M=whole-suite expect EQUIP_OK 0 -- "$PY" "$GUARD" equip-check --run-id eq-run --sample e1.txt
 [ "$(jget '["whole_suite_accepted"]')" = "['mutation']" ] || fail "equip: the accepted whole-suite leg is reported"
 grep '"kind":"decision"' "$SHIP_LOOP_RUNS_ROOT/eq-run/log.jsonl" | grep "whole-suite mutation leg accepted" | grep -q "no per-file selection" \
@@ -4614,7 +4801,7 @@ printf '{"pool":4,"held":0,"jobs":[]}\n' >"$FAKE_CPU_STATUS"
 CPU_AFFINITY=0-1 PLAN_GUARD_CPU_CMD="$FAKE_EQ_CPU" expect EQUIP_REFUSED 1 -- eq_check
 eq_err_has 'reports no "affinity"' "a pool that does not say its pinning is refused"
 printf '{"pool":4,"held":0,"affinity":"2-3","jobs":[]}\n' >"$FAKE_CPU_STATUS"
-printf 'CPU_AFFINITY=0-1\n' >"$EQ/.plan-guard.conf"
+printf 'QUALITY_HARD_GATE=off\nCPU_AFFINITY=0-1\n' >"$EQ/.plan-guard.conf"
 PLAN_GUARD_CPU_CMD="$FAKE_EQ_CPU" expect EQUIP_REFUSED 1 -- eq_check
 eq_err_has "pinned to 2-3" "CPU_AFFINITY from the config is checked too"
 printf '{"pool":4,"held":0,"affinity":"0-1","jobs":[]}\n' >"$FAKE_CPU_STATUS"
@@ -4651,13 +4838,13 @@ grep -q "^equip-check eq-run " "$WORK/cpu-pool-equip/jobs.tsv" || fail "equip: t
 expect EQUIP_OK 0 -- eq_check
 expect STATUS 0 -- "$PY" "$GUARD" status --run-id eq-run
 [ "$(jget '["equip"]["gate"]')" = "on" ] || fail "equip: status says the gate is on by default"
-printf 'REQUIRE_EQUIP=0\n' >"$EQ/.plan-guard.conf"
+printf 'QUALITY_HARD_GATE=off\nREQUIRE_EQUIP=0\n' >"$EQ/.plan-guard.conf"
 FAKE_QR_DIGEST="$(printf 'c%.0s' $(seq 64))" expect QUALITY_SKIPPED 0 -- eq_quality
 expect STATUS 0 -- "$PY" "$GUARD" status --run-id eq-run
 [ "$(jget '["equip"]["gate"]')" = "off" ] || fail "equip: status says the gate is off"
 expect AUDIT_DRIFT 1 -- "$PY" "$GUARD" audit --run-id eq-run
 jget '["advisory"]' | grep -q "equip gate is off" || fail "equip: audit says the gate is off ($(jget '["advisory"]'))"
-printf 'REQUIRE_EQUIP=maybe\n' >"$EQ/.plan-guard.conf"
+printf 'QUALITY_HARD_GATE=off\nREQUIRE_EQUIP=maybe\n' >"$EQ/.plan-guard.conf"
 expect REFUSED 1 -- eq_quality
 rm "$EQ/.plan-guard.conf"
 # Stopped work reaches the driver: the last outcome waits DRIVER_ALERT_MINUTES (default 10) with no later event.
@@ -4677,7 +4864,7 @@ PLAN_GUARD_NOW=2030-01-31T13:00:00Z expect STATUS 0 -- "$PY" "$GUARD" status --r
 [ -z "$(eq_waiting)" ] || fail "equip: a passing equip-check and quality round leave nothing waiting ($(eq_waiting))"
 printf '{"unit":"U1","findings":[{"title":"bug","severity":"high"}]}\n' >"$WORK/eq-findings.json"
 PLAN_GUARD_NOW=2030-01-31T13:00:00Z expect FINDINGS_RECORDED 0 -- "$PY" "$GUARD" findings --run-id eq-run --unit U1 --file "$WORK/eq-findings.json"
-printf 'DRIVER_ALERT_MINUTES=30\n' >"$EQ/.plan-guard.conf"
+printf 'QUALITY_HARD_GATE=off\nDRIVER_ALERT_MINUTES=30\n' >"$EQ/.plan-guard.conf"
 PLAN_GUARD_NOW=2030-01-31T13:20:00Z expect STATUS 0 -- "$PY" "$GUARD" status --run-id eq-run --order
 [ -z "$(eq_waiting)" ] || fail "equip: DRIVER_ALERT_MINUTES=30 is read from the config ($(eq_waiting))"
 PLAN_GUARD_NOW=2030-01-31T13:31:00Z expect STATUS 0 -- "$PY" "$GUARD" status --run-id eq-run --order
@@ -4685,6 +4872,113 @@ PLAN_GUARD_NOW=2030-01-31T13:31:00Z expect STATUS 0 -- "$PY" "$GUARD" status --r
 rm "$EQ/.plan-guard.conf"
 unset PLAN_GUARD_QUALITY_CMD
 expect RELEASED 0 -- "$PY" "$GUARD" release --all --repo "$EQ"
+
+# ===== the ship-loop rework: reviewer keys, the driver's read, plan check, areas, checkpoints
+# (the pytest file test_plan_guard_rework.py covers each rule in depth; this walks the chain)
+RW="$WORK/rework"
+new_fixture_repo "$RW"
+cat >"$RW/plan.md" <<'PLAN'
+## Implementation Units
+
+## Setup
+
+### U1. First
+
+**Goal** - g
+**Dependencies** - none
+**Files** - `a.txt`
+**Approach** - straight-line
+
+## Screens
+
+### U2. Second
+
+**Goal** - g
+**Dependencies** - none
+**Files** - `b.txt`
+**Approach** - straight-line
+PLAN
+git -C "$RW" add -A; git -C "$RW" commit -qm "plan"
+# the plan check: refused without one, with a heading missing, with an empty section
+expect REFUSED 1 -- "$PY" "$GUARD" lock --run-id rw-run --plan "$RW/plan.md" --repo "$RW"
+printf '## Request\nx\n## Size\nx\n## Design risks\nx\n' >"$WORK/pc-short.md"
+expect REFUSED 1 -- "$PY" "$GUARD" lock --run-id rw-run --plan "$RW/plan.md" --repo "$RW" --plan-check "$WORK/pc-short.md"
+printf '## Request\nx\n## Size\nx\n## Design risks\nx\n## Cuts proposed\n\n' >"$WORK/pc-empty.md"
+expect REFUSED 1 -- "$PY" "$GUARD" lock --run-id rw-run --plan "$RW/plan.md" --repo "$RW" --plan-check "$WORK/pc-empty.md"
+expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id rw-run --plan "$RW/plan.md" --repo "$RW" --plan-check "$WORK/plan-check.md"
+[ "$(jget '["units"][1]["area"]')" = Screens ] || fail "rework: the area of U2 is its heading: $LAST_OUT"
+[ -f "$SHIP_LOOP_RUNS_ROOT/rw-run/plan-check.md" ] || fail "rework: plan-check.md is kept in the run folder"
+expect LOCKED 0 -- "$PY" "$GUARD" lock --run-id rw-nopc --plan "$RW/plan.md" --repo "$RW" --no-plan-check "selftest"
+expect AUDIT_DRIFT 1 -- "$PY" "$GUARD" audit --run-id rw-nopc
+[ "$(jget '["plan_check_skipped"]')" = selftest ] || fail "rework: audit reports plan_check_skipped: $LAST_OUT"
+# reviewer keys: the controller takes nothing the reviewer did not submit
+NO_REWORK_PREP=1
+NO_AUTO_ROUND=1
+expect PREPARED 0 -- "$PY" "$GUARD" packet --run-id rw-run --unit U1
+expect SPAWNED 0 -- "$PY" "$GUARD" spawn --run-id rw-run --unit U1 --role review
+RW_KEY="$(jget '["key"]')"
+[ "${#RW_KEY}" = 32 ] || fail "rework: spawn prints a 32 character key: $LAST_OUT"
+printf '{"unit":"U1","findings":[{"title":"bug","severity":"high","file":"a.txt"}]}\n' >"$WORK/rw-sub.json"
+printf '{"unit":"U1","findings":[{"title":"bug","severity":"low","file":"a.txt"}]}\n' >"$WORK/rw-soft.json"
+printf '{"unit":"U1","findings":[]}\n' >"$WORK/rw-none.json"
+printf '{"unit":"U1","findings":[{"title":"bug","severity":"high","file":"a.txt"},{"title":"added","severity":"low"}]}\n' >"$WORK/rw-add.json"
+expect REFUSED 1 -- "$PY" "$GUARD" submit --run-id rw-run --unit U1 --key 00000000000000000000000000000000 --kind findings --file "$WORK/rw-sub.json"
+expect REFUSED 1 -- "$PY" "$GUARD" findings --run-id rw-run --unit U1 --file "$WORK/rw-sub.json"
+expect SUBMITTED 0 -- "$PY" "$GUARD" submit --run-id rw-run --unit U1 --key "$RW_KEY" --kind findings --file "$WORK/rw-sub.json"
+expect REFUSED 1 -- "$PY" "$GUARD" submit --run-id rw-run --unit U1 --key "$RW_KEY" --kind findings --file "$WORK/rw-sub.json"
+expect REFUSED 1 -- "$PY" "$GUARD" findings --run-id rw-run --unit U1 --file "$WORK/rw-none.json"
+case "$(printf '%s\n' "$LAST_OUT" | sed -n 2p)" in *dropped*) ;; *) fail "rework: a dropped finding is named: $LAST_OUT" ;; esac
+expect REFUSED 1 -- "$PY" "$GUARD" findings --run-id rw-run --unit U1 --file "$WORK/rw-soft.json"
+case "$(printf '%s\n' "$LAST_OUT" | sed -n 2p)" in *downgraded*) ;; *) fail "rework: a downgraded finding is named: $LAST_OUT" ;; esac
+expect FINDINGS_RECORDED 0 -- "$PY" "$GUARD" findings --run-id rw-run --unit U1 --file "$WORK/rw-add.json"
+# the verdict: not without a submission, not without a read, not for files changed since the read
+printf '{"unit":"U1","findings":[]}\n' >"$WORK/rw-clean.json"
+expect SPAWNED 0 -- "$PY" "$GUARD" spawn --run-id rw-run --unit U1 --role review
+RW_KEY2="$(jget '["key"]')"
+expect SUBMITTED 0 -- "$PY" "$GUARD" submit --run-id rw-run --unit U1 --key "$RW_KEY2" --kind findings --file "$WORK/rw-clean.json"
+expect FINDINGS_CLEAR 0 -- "$PY" "$GUARD" findings --run-id rw-run --unit U1 --file "$WORK/rw-clean.json"
+RW_DIGEST="$("$PY" "$GUARD" status --run-id rw-run | sed -n 2p | "$PY" -c "import json,sys;print(json.load(sys.stdin)['plan_digest'])")"
+printf '{"unit":"U1","plan_digest":"%s","verdict":"conforms","extra_work":[],"missing_work":[]}\n' "$RW_DIGEST" >"$WORK/rw-verdict.json"
+expect REFUSED 1 -- "$PY" "$GUARD" verdict --run-id rw-run --unit U1 --file "$WORK/rw-verdict.json"
+expect SPAWNED 0 -- "$PY" "$GUARD" spawn --run-id rw-run --unit U1 --role review
+RW_KEY3="$(jget '["key"]')"
+expect SUBMITTED 0 -- "$PY" "$GUARD" submit --run-id rw-run --unit U1 --key "$RW_KEY3" --kind verdict --file "$WORK/rw-verdict.json"
+expect REFUSED 1 -- "$PY" "$GUARD" verdict --run-id rw-run --unit U1
+case "$LAST_OUT$(cat "$ERR")" in *"read the diff"*) ;; *) fail "rework: the missing read is named: $(cat "$ERR")" ;; esac
+expect REFUSED 1 -- "$PY" "$GUARD" read --run-id rw-run --unit U1 --note "too short"
+RW_NOTE="Read the whole diff of U1: the data each statement reads, the states it handles, what I would refuse; nothing is missing."
+printf 'one\n' >"$RW/a.txt"
+expect READ 0 -- "$PY" "$GUARD" read --run-id rw-run --unit U1 --note "$RW_NOTE"
+printf 'two\n' >"$RW/a.txt"
+expect REFUSED 1 -- "$PY" "$GUARD" verdict --run-id rw-run --unit U1
+expect READ 0 -- "$PY" "$GUARD" read --run-id rw-run --unit U1 --note "$RW_NOTE"
+printf '{"unit":"U1","plan_digest":"%s","verdict":"conforms","extra_work":[],"missing_work":[]} \n' "$RW_DIGEST" >"$WORK/rw-other.json"
+expect REFUSED 1 -- "$PY" "$GUARD" verdict --run-id rw-run --unit U1 --file "$WORK/rw-other.json"
+expect VERDICT_CLEAN 0 -- "$PY" "$GUARD" verdict --run-id rw-run --unit U1
+# checkpoints between areas: U2 waits for the report of Setup, which waits for U1's commit
+expect CHECKPOINT_NEEDED 1 -- "$PY" "$GUARD" packet --run-id rw-run --unit U2
+printf 'Setup was run end to end on realistic data: every entry point of U1 was called with real input, each answer checked against the expected rows, and the budgets held on the full size data set; nothing failed, and the totals matched the figures of the source files.\n' >"$WORK/rw-report.md"
+expect REFUSED 1 -- "$PY" "$GUARD" checkpoint --run-id rw-run --area Setup --report "$WORK/rw-report.md"
+RW_TOKEN="$("$PY" "$GUARD" commit-token --run-id rw-run --unit U1 | sed -n 2p | "$PY" -c "import json,sys;print(json.load(sys.stdin)['commit_token'])")"
+git -C "$RW" add a.txt; git -C "$RW" commit -qm "feat: U1
+
+Plan-Unit: U1
+Ship-Token: $RW_TOKEN" || fail "rework: the commit of U1 was refused"
+printf 'short\n' >"$WORK/rw-short.md"
+expect REFUSED 1 -- "$PY" "$GUARD" checkpoint --run-id rw-run --area Setup --report "$WORK/rw-short.md"
+expect CHECKPOINT 0 -- "$PY" "$GUARD" checkpoint --run-id rw-run --area Setup --report "$WORK/rw-report.md"
+[ -f "$SHIP_LOOP_RUNS_ROOT/rw-run/areas/Setup.md" ] || fail "rework: the report is kept in areas/"
+expect PREPARED 0 -- "$PY" "$GUARD" packet --run-id rw-run --unit U2
+printf 'QUALITY_HARD_GATE=off\nCHECKPOINT=user\n' >"$RW/.plan-guard.conf"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id rw-user --plan "$RW/plan.md" --repo "$RW"
+expect CHECKPOINT_NEEDED 1 -- "$PY" "$GUARD" packet --run-id rw-user --unit U2
+printf 'QUALITY_HARD_GATE=off\nCHECKPOINT=none\n' >"$RW/.plan-guard.conf"
+expect PREPARED 0 -- "$PY" "$GUARD" packet --run-id rw-user --unit U2
+unset NO_REWORK_PREP NO_AUTO_ROUND
+expect RELEASED 0 -- "$PY" "$GUARD" release --all --repo "$RW"
+
+# Teams-tier (Pi-only) sections and the Teams-based quality tests were removed for the
+# Claude Code install; quality rounds are covered in ../tests/test_plan_guard_quality.py.
 
 if [ "$FAILS" -gt 0 ]; then printf "SELFTEST FAIL: %s failure(s)\n" "$FAILS" >&2; exit 1; fi
 echo "SELFTEST PASS"

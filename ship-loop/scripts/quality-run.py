@@ -1,13 +1,26 @@
 #!/usr/bin/env python3
 """quality-run: run the quality tools on one unit's changed code and print
-normalized JSON. The runner applies no thresholds; plan-guard does.
+normalized JSON. The runner applies no thresholds; plan-guard does (KTD2).
 
     quality-run.py mutation --repo <worktree> --unit <U> --plan <plan.md> [options]
     quality-run.py dry      --repo <worktree> --unit <U> --plan <plan.md> [--threshold F] [options]
     quality-run.py crap     --repo <worktree> --unit <U> --plan <plan.md> [options]
     quality-run.py removal  --repo <worktree> --unit <U> --plan <plan.md>
                             --baseline <mutation leg> --candidate <test id> [...]
+    quality-run.py acceptance --repo <worktree> --unit <U> --plan <plan.md>
     quality-run.py commands --repo <worktree> --plan <plan.md> [--sample FILE ...]
+
+Acceptance. Runs the shell command of the repo's .plan-guard.conf key ACCEPTANCE_COMMAND with {unit}
+replaced by the unit id, in the repo, for at most ACCEPTANCE_TIMEOUT_SECONDS (default 1800). The
+command is the project's own: it runs the unit's real entry points on realistic data and checks the
+project's budgets. The leg is `pass` on exit 0, `fail` on any other exit or on a timeout, and `skipped`
+when the key is not set; its data holds the command, the exit code, the seconds and the last 80 lines of
+stdout and stderr.
+
+Generated files. GENERATED_PATHS in .plan-guard.conf (comma-separated globs, fnmatch rules: "*" crosses "/";
+AUTO_ALLOW_GENERATED is used when it is unset) names files the mutation, dry and crap legs leave out: they
+are not selected, so a language whose only changed files are generated is not "missing coverage tooling".
+When only generated files changed, a leg is skipped and its reason says so.
 
 Output follows plan-guard.py: the status WORD on line 1 (RAN, PARTIAL, SKIPPED,
 ERROR), one line of JSON on line 2. For RAN, PARTIAL and SKIPPED the JSON is a
@@ -90,6 +103,8 @@ Python 3.9, standard library only.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fnmatch
 import hashlib
 import importlib.util
 import inspect
@@ -108,7 +123,7 @@ import uuid
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-TOOLS_SUFFIX = ".ship-loop-tools"
+TOOLS_SUFFIX = ".wonderful-ce-tools"
 ARTIFACT_NAMES = (".metrics", "target", "coverage", ".coverage", "__pycache__", ".pytest_cache", ".stryker-tmp")
 STRYKER_SETUP = re.compile(r"^stryker-setup-\d+\.js$")  # written into the tree by Stryker's vitest runner, removed only when it ends well
 NEVER_WALK = {".git", "node_modules", ".venv", "venv"}
@@ -145,6 +160,45 @@ def leg(status: str, reason, data=None, **extra) -> dict:
         out["data"] = data
     out.update(extra)
     return out
+
+
+ACCEPTANCE_COMMAND_KEY = "ACCEPTANCE_COMMAND"
+ACCEPTANCE_TIMEOUT_KEY, DEFAULT_ACCEPTANCE_TIMEOUT = "ACCEPTANCE_TIMEOUT_SECONDS", 1800
+ACCEPTANCE_TAIL_LINES = 80
+
+
+def acceptance(args) -> int:
+    """The project's acceptance command, run once for the unit; no thresholds, the judge is plan-guard."""
+    pg = load_plan_guard()
+    repo = Path(args.repo).resolve()
+    if not repo.is_dir():
+        raise Stop("ERROR", "--repo %s is not a directory" % args.repo)
+    template = (pg.read_repo_config(repo).get(ACCEPTANCE_COMMAND_KEY) or "").strip()
+    if not template:
+        return emit("SKIPPED", leg("skipped", "%s is not set" % ACCEPTANCE_COMMAND_KEY, kind="acceptance"))
+    timeout = pg.positive_int_conf(repo, ACCEPTANCE_TIMEOUT_KEY, DEFAULT_ACCEPTANCE_TIMEOUT)[0]
+    command = template.replace("{unit}", args.unit)
+    started = time.monotonic()
+    proc = subprocess.Popen(
+        ["bash", "-c", command], cwd=str(repo), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        stdin=subprocess.DEVNULL, start_new_session=True, text=True, errors="replace",
+    )
+    timed_out = False
+    try:
+        output, _ = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        with contextlib.suppress(OSError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        output, _ = proc.communicate()
+    seconds = round(time.monotonic() - started, 1)
+    tail = "\n".join((output or "").splitlines()[-ACCEPTANCE_TAIL_LINES:])
+    data = {"command": command, "exit_code": None if timed_out else proc.returncode, "seconds": seconds,
+            "output_tail": tail}
+    if timed_out:
+        return emit("RAN", leg("fail", "timed out after %d s" % timeout, data, kind="acceptance"))
+    status = "pass" if proc.returncode == 0 else "fail"
+    return emit("RAN", leg(status, None if status == "pass" else "exit %d" % proc.returncode, data, kind="acceptance"))
 
 
 def tools_dir(explicit) -> Path:
@@ -252,12 +306,38 @@ def query_tool(tools: Path, repo: Path, paths: list) -> dict:
     return json.loads(proc.stdout)
 
 
-def declared_changes(pg, repo: Path, args) -> list:
+def generated_globs(pg, repo: Path) -> list:
+    """GENERATED_PATHS (else AUTO_ALLOW_GENERATED) from .plan-guard.conf: comma-separated globs.
+
+    Generated files are not the unit's own code: no leg mutates, measures or compares them.
+    """
+    conf = pg.read_repo_config(repo)
+    raw = conf.get("GENERATED_PATHS") or conf.get("AUTO_ALLOW_GENERATED") or ""
+    return [g.strip() for g in raw.split(",") if g.strip()]
+
+
+def is_generated(path: str, globs: list) -> bool:
+    # fnmatch's "*" crosses "/", as in plan-guard; a glob that ends in "/" is a directory
+    return any(fnmatch.fnmatch(path, g) or fnmatch.fnmatch(path, g.rstrip("/") + "/*") for g in globs)
+
+
+def declared_changes(pg, repo: Path, args, keep_generated: bool = False) -> list:
     parsed = pg.parse_plan(Path(args.plan).read_text(encoding="utf-8"))
     unit = parsed["units"].get(args.unit)
     if unit is None:
         raise Stop("ERROR", "%s is not a unit in %s" % (args.unit, args.plan))
-    return [p for p in changed_paths(repo, base_ref(repo, args)) if pg._covered_by_declared(p, unit["files"])]
+    paths = [p for p in changed_paths(repo, base_ref(repo, args)) if pg._covered_by_declared(p, unit["files"])]
+    if keep_generated:
+        return paths
+    globs = generated_globs(pg, repo)
+    return [p for p in paths if not is_generated(p, globs)]
+
+
+def nothing_to_measure(pg, repo: Path, args) -> str:
+    """Why a leg has no candidates: only generated files changed, or no source file did."""
+    if declared_changes(pg, repo, args, keep_generated=True):
+        return "only generated files changed (GENERATED_PATHS in .plan-guard.conf): nothing hand-written to measure"
+    return "no changed source files in the declared set"
 
 
 def tool_path(repo: Path):
@@ -276,7 +356,7 @@ def _check(command: list, cwd: str, env: dict) -> bool:
 
 
 def coverage_problems(repo: Path, packages: list, env: dict) -> list:
-    """For every package the pinned tool would cover, name the tooling it
+    """KTD5: for every package the pinned tool would cover, name the tooling it
     would otherwise install or fetch. Installs nothing."""
     problems, path = [], env["PATH"]
 
@@ -1172,7 +1252,8 @@ def run_adapter_mutation(adapter, repo: Path, env: dict, files: list, changed: d
         except (KeyError, TypeError, ValueError, OSError) as exc:
             if code is None:
                 return {"killed": 0, "survived": [], "uncovered": []}, code, lines
-            raise Stop("ERROR", "%s's report could not be read: %s: %s" % (adapter.NAME, type(exc).__name__, exc))
+            said = " | ".join(l.strip() for l in lines if l.strip())[-1500:]  # the tool's own words: without them the cause is lost with its folder
+            raise Stop("ERROR", "%s's report could not be read: %s: %s; exit %s; its last output: %s" % (adapter.NAME, type(exc).__name__, exc, code, said))
     return report, code, lines
 
 
@@ -1199,11 +1280,11 @@ def mutation(args) -> int:
         return finish("skipped", "rigor is trivial: mutation is skipped")
     candidates = declared_changes(pg, repo, args)
     if not candidates:
-        return finish("skipped", "no changed source files in the declared set", files=[])
+        return finish("skipped", nothing_to_measure(pg, repo, args), files=[])
     tools = tools_dir(args.tools_dir)
     mutator = tools / "venv" / "bin" / "mutator"
     if not (os.access(str(mutator), os.X_OK) and os.access(str(tools / "venv" / "bin" / "python"), os.X_OK)):
-        return finish("skipped", "mutator is not installed at %s; install the quality tools with ship-loop/tools/scripts/tools-sync.sh" % mutator, files=[])
+        return finish("skipped", "mutator is not installed at %s; run make tools-sync" % mutator, files=[])
     registry = query_tool(tools, repo, candidates)
     adapters = adapters_in_order(mutation_adapters(), adapters_first(conf))
     firsts = [a for a in adapters if a.NAME in adapters_first(conf)]
@@ -1388,9 +1469,10 @@ def mutation(args) -> int:
     if unchanged:
         extra["unchanged"] = unchanged
     diagnostics = {"uncovered": uncovered, "unreached": unreached, "overrun_seconds": overrun, **adapter_totals}
-    if killed + len(survived) == 0 and uncovered:
+    # a budget spent before any site is measured is a partial run, never a skip: a skip would read as nothing to test
+    if killed + len(survived) == 0 and uncovered and not exhausted:
         return finish("skipped", "no coverage data: every mutation site is uncovered", diagnostics=diagnostics, **extra)
-    if killed + len(survived) + len(uncovered) == 0:
+    if killed + len(survived) + len(uncovered) == 0 and not exhausted:
         return finish("skipped", "no mutation sites were reached", diagnostics=diagnostics, **extra)
     data = {"killed": killed, "survived": survived, "uncovered": uncovered, "unreached": unreached, "overrun_seconds": overrun, **adapter_totals}
     if exhausted:
@@ -1531,7 +1613,7 @@ def removal(args) -> int:
     tools = tools_dir(args.tools_dir)
     mutator = tools / "venv" / "bin" / "mutator"
     if not (os.access(str(mutator), os.X_OK) and os.access(str(tools / "venv" / "bin" / "python"), os.X_OK)):
-        return cannot("mutator is not installed at %s; install the quality tools with ship-loop/tools/scripts/tools-sync.sh" % mutator)
+        return cannot("mutator is not installed at %s; run make tools-sync" % mutator)
     registry = query_tool(tools, repo, files)
     unsupported = ["%s package %s" % (e["language"], os.path.relpath(e["dir"], str(repo)) or ".")
                    for e in registry["packages"] if not (e["language"] == "python" and e.get("pytest"))]
@@ -1872,7 +1954,7 @@ def dry(args) -> int:
     base = base_ref(repo, args)
     candidates = declared_changes(pg, repo, args)
     if not candidates:
-        return finish("skipped", "no changed source files in the declared set", files=[])
+        return finish("skipped", nothing_to_measure(pg, repo, args), files=[])
     tools = tools_dir(args.tools_dir)
     dryer = tools / "venv" / "bin" / "dryer"
     problems = []
@@ -1880,7 +1962,7 @@ def dry(args) -> int:
         registry = query_dryer(tools, repo, candidates)
     else:
         registry = {"files": [{"path": p, "language": None, "test": False} for p in candidates]}
-        problems.append("dryer is not installed at %s; install the quality tools with ship-loop/tools/scripts/tools-sync.sh" % dryer)
+        problems.append("dryer is not installed at %s; run make tools-sync" % dryer)
     read = [f for f in registry["files"] if f["language"]]
     unsupported = [f["path"] for f in registry["files"] if not f["language"]]
     assigned = []
@@ -2094,11 +2176,11 @@ def crap(args) -> int:
     base = base_ref(repo, args)
     candidates = declared_changes(pg, repo, args)
     if not candidates:
-        return finish("skipped", "no changed source files in the declared set", files=[])
+        return finish("skipped", nothing_to_measure(pg, repo, args), files=[])
     tools = tools_dir(args.tools_dir)
     crapper = tools / "venv" / "bin" / "crapper"
     if not (os.access(str(crapper), os.X_OK) and os.access(str(tools / "venv" / "bin" / "python"), os.X_OK)):
-        return finish("skipped", "crapper is not installed at %s; install the quality tools with ship-loop/tools/scripts/tools-sync.sh" % crapper, files=[])
+        return finish("skipped", "crapper is not installed at %s; run make tools-sync" % crapper, files=[])
     registry = query_tool(tools, repo, candidates)
     source = [f["path"] for f in registry["files"] if f["language"] and not f["test"]]
     unsupported = [f["path"] for f in registry["files"] if not f["language"]]
@@ -2238,6 +2320,15 @@ def main(argv=None) -> int:
     c.add_argument("--run-head", help="diff against its merge-base with HEAD")
     c.add_argument("--related-tests-command", help="as for mutation, for the coverage command's tests")
     cache_flags(c)
+    a = sub.add_parser("acceptance", help="run the project's ACCEPTANCE_COMMAND for the unit (its real entry points on realistic data)")
+    a.add_argument("--repo", required=True, help="the unit's worktree")
+    a.add_argument("--unit", required=True)
+    a.add_argument("--plan", required=True)
+    a.add_argument("--tools-dir")
+    a.add_argument("--base", help="accepted for symmetry with the other legs")
+    a.add_argument("--run-head", help="accepted for symmetry with the other legs")
+    a.add_argument("--rigor", choices=("critical", "normal", "trivial"), help="accepted for symmetry; plan-guard judges with the recorded rigor")
+    cache_flags(a)
     m = sub.add_parser("commands", help="print the test and coverage commands the mutation and crap legs would run, and where they come from")
     m.add_argument("--repo", required=True, help="the unit's worktree")
     m.add_argument("--plan", required=True)
@@ -2249,7 +2340,7 @@ def main(argv=None) -> int:
     m.add_argument("--run-head", help="diff against its merge-base with HEAD")
     args = parser.parse_args(argv)
     try:
-        return {"mutation": mutation, "removal": removal, "dry": dry, "crap": crap, "commands": commands}[args.mode](args)
+        return {"mutation": mutation, "removal": removal, "dry": dry, "crap": crap, "commands": commands, "acceptance": acceptance}[args.mode](args)
     except Stop as stop:
         return emit(stop.word, {"error": stop.message}, 1)
     except Exception as exc:  # pg.Operational and unexpected failures read the same to the caller

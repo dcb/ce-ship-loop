@@ -1,7 +1,7 @@
 ---
 name: ship-models
 description: |-
-  Show, set, or reset Claude Code model routing for ship-loop / ship-unit. Use when the
+  Show, set, or reset ship-loop / ship-unit model routing. Use when the
   operator asks which model a role uses, wants to change orchestrator /
   builder / reviewer / alternate-reviewer / scout / exceptional mapping, or wants to reset routing to compiled-in
   defaults. Not for ordinary spawn — drivers call the bundled script's
@@ -9,8 +9,6 @@ description: |-
 ---
 
 # /ship-models — role-to-model routing
-
-This configuration controls Claude Code only. Native Codex workers inherit the driver’s model and effort. For Codex or Antigravity model questions, report the current harness behavior and use its supported model selection tools when requested.
 
 You talk to the operator. The bundled script is the only writer and the only
 validator. Do not reimplement catalog, floors, or defaults in this file.
@@ -38,14 +36,25 @@ Every refusal names `/ship-models` as recovery — surface that.
 | set / pin / use X then Y for role Z | `set --harness claude --role <r> --model <id>` (repeat `--model` in escalation order) |
 | reset this role / this harness / everything | `reset` for the whole mapping, or `reset --harness claude` with optional `--role` |
 | what would spawn use | `resolve --harness claude --role <r>` (optional `--step N`, default 1) |
+| what would spawn use in T3 | `resolve --harness claude --role <r> --t3`: for `alternate-reviewer` and `exceptional` the answer adds `provider_rule: other-than-author` and the resolver to run (`ship-loop/scripts/t3-review-target.py`); the alias is the fallback when T3 has no second provider |
+| set a role on a T3 provider | `set --harness t3 --role reviewer --model antigravity:neon@high` (entry is `<driver>:<alias>[@<effort>]`; drivers `claudeAgent`, `codex`, `antigravity`; effort `low` to `max`) |
+| resolve a T3 role to a delegate target | `resolve --harness t3 --role <r> --roster <saved orchestrator_capabilities JSON>`: returns `target` (`providerInstanceId`, `model`, `options`) for `delegate_task` |
+| which family is this model | `family --model <slug>` |
 
-Harness is always `claude` (it is also the default when `--harness` is left out). Role is `orchestrator`, `builder`,
+Harness is `claude` in Claude Code and `t3` when the run delegates through T3 Code (`openai` and `pi` are the other hosts). Role is `orchestrator`, `builder`,
 `reviewer`, `alternate-reviewer`, `scout`, or `exceptional`. A cell is an ordered
 list. Step 1 is the everyday model; the next `--step` is the escalation. Past the
 end, stop — do not substitute another role. `exceptional` is its own list, not a
 rung that redirects other roles.
 
-Pass the returned `model` as the `Agent` tool's `model` parameter. It is an alias, and Claude Code resolves it to that family's newest model.
+In T3 the provider is a second dimension for `exceptional` (the takeover after three review rounds) and
+`alternate-reviewer`: a provider other than the author's, chosen from the live T3 catalog by
+`t3-review-target.py`. A harness with one provider (plain Claude Code, native Codex) keeps its per-harness
+default and the accounting says the takeover was same-provider.
+
+A `t3` cell holds aliases and an optional effort, never model ids: the live catalog supplies the id at resolve time. With no catalog file, or an alias the catalog does not list (`NO_MATCH` names the `search` call to re-run), resolve refuses; an effort the model's options do not accept refuses too.
+
+Pass the returned `model` as the `Agent` tool's `model` parameter. For `t3`, pass the returned `target` to `delegate_task`. It is an alias, and Claude Code resolves it to that family's newest model.
 
 Current values live in `show` / `resolve`, not in this skill. Do not paste a
 model table here.

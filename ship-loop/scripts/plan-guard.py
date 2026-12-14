@@ -34,8 +34,9 @@ import signal
 import subprocess
 import sys
 import time
-from datetime import datetime, timezone
+import uuid
 from collections import Counter
+from datetime import datetime, timezone
 from pathlib import Path
 
 ZERO_HASH = "0" * 64
@@ -45,6 +46,7 @@ FIELD_RE = re.compile(r"^\*\*([A-Za-z][A-Za-z /-]*?)\s*:?\*\*\s*:?\s*(.*)$")
 H2_RE = re.compile(r"^##\s+(?!#)(.*?)\s*$")
 H3_RE = re.compile(r"^###\s+")
 TRAILER_UNIT_RE = re.compile(r"^Plan-Unit:[ \t]*(U\d+)[ \t]*$", re.M)
+TRAILER_CANDIDATE_RE = re.compile(r"^Ship-Candidate:[ \t]*(U\d+)[ \t]*$", re.M)
 TRAILER_TOKEN_RE = re.compile(r"^Ship-Token:[ \t]*([0-9a-f]{32})[ \t]*$", re.M)
 # A driver fix that spans units commits under its recorded fix id instead of a
 # unit id (see cmd_fix_commit).
@@ -69,10 +71,10 @@ CONFIG_LINE_RE = re.compile(r"^([A-Z][A-Z0-9_]*)=(.*)$")
 ATTEMPT_CAP_KEY = "MAX_DRIFT_ATTEMPTS"
 DEFAULT_ATTEMPT_CAP = 2
 # Review rounds a unit gets while blocking findings keep arriving, before the
-# loop stops patching and routes to a design review (see cmd_findings): one
-# full review and three change reviews.
+# loop stops patching and routes to a takeover by a different provider (see
+# cmd_findings): a full review and two reviews of changes.
 ROUND_CAP_KEY = "MAX_REVIEW_ROUNDS"
-DEFAULT_ROUND_CAP = 4
+DEFAULT_ROUND_CAP = 3
 # Minutes an open unit at the top of `status --order` may go without a
 # recorded event before it is named in the alerts.
 IDLE_ALERT_KEY, DEFAULT_IDLE_ALERT_MINUTES = "IDLE_ALERT_MINUTES", 20
@@ -134,6 +136,12 @@ DRIVER_WORDS = (
 AUTO_ALLOW_GENERATED_KEY = "AUTO_ALLOW_GENERATED"
 
 SEVERITIES = ("critical", "high", "medium", "low")
+# Reviewer keys: `spawn` mints one per review/verify agent; the agent submits its
+# own findings and verdict with it, and the driver never writes them.
+SUBMISSION_KINDS = ("findings", "verdict")
+SUBMISSIONS_DIR = "submissions"
+# The shortest note `read` accepts: the driver says what it checked in the diff.
+READ_NOTE_MIN_CHARS = 120
 FINDING_ORIGINS = ("fix", "pre-existing", "unknown")
 # A new file matching one of these, beside declared code, is not a scope
 # expansion. Editing an EXISTING test is, because weakening a test to get green
@@ -150,19 +158,41 @@ TEST_FILE_PATTERNS = (
 )
 TEST_DIR_SEGMENTS = ("testdata", "fixtures", "__fixtures__", "__snapshots__")
 
-# How many units a shared-checkout `packet --wave` may hold in flight at once.
+# Teams-tier caps, read from the same tracked config as the caps above.
 PARALLEL_KEY, DEFAULT_PARALLEL = "MAX_PARALLEL_UNITS", 2
+RECOVERIES_KEY, DEFAULT_RECOVERIES = "MAX_RECOVERIES", 2
+STALL_KEY, DEFAULT_STALL_SECONDS = "STALL_SECONDS", 1800
+REVIEW_STALL_KEY, DEFAULT_REVIEW_STALL_SECONDS = "REVIEW_STALL_SECONDS", 600
+INTEGRATION_KEY, DEFAULT_INTEGRATION_ROUNDS = "MAX_INTEGRATION_ROUNDS", 3
+BUILDER_UNITS_KEY, DEFAULT_BUILDER_MAX_UNITS = "BUILDER_MAX_UNITS", 3
 
-# Quality-gauntlet bars. Percentages are whole numbers, DRY_THRESHOLD is
+# Quality-gauntlet bars (KTD8). Percentages are whole numbers, DRY_THRESHOLD is
 # a fraction, QUALITY_HARD_GATE is a switch.
 KILL_THRESHOLD_KEY, DEFAULT_KILL_THRESHOLD = "MUTATION_KILL_THRESHOLD", 90
 MUTATION_BUDGET_KEY, DEFAULT_MUTATION_BUDGET = "MUTATION_TIME_BUDGET_SECONDS", 600
 QUALITY_ROUNDS_KEY, DEFAULT_QUALITY_ROUNDS = "MAX_QUALITY_ROUNDS", 3
 CRAP_KEY, DEFAULT_CRAP_THRESHOLD = "CRAP_THRESHOLD", 30
 CRAP_FIX_KEY, DEFAULT_CRAP_FIX_COMPLEXITY = "CRAP_TEST_FIX_MAX_COMPLEXITY", 6
-HARD_GATE_KEY, DEFAULT_HARD_GATE = "QUALITY_HARD_GATE", False
+HARD_GATE_KEY, DEFAULT_HARD_GATE = "QUALITY_HARD_GATE", True
 DRY_KEY, DEFAULT_DRY_THRESHOLD = "DRY_THRESHOLD", 0.82
 RIGOR_LEVELS = ("critical", "normal", "trivial")
+# Acceptance leg: a project command that runs the unit's real entry points on
+# realistic data and checks the project's budgets.
+ACCEPTANCE_COMMAND_KEY = "ACCEPTANCE_COMMAND"
+ACCEPTANCE_GAP_KEY = "ACCEPTANCE_GAP_REASON"
+ACCEPTANCE_NOT_SET = "ACCEPTANCE_COMMAND is not set"
+# Areas (C5/C6): each area is finished and tested end to end before the next one
+# starts. AREA_MAX_UNITS keeps an area small enough for that.
+DEFAULT_AREA = "all"
+AREA_MAX_KEY, DEFAULT_AREA_MAX_UNITS = "AREA_MAX_UNITS", 12
+CHECKPOINT_KEY, DEFAULT_CHECKPOINT = "CHECKPOINT", "area"
+CHECKPOINT_MODES = ("area", "user", "none")
+CHECKPOINT_REPORT_MIN_CHARS = 200
+AREA_REPORTS_DIR = "areas"
+IMPLEMENTATION_UNITS_HEADING = "implementation units"
+PLAN_CHECK_HEADINGS = ("Request", "Size", "Design risks", "Cuts proposed")
+PLAN_CHECK_FILE = "plan-check.md"
+MARKDOWN_HEADING_RE = re.compile(r"^#{1,6}\s")
 BOOLEAN_SPELLINGS = {"on": True, "true": True, "yes": True, "1": True,
                      "off": False, "false": False, "no": False, "0": False}
 
@@ -175,58 +205,100 @@ LOCK_POLL_SECONDS = 0.05
 # itself once it knows which run it resolved.
 UNLOCKED_COMMANDS = ("check-citations", "check-workflow", "hook-check")
 
-# One unit's life, and nothing else is a legal move. `packet` briefs a unit
-# (building); a clean verdict or an override walks it through review to
-# certified; its commit on HEAD makes it integrated. A relock that moves the
-# unit's spec, or release-flight, resets it to pending.
+# One unit's life. The edges are the unit stage machine in the plan's
+# High-Level Technical Design, and nothing else is a legal move.
 STAGES = (
     "pending",
     "building",
     "candidate",
     "reviewing",
+    "fixing",
     "certified",
     "integrating",
     "integrated",
+    "recovering",
+    "blocked",
+    "escalated",
 )
 TRANSITIONS = {
-    "pending": ("building",),
-    "building": ("candidate",),
-    "candidate": ("reviewing",),
-    "reviewing": ("certified",),
-    "certified": ("integrating",),
-    "integrating": ("integrated",),
+    "pending": ("building", "blocked"),
+    "building": ("candidate", "blocked", "recovering"),
+    "candidate": ("fixing", "reviewing"),
+    "reviewing": ("fixing", "certified", "recovering"),
+    "fixing": ("candidate", "recovering", "escalated"),
+    "certified": ("integrating", "recovering"),
+    "integrating": ("integrating", "fixing", "candidate", "integrated", "recovering"),
+    "recovering": ("building", "fixing", "reviewing", "certified", "escalated"),
+    "escalated": ("blocked",),
+    "blocked": ("pending",),
     "integrated": (),
 }
-# A unit holds the checkout in these stages. The run stops counting it once it
-# has a commit token.
+# A unit holds the checkout, a worktree, or an owner in these stages. The run
+# stops counting it once it has a commit token.
 IN_FLIGHT_STAGES = (
     "building",
     "candidate",
     "reviewing",
+    "fixing",
     "certified",
     "integrating",
+    "recovering",
 )
 TERMINAL_STAGES = ("pending", "integrated")
-# The path a unit walks to `certified`: it is briefed, reviewed in the same
-# checkout, and a clean verdict or an override closes the round.
-CERTIFY_PATH = {
+# The path a unit without an assignment walks to `certified`: it is briefed,
+# reviewed in the same checkout, and a clean verdict closes the round.
+LEGACY_CERTIFY_PATH = {
     "pending": ("building", "candidate", "reviewing", "certified"),
     "building": ("candidate", "reviewing", "certified"),
     "candidate": ("reviewing", "certified"),
     "reviewing": ("certified",),
+    "fixing": ("candidate", "reviewing", "certified"),
+    "recovering": ("certified",),
 }
 UNIT_STATE_DEFAULTS = (
     ("stage", "pending"),
+    ("assignment_id", None),
+    ("builder_sid", None),
+    ("reviewer_sid", None),
+    ("branch", None),
+    ("worktree", None),
+    ("base_sha", None),
+    ("candidate_sha", None),
     ("reviewed_shas", list),
+    ("integration", None),
     ("last_event_ts", None),
+    ("assignment_role", None),
+    ("assignment_kind", None),
+    ("assignment_open", False),
+    ("assignment_ts", None),
+    ("report_path", None),
+    ("ingested_seq", 0),
+    ("recoveries", 0),
+    ("pending_fix_reason", None),
+    ("fix_context", None),
+    ("escalation_reason", None),
+    ("last_reported_sha", None),
+    ("last_review", None),
+    ("quality_path", None),
     ("quality_rounds", list),
     ("rigor", None),
+    ("settled_sids", list),
+    ("retired_sids", list),
 )
-# What `status` shows of a unit that is neither pending nor integrated.
-STAGE_VIEW_KEYS = (
+OWNER_VIEW_KEYS = (
     "stage",
+    "assignment_id",
+    "builder_sid",
+    "reviewer_sid",
+    "branch",
+    "worktree",
+    "base_sha",
+    "candidate_sha",
     "reviewed_shas",
     "last_event_ts",
+    "assignment_kind",
+    "assignment_open",
+    "recoveries",
 )
 
 SKILL_DIR = Path(__file__).resolve().parent.parent
@@ -471,9 +543,9 @@ def current_head(repo: Path):
     return proc.stdout.strip() if proc.returncode == 0 else None
 
 
-def commit_records(repo: Path, base):
-    """[{sha, subject, body, unit}] for commits after base on HEAD (or all of history)."""
-    rng = ("%s..HEAD" % base) if base else "HEAD"
+def commit_records(repo: Path, base, ref: str = "HEAD"):
+    """[{sha, subject, body, unit}] for commits after base (or all of history)."""
+    rng = ("%s..%s" % (base, ref)) if base else ref
     proc = subprocess.run(
         ["git", "-C", str(repo), "log", "--reverse", "--format=%H%x1f%s%x1f%B%x1e", rng],
         capture_output=True,
@@ -776,6 +848,14 @@ def parse_plan(text: str):
         if m:
             heads3.append((m.group(1), m.group(2), idx))
 
+    # The area headings: every level-2 heading after "## Implementation Units".
+    area_heads, in_units = [], False
+    for name, idx in heads2:
+        if name.strip().lower() == IMPLEMENTATION_UNITS_HEADING:
+            in_units = True
+        elif in_units:
+            area_heads.append((idx, name.strip()))
+
     units, duplicates = {}, []
     for order, (uid, title, start) in enumerate(heads3):
         end = len(lines)
@@ -788,9 +868,14 @@ def parse_plan(text: str):
                 duplicates.append(uid)
             continue
         fields = parse_fields(lines[start + 1 : end])
+        declared_area = next(
+            (ln.strip().strip("`").strip() for ln in (fields.get("Area") or "").splitlines() if ln.strip()), ""
+        )
+        heading_area = next((name for idx, name in reversed(area_heads) if idx < start), "")
         units[uid] = {
             "unit": uid,
             "title": title,
+            "area": declared_area or heading_area or DEFAULT_AREA,
             "order": order,
             "body": "\n".join(lines[start:end]).rstrip(),
             "dependencies": extract_unit_refs(fields.get("Dependencies", "")),
@@ -1335,6 +1420,7 @@ def unit_record(info):
     """
     return {
         "title": info["title"],
+        "area": info.get("area") or DEFAULT_AREA,
         "order": info["order"],
         "dependencies": info["dependencies"],
         "files": info["files"],
@@ -1379,7 +1465,9 @@ def _entry_worktree(repo: Path, rel: str):
 
     Mode as well as content, because blob ids are content-only: flipping a
     file to executable with identical bytes is a change the reviewer never saw
-    and it was passing unnoticed.
+    and it was passing unnoticed. This plan cares particularly -- its
+    Verification Contract requires upstream's executable scripts to survive
+    the install.
 
     Blob ids rather than raw bytes because git applies clean filters when it
     stores a file: under `* text=auto` the worktree holds CRLF while the blob
@@ -1478,9 +1566,127 @@ def snapshot_content_baseline(man, state, unit: str) -> None:
     state["content_baseline"] = baseline if any(baseline.values()) else None
 
 
+ARTIFACT_ROOTS = (".metrics", "target", "coverage", ".coverage")
+
+
+def worktrees_dir(repo: Path, run_id: str) -> Path:
+    return Path(str(repo) + ".ship-worktrees") / run_id
+
+
+def run_pointer_repos(man) -> list:
+    """Every checkout the run registers an active-run pointer for.
+
+    A legacy run registers the main checkout. A Teams run registers the
+    controller's head worktree and each unit worktree instead, so the operator's
+    own checkout is never gated by it.
+    """
+    out = [Path(man["head_worktree"]) if man.get("teams") else Path(man["repo"])]
+    for state in (man.get("unit_state") or {}).values():
+        if state.get("worktree"):
+            out.append(Path(state["worktree"]))
+    seen, unique = set(), []
+    for path in out:
+        if str(path) not in seen:
+            seen.add(str(path))
+            unique.append(path)
+    return unique
+
+
+def unit_for_worktree(man, checkout: Path):
+    """The unit whose registered worktree is this checkout, or None."""
+    for uid, state in (man.get("unit_state") or {}).items():
+        wt = state.get("worktree")
+        if wt and Path(wt).resolve() == checkout.resolve():
+            return uid
+    return None
+
+
+def _git_discovered(repo: Path, *args: str) -> str:
+    """git run by directory discovery only. Inside a hook git exports GIT_DIR and
+    friends, which would make every other repository answer as the committing one."""
+    env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR")}
+    proc = subprocess.run(["git", "-C", str(repo)] + list(args), capture_output=True, text=True, env=env)
+    return proc.stdout if proc.returncode == 0 else ""
+
+
+def git_common_dir(repo: Path):
+    out = _git_discovered(repo, "rev-parse", "--git-common-dir").strip()
+    if not out:
+        return None
+    path = Path(out)
+    return (path if path.is_absolute() else Path(repo) / path).resolve()
+
+
+def _blob_entries(output: str, staged: bool) -> dict:
+    entries = {}
+    for item in output.split("\0"):
+        if not item or "\t" not in item:
+            continue
+        meta, path = item.split("\t", 1)
+        fields = meta.split()
+        if staged:
+            if len(fields) == 3 and fields[2] == "0":
+                entries[path] = "%s:%s" % (fields[0], fields[1])
+        elif len(fields) == 3 and fields[1] == "blob":
+            entries[path] = "%s:%s" % (fields[0], fields[2])
+    return entries
+
+
+def blob_set_at(repo: Path, sha: str, declared) -> dict:
+    """{path: "<mode>:<blob id>"} for every file the declared paths cover at sha.
+
+    A declared directory covers every file under it. Read from git's object
+    store, never from a working tree.
+    """
+    entries = {}
+    for rel in sorted(set(declared)):
+        out = git(repo, "ls-tree", "-r", "-z", sha, "--", rel, check=False)
+        entries.update(_blob_entries(out, staged=False))
+    return entries
+
+
+def staged_blob_set(repo: Path, declared) -> dict:
+    """The same mapping, read from the index of this checkout."""
+    entries = {}
+    for rel in sorted(set(declared)):
+        out = git(repo, "ls-files", "-s", "-z", "--", rel, check=False)
+        entries.update(_blob_entries(out, staged=True))
+    return entries
+
+
 def unit_declared(man, unit: str) -> list:
     state = (man.get("unit_state") or {}).get(unit, {})
     return list(state.get("files_declared") or man.get("units", {}).get(unit, {}).get("files", []))
+
+
+def certified_blobs_hold(man, unit: str, sha: str) -> bool:
+    """True when the declared files at sha carry exactly the certified blob set.
+
+    A conflict-free rebase over other files keeps it true; any edit to a
+    declared file makes it false (KTD20). A unit with no certified set holds
+    nothing.
+    """
+    state = (man.get("unit_state") or {}).get(unit) or {}
+    certified = state.get("certified_blobs")
+    if certified is None:
+        return False
+    repo = Path(state["worktree"]) if state.get("worktree") and Path(state["worktree"]).is_dir() else Path(man["repo"])
+    return blob_set_at(repo, sha, unit_declared(man, unit)) == certified
+
+
+def worktree_dirt(worktree: Path) -> list:
+    """Porcelain lines that make a worktree dirty: a tracked change, or an
+    untracked file that is neither git-ignored nor a tool artifact."""
+    dirty = []
+    for line in git(worktree, "status", "--porcelain", "--untracked-files=normal").splitlines():
+        if not line.strip():
+            continue
+        if line.startswith("?? "):
+            root = line[3:].strip('"').rstrip("/").split("/")[0]
+            if root in ARTIFACT_ROOTS:
+                continue
+        dirty.append(line)
+    return dirty
 
 
 def read_repo_config(repo: Path) -> dict:
@@ -1568,6 +1774,10 @@ def existed_at(repo: Path, ref, path: str) -> bool:
         text=True,
     )
     return proc.returncode == 0
+
+WORKTREE_SETUP_KEY = "WORKTREE_SETUP"
+WORKTREE_SETUP_TIMEOUT_KEY = "WORKTREE_SETUP_TIMEOUT_SECONDS"
+DEFAULT_WORKTREE_SETUP_TIMEOUT = 1800
 
 
 def boolean_conf(repo: Path, key: str, default: bool):
@@ -1690,6 +1900,42 @@ def max_parallel_units(repo: Path):
     return positive_int_conf(repo, PARALLEL_KEY, DEFAULT_PARALLEL)
 
 
+def max_recoveries(repo: Path):
+    """How many times one unit's silent or malformed owner is replaced."""
+    return positive_int_conf(repo, RECOVERIES_KEY, DEFAULT_RECOVERIES)
+
+
+def stall_seconds(repo: Path):
+    """How long a unit may show no event before it counts as silent."""
+    return positive_int_conf(repo, STALL_KEY, DEFAULT_STALL_SECONDS)
+
+
+def review_stall_seconds(repo: Path):
+    """How long a reviewer may show no event before it counts as silent."""
+    return positive_int_conf(repo, REVIEW_STALL_KEY, DEFAULT_REVIEW_STALL_SECONDS)
+
+
+def max_integration_rounds(repo: Path):
+    """How many rebase-and-verify rounds one unit gets before it escalates."""
+    return positive_int_conf(repo, INTEGRATION_KEY, DEFAULT_INTEGRATION_ROUNDS)
+
+
+def builder_max_units(repo: Path):
+    """How many units one builder session serves before it is replaced."""
+    return positive_int_conf(repo, BUILDER_UNITS_KEY, DEFAULT_BUILDER_MAX_UNITS)
+
+
+def run_limits(repo: Path) -> dict:
+    return {
+        PARALLEL_KEY: max_parallel_units(repo)[0],
+        RECOVERIES_KEY: max_recoveries(repo)[0],
+        STALL_KEY: stall_seconds(repo)[0],
+        REVIEW_STALL_KEY: review_stall_seconds(repo)[0],
+        INTEGRATION_KEY: max_integration_rounds(repo)[0],
+        BUILDER_UNITS_KEY: builder_max_units(repo)[0],
+    }
+
+
 def drift_count(man, unit: str) -> int:
     """Drift verdicts recorded against a unit, by the two records that hold them.
 
@@ -1753,8 +1999,9 @@ def record_bypass(state, reason: str, kind: str = "override") -> None:
     Reporting overrides from `token_source` made the exception erasable: a
     verdict run after the override-token commit reset that field to "verdict"
     and re-snapshotted the baseline from the already-committed worktree, so
-    the audit came back clean with the override nowhere in it. An exception has
-    to be read, not discoverable only by whoever thinks to look in the log.
+    the audit came back clean with the override nowhere in it. KTD9 wants the
+    exception read, not discoverable only by whoever thinks to look in the
+    log.
 
     `kind` separates the two exceptions the audit reports under different
     names -- a skipped conformance verdict and a skipped dependency -- so that
@@ -1811,12 +2058,13 @@ def load_manifest(run_id: str, touch: bool = True):
     migrate_manifest(man)
     if touch:
         if man.get("repo"):
-            try:
-                touch_active_run(Path(man["repo"]), run_id)
-            except (OSError, TrustFailure):
-                # A heartbeat is best-effort: never fail a command because the
-                # pointer could not be refreshed.
-                pass
+            for pointer_repo in run_pointer_repos(man):
+                try:
+                    touch_active_run(pointer_repo, run_id)
+                except (OSError, TrustFailure):
+                    # A heartbeat is best-effort: never fail a command because the
+                    # pointer could not be refreshed.
+                    pass
     return man
 
 
@@ -1883,11 +2131,12 @@ def unit_stage(state) -> str:
 
 
 def is_in_flight(state) -> bool:
-    """A briefed unit holds the checkout until it earns a commit token."""
+    """An assigned unit holds its slot until integrated; an unassigned (legacy)
+    unit is released the moment it earns a commit token."""
     state = state or {}
     if unit_stage(state) not in IN_FLIGHT_STAGES:
         return False
-    return not state.get("commit_token")
+    return bool(state.get("assignment_id")) or not state.get("commit_token")
 
 
 def transition(man, unit: str, to: str, because: str, reset: bool = False) -> str:
@@ -1895,7 +2144,7 @@ def transition(man, unit: str, to: str, because: str, reset: bool = False) -> st
 
     `reset` is for the two moves the stage machine has no edge for because
     the unit's work stops being current: a relock that expires the unit's
-    spec, and release-flight abandoning an in-flight unit. It only ever targets
+    spec, and the legacy abandon of an in-flight unit. It only ever targets
     `pending`.
     """
     if to not in STAGES:
@@ -1925,8 +2174,8 @@ def transition(man, unit: str, to: str, because: str, reset: bool = False) -> st
 
 
 def certify_stage(man, unit: str, because: str) -> None:
-    """A clean verdict or an override walks the unit to certified."""
-    path = CERTIFY_PATH.get(unit_stage(unit_state(man, unit)), ())
+    """A clean verdict or an override closes a unit that has no assignment."""
+    path = LEGACY_CERTIFY_PATH.get(unit_stage(unit_state(man, unit)), ())
     for stage in path:
         transition(man, unit, stage, because)
 
@@ -1975,13 +2224,36 @@ def verify_plan_digest(man):
     return digest
 
 
+def history_ref(man) -> str:
+    """The ref whose history carries the run's certified commits."""
+    return man["run_head_branch"] if man.get("teams") else "HEAD"
+
+
 def committed_units(man):
     repo = Path(man["repo"])
     return {
         rec["unit"]
-        for rec in commit_records(repo, man.get("base_head"))
+        for rec in commit_records(repo, man.get("base_head"), history_ref(man))
         if rec["unit"]
     }
+
+
+def scoped_units(man) -> list:
+    """Units this run executes: the --only unit alone, else the whole plan."""
+    only = man.get("only_unit")
+    return [only] if only else list(man.get("units", {}))
+
+
+SCOPED_RECOVERY = (
+    "ship %s in this run first, or record a deliberate exception: "
+    "plan-guard.py allow-dependency --run-id %s --unit %s --reason \"<why>\""
+)
+
+
+def shipped_dependencies(man) -> set:
+    """Units whose commits satisfy a dependency gate. A scoped run owns one unit,
+    so only dependencies integrated in this run count."""
+    return set() if man.get("only_unit") else committed_units(man)
 
 
 def has_clean_verdict(man, unit: str) -> bool:
@@ -2155,6 +2427,140 @@ def mint_token(run_id, unit, plan_digest, packet_digest, payload_digest) -> str:
 # ---------------------------------------------------------------- commands
 
 
+def create_run_head(man, repo: Path) -> None:
+    """Cut `ship/<run-id>/head` from the main checkout's HEAD and check it out
+    in a controller-owned worktree beside the repository (KTD22).
+
+    The main checkout's branch, index, and files are not touched: `git branch`
+    and `git worktree add <path> <branch>` only add a ref and a sibling
+    checkout.
+    """
+    head = current_head(repo)
+    if not head:
+        raise Operational("REFUSED", "%s has no commit to cut a run head from" % repo)
+    branch = "ship/%s/head" % man["run_id"]
+    if git(repo, "rev-parse", "--verify", "--quiet", "refs/heads/" + branch, check=False).strip():
+        raise Operational(
+            "REFUSED",
+            "branch %s already exists with no run manifest behind it; delete it or use "
+            "a new --run-id" % branch,
+        )
+    directory = worktrees_dir(repo, man["run_id"])
+    directory.mkdir(parents=True, exist_ok=True)
+    worktree = directory.resolve() / "head"
+    original = git(repo, "symbolic-ref", "--short", "-q", "HEAD", check=False).strip() or None
+    git(repo, "branch", branch, head)
+    git(repo, "worktree", "add", str(worktree), branch)
+    man.update(
+        {
+            "teams": True,
+            "run_head_branch": branch,
+            "head_worktree": str(worktree),
+            "original_branch": original,
+        }
+    )
+
+
+def unit_area(man, unit: str) -> str:
+    return (man.get("units", {}).get(unit) or {}).get("area") or DEFAULT_AREA
+
+
+def areas_of(man, scoped: bool = True) -> dict:
+    """{area: [unit, ...]} in the order each area first appears, units in plan order."""
+    units = man.get("units", {})
+    names = scoped_units(man) if scoped else list(units)
+    ordered = sorted((u for u in names if u in units), key=lambda u: units[u]["order"])
+    areas = {}
+    for uid in ordered:
+        areas.setdefault(unit_area(man, uid), []).append(uid)
+    return areas
+
+
+def area_max_units(repo: Path):
+    return positive_int_conf(repo, AREA_MAX_KEY, DEFAULT_AREA_MAX_UNITS)
+
+
+def assert_areas_small(parsed, repo: Path) -> None:
+    """Refuse an area with more units than can be finished and tested end to end at once."""
+    limit = area_max_units(repo)[0]
+    counts = Counter(info.get("area") or DEFAULT_AREA for info in parsed["units"].values())
+    for area, n in counts.items():
+        if n > limit:
+            raise Operational(
+                "REFUSED",
+                "area %s has %d units; split it so each area is small enough to finish and test end "
+                "to end before the next builds on it (an `**Area:**` field per unit, or `## ` headings "
+                "under Implementation Units). The limit is %d (%s in %s)"
+                % (area, n, limit, AREA_MAX_KEY, CONFIG_REL),
+                {"area": area, "units": n, "limit": limit},
+            )
+
+
+def checkpoint_mode(repo: Path) -> str:
+    raw = (read_repo_config(repo).get(CHECKPOINT_KEY) or DEFAULT_CHECKPOINT).strip().lower()
+    if raw not in CHECKPOINT_MODES:
+        raise Operational(
+            "REFUSED", "%s in %s must be one of %s, got %r"
+            % (CHECKPOINT_KEY, repo / CONFIG_REL, ", ".join(CHECKPOINT_MODES), raw),
+        )
+    return raw
+
+
+def plan_check_problems(text: str) -> list:
+    """The required level-2 headings of the plan check that are missing or empty."""
+    lines = text.splitlines()
+    bodies, current = {}, None
+    for line in lines:
+        hit = H2_RE.match(line)
+        if hit:
+            current = hit.group(1).strip().lower()
+            bodies.setdefault(current, [])
+        elif MARKDOWN_HEADING_RE.match(line):
+            current = None
+        elif current is not None:
+            bodies[current].append(line)
+    return [
+        name for name in PLAN_CHECK_HEADINGS
+        if not any(ln.strip() for ln in bodies.get(name.lower(), []))
+    ]
+
+
+def read_plan_check(args):
+    """(file bytes, approval or None) of a valid plan check, or (None, None) when it is
+    skipped on the record; a refusal when neither was given."""
+    skipped = (getattr(args, "no_plan_check", None) or "").strip()
+    if getattr(args, "no_plan_check", None) is not None and not skipped:
+        raise Operational("REFUSED", "--no-plan-check needs a reason: it is logged and shown by audit")
+    if skipped:
+        if args.plan_check or args.approval:
+            raise Operational("REFUSED", "--no-plan-check excludes --plan-check and --approval")
+        return None, None
+    recovery = (
+        "lock --run-id %s --plan %s --plan-check <file with the headings %s>"
+        % (args.run_id, args.plan, ", ".join("## " + h for h in PLAN_CHECK_HEADINGS))
+    )
+    if not args.plan_check:
+        raise Operational(
+            "REFUSED",
+            "a plan is locked with its plan check: --plan-check FILE (and --approval TEXT when the "
+            "user approved it), or --no-plan-check REASON; run: plan-guard.py " + recovery,
+        )
+    path = Path(args.plan_check)
+    if not path.is_file():
+        raise Operational("NOT_FOUND", "plan check file does not exist: %s" % path)
+    data = path.read_bytes()
+    missing = plan_check_problems(data.decode("utf-8", "replace"))
+    if missing:
+        raise Operational(
+            "REFUSED",
+            "the plan check lacks %s (each level-2 heading needs at least one line under it); "
+            "fix %s, then run: plan-guard.py %s"
+            % (", ".join("## " + m for m in missing), path, recovery),
+            {"missing": missing},
+        )
+    return data, (args.approval or "").strip() or None
+
+
 def cmd_lock(args):
     if not RUN_ID_RE.match(args.run_id):
         raise Operational("REFUSED", "invalid --run-id (allowed: A-Za-z0-9._- up to 128)")
@@ -2182,6 +2588,22 @@ def cmd_lock(args):
     for uid, info in parsed["units"].items():
         assert_declared_paths_safe(uid, info["files"])
 
+    new_run = not manifest_path(args.run_id).exists()
+    plan_check_data = approval = None
+    if new_run:
+        plan_check_data, approval = read_plan_check(args)
+        assert_areas_small(parsed, repo)
+
+    only = getattr(args, "only", None)
+    if only and not args.teams:
+        raise Operational("REFUSED", "--only needs --teams: it scopes a Teams run to one unit")
+    if only and only not in parsed["units"]:
+        raise Operational(
+            "REFUSED",
+            "--only %s is not a unit in %s; known units: %s"
+            % (only, plan_rel, ", ".join(parsed["units"]) or "none"),
+        )
+
     secure_dir(run_dir(args.run_id))
     for sub in ("packets", "results", "verdicts"):
         secure_dir(run_dir(args.run_id) / sub)
@@ -2203,8 +2625,20 @@ def cmd_lock(args):
                 "\"<reason>\"" % (args.run_id, args.run_id),
                 {"locked_digest": existing.get("plan_digest"), "worktree_digest": digest},
             )
+        if existing.get("only_unit") != only:
+            raise Operational(
+                "REFUSED",
+                "run '%s' is locked with --only %s; resume it with the same --only, or use a "
+                "new --run-id" % (args.run_id, existing.get("only_unit") or "(none)"),
+            )
         man = existing
         resumed = True
+        if args.teams and not man.get("teams"):
+            raise Operational(
+                "REFUSED",
+                "run '%s' was locked without --teams and cannot become a Teams run; "
+                "use a new --run-id" % args.run_id,
+            )
     else:
         man = {
             "version": MANIFEST_VERSION,
@@ -2214,21 +2648,43 @@ def cmd_lock(args):
             "created_ts": now_ts(),
             "base_head": current_head(repo),
             "unit_state": {},
+            "delegation": getattr(args, "delegation", None) or "native",
         }
+        if plan_check_data is None:
+            man["plan_check"] = {"skipped": args.no_plan_check.strip()}
+        else:
+            write_secure(run_dir(args.run_id) / PLAN_CHECK_FILE, plan_check_data)
+            man["plan_check"] = {
+                "sha256": sha256_bytes(plan_check_data), "approval": approval, "at": now_ts(),
+            }
 
     man["plan_digest"] = digest
     man["units"] = {
         uid: unit_record(info) for uid, info in parsed["units"].items()
     }
     man["duplicate_units"] = parsed["duplicates"]
+    if only and not resumed:
+        man["only_unit"] = only
+    if args.teams and not man.get("teams"):
+        create_run_head(man, repo)
     save_manifest(man)
+    if not resumed:
+        if plan_check_data is None:
+            append_log(args.run_id, "decision", "plan check skipped: %s" % man["plan_check"]["skipped"])
+        else:
+            append_log(args.run_id, "decision", "plan checked: %s" % man["plan_check"]["sha256"][:8])
+            if approval:
+                append_log(args.run_id, "decision", "plan approved by the user: %s" % approval)
 
     reap_stale_runs(repo, exempt_run_id=args.run_id)
     # Also prune here, not only in release: a run released once with no later
     # release in this state root would otherwise keep its state forever, and
     # lock is the command guaranteed to run at the start of every new run.
     prune_collectable_state()
-    touch_active_run(repo, args.run_id, create=True)
+    if man.get("teams"):
+        touch_active_run(Path(man["head_worktree"]), args.run_id, create=True)
+    else:
+        touch_active_run(repo, args.run_id, create=True)
 
     body = {
         "run_id": args.run_id,
@@ -2240,14 +2696,28 @@ def cmd_lock(args):
             {
                 "unit": uid,
                 "title": man["units"][uid]["title"],
+                "area": man["units"][uid]["area"],
                 "dependencies": man["units"][uid]["dependencies"],
                 "files": man["units"][uid]["files"],
             }
             for uid in sorted(man["units"], key=lambda u: man["units"][u]["order"])
         ],
     }
+    if man.get("plan_check"):
+        body["plan_check"] = man["plan_check"]
     if parsed["duplicates"]:
         body["duplicate_units"] = parsed["duplicates"]
+    if man.get("teams"):
+        body.update(
+            {
+                "teams": True,
+                "run_head_branch": man["run_head_branch"],
+                "head_worktree": man["head_worktree"],
+                "original_branch": man.get("original_branch"),
+            }
+        )
+        if man.get("only_unit"):
+            body["only_unit"] = man["only_unit"]
     return ("RESUMED" if resumed else "LOCKED"), body
 
 
@@ -2301,6 +2771,91 @@ def wave_collisions(files, man, open_units: list) -> list:
     return reasons
 
 
+def recorded_checkpoint(man, area: str):
+    """The latest recorded checkpoint of an area, or None."""
+    found = [c for c in man.get("checkpoints") or [] if c.get("area") == area]
+    return found[-1] if found else None
+
+
+def checkpoint_view(record):
+    if not record:
+        return None
+    return {"report": (record.get("report_sha") or "")[:8], "approval": record.get("approval")}
+
+
+def require_earlier_checkpoints(man, unit: str) -> None:
+    """CHECKPOINT=area: no unit starts while an earlier area of the run has no accepted checkpoint."""
+    if checkpoint_mode(Path(man["repo"])) == "none":
+        return
+    areas = areas_of(man)
+    mine = unit_area(man, unit)
+    for name in areas:
+        if name == mine:
+            return
+        if recorded_checkpoint(man, name) is None:
+            raise Operational(
+                "CHECKPOINT_NEEDED",
+                "area %s is finished: test it end to end yourself, write the report, then record it: "
+                "plan-guard.py checkpoint --run-id %s --area %s --report <file>%s"
+                % (name, man["run_id"], shlex.quote(name),
+                   ' --approval "<the user\'s words>"' if checkpoint_mode(Path(man["repo"])) == "user" else ""),
+                {"unit": unit, "area": name, "units_of_area": areas[name]},
+            )
+
+
+def cmd_checkpoint(args):
+    """Record that an area was tested end to end: the driver's report, and the user's words when asked."""
+    man = load_manifest(args.run_id)
+    areas = areas_of(man)
+    if args.area not in areas:
+        raise Operational(
+            "NOT_FOUND",
+            "%s is not an area of this run; areas: %s" % (args.area, ", ".join(areas) or "none"),
+            {"areas": list(areas)},
+        )
+    done = committed_units(man)
+    open_units = [u for u in areas[args.area] if u not in done]
+    if open_units:
+        raise Operational(
+            "REFUSED",
+            "area %s still has units without a commit (%s); finish them, then record the checkpoint"
+            % (args.area, ", ".join(open_units)),
+            {"area": args.area, "uncommitted": open_units},
+        )
+    report = Path(args.report)
+    if not report.is_file():
+        raise Operational("NOT_FOUND", "report file does not exist: %s" % report)
+    data = report.read_bytes()
+    size = len(re.sub(r"\s", "", data.decode("utf-8", "replace")))
+    if size < CHECKPOINT_REPORT_MIN_CHARS:
+        raise Operational(
+            "REFUSED",
+            "the report has %d non-blank characters; at least %d are needed. Write what you ran "
+            "end to end in area %s, on what data, and what you saw"
+            % (size, CHECKPOINT_REPORT_MIN_CHARS, args.area),
+            {"area": args.area, "length": size, "minimum": CHECKPOINT_REPORT_MIN_CHARS},
+        )
+    approval = (args.approval or "").strip() or None
+    if checkpoint_mode(Path(man["repo"])) == "user" and not approval:
+        raise Operational(
+            "REFUSED",
+            "%s=user: area %s needs the user's words: plan-guard.py checkpoint --run-id %s --area %s "
+            "--report %s --approval \"<the user's words>\""
+            % (CHECKPOINT_KEY, args.area, args.run_id, shlex.quote(args.area), args.report),
+        )
+    name = re.sub(r"[^A-Za-z0-9._-]+", "_", args.area).strip("._") or "area"
+    write_secure(run_dir(args.run_id) / AREA_REPORTS_DIR / ("%s.md" % name), data)
+    sha = sha256_bytes(data)
+    man.setdefault("checkpoints", []).append(
+        {"area": args.area, "report_sha": sha, "approval": approval, "at": now_ts()}
+    )
+    save_manifest(man)
+    append_log(args.run_id, "decision", "area %s tested end to end: %s" % (args.area, sha[:8]))
+    if approval:
+        append_log(args.run_id, "decision", "area %s accepted by the user: %s" % (args.area, approval))
+    return "CHECKPOINT", {"area": args.area, "units": areas[args.area], "report_sha": sha, "approval": approval}
+
+
 def cmd_packet(args):
     man = load_manifest(args.run_id)
     reap_stale_runs(Path(man["repo"]), exempt_run_id=args.run_id)
@@ -2341,7 +2896,7 @@ def cmd_packet(args):
             {"unit": args.unit, "requested_attempt": args.attempt, "next_attempt": floor},
         )
 
-    done = committed_units(man)
+    done = shipped_dependencies(man)
     if sync_committed_stages(man):
         save_manifest(man)
     allowed = set((prior.get("dependency_override") or {}).get("allowed") or [])
@@ -2355,6 +2910,13 @@ def cmd_packet(args):
     # something the earlier decision could have been about, so it blocks
     # again rather than riding through on a blanket exemption.
     blocking = [dep for dep in unmet if dep not in allowed]
+    if blocking and man.get("only_unit"):
+        raise Operational(
+            "BLOCKED",
+            "%s depends on %s, which are not integrated in this run; %s"
+            % (args.unit, ", ".join(blocking), SCOPED_RECOVERY % (", ".join(blocking), args.run_id, args.unit)),
+            {"unmet_dependencies": blocking, "allowed_dependencies": sorted(allowed)},
+        )
     if blocking:
         raise Operational(
             "BLOCKED",
@@ -2366,6 +2928,7 @@ def cmd_packet(args):
             {"unmet_dependencies": blocking, "allowed_dependencies": sorted(allowed)},
         )
 
+    require_earlier_checkpoints(man, args.unit)
     missing = [name for name in PACKET_SECTIONS if name not in parsed["sections"]]
     parts = [
         "<!-- plan-guard packet: do not edit; regenerate with plan-guard.py packet -->",
@@ -2533,7 +3096,7 @@ def relock_unit_disposition(previous, record):
         if not added:
             # The body changed, the spec did not, and the declared path set is
             # identical -- so the edit was inside the Files field but added
-            # nothing: whitespace, reordering, backticks, prose. The exemption covers
+            # nothing: whitespace, reordering, backticks, prose. KTD7 exempts
             # APPENDING and nothing else, so this fails closed.
             return (
                 "invalidated",
@@ -2568,6 +3131,7 @@ def cmd_relock(args):
     # packet brief a worker on it before verdict refused.
     for uid, info in parsed["units"].items():
         assert_declared_paths_safe(uid, info["files"])
+    assert_areas_small(parsed, Path(man["repo"]))
     previous_units = man.get("units") or {}
 
     def expire(uid, reason, bucket):
@@ -2661,6 +3225,32 @@ def cmd_relock(args):
     }
 
 
+def result_shape_hint() -> str:
+    """The expected shape of a result, in one line, read from the schema it is checked against."""
+    try:
+        schema = read_json_file(ce_prerequisite(RESULT_SCHEMA_REL))
+        parts = []
+        for key in schema.get("required", []):
+            prop = (schema.get("properties") or {}).get(key) or {}
+            if prop.get("enum"):
+                kind = "|".join(prop["enum"])
+            elif prop.get("type") == "array":
+                kind = "[%s]" % ((prop.get("items") or {}).get("type") or "any")
+            elif "oneOf" in prop:
+                kind = " | ".join(
+                    "null" if alt.get("type") == "null" else
+                    "{%s}" % ", ".join("%s: %s" % (k, "[string]" if (v.get("type") == "array") else v.get("type", "any"))
+                                       for k, v in (alt.get("properties") or {}).items())
+                    for alt in prop["oneOf"]
+                )
+            else:
+                kind = prop.get("type") or "any"
+            parts.append("%s: %s" % (key, kind))
+        return "expected shape: {%s}" % ", ".join(parts)
+    except (Operational, OSError, ValueError, AttributeError):
+        return "expected shape: see the schema file"
+
+
 def cmd_result(args):
     man = load_manifest(args.run_id)
     doc = read_json_file(Path(args.file))
@@ -2668,9 +3258,9 @@ def cmd_result(args):
     if errors:
         raise Operational(
             "REFUSED",
-            "implementation result does not satisfy %s; fix the worker's return and "
+            "implementation result does not satisfy %s; %s; fix the worker's return and "
             "re-run: plan-guard.py result --run-id %s --unit %s --file %s"
-            % (RESULT_SCHEMA_PATH.name, args.run_id, args.unit, args.file),
+            % (RESULT_SCHEMA_PATH.name, result_shape_hint(), args.run_id, args.unit, args.file),
             {"errors": errors},
         )
     if doc["terminal_status"] == "completed" and not doc["evidence"]:
@@ -2848,23 +3438,24 @@ def round_blocking(rnd) -> list:
 
 
 STATE_TABLE_ADVICE = (
-    "The review loop is not converging; stop patching. Write a state table for the "
-    "affected behaviour (every input and state, and what must happen in each), fix "
-    "against that table once"
+    "a state table for the affected behaviour (every input and state, and what must "
+    "happen in each), written by the driver as input for the takeover, never instead of it"
 )
 
 # ---------------------------------------------------------------- review loop
 #
-# A unit's review loop climbs one ladder: open -> design-review-required ->
-# escalation-required -> stopped. Every review, repair, takeover and verify
+# A unit's review loop climbs one ladder: open -> escalation-required ->
+# stopped. A blocking round with a loop signal (the cap included) hands the
+# unit to a takeover by a different provider; no review or repair is spawned
+# until it is registered. Every review, repair, takeover and verify
 # agent is registered with `spawn` before it runs, so rounds the driver forgot
 # to record, or recorded under another name, are still counted.
 
 LOOP_OPEN = "open"
-LOOP_DESIGN = "design-review-required"
+LOOP_LEGACY_DESIGN = "design-review-required"  # states saved before the takeover was the first step
 LOOP_ESCALATE = "escalation-required"
 LOOP_STOPPED = "stopped"
-LOOP_HALTED = (LOOP_DESIGN, LOOP_ESCALATE, LOOP_STOPPED)
+LOOP_HALTED = (LOOP_ESCALATE, LOOP_STOPPED)
 SPAWN_ROLES = ("review", "repair", "takeover", "verify")
 ROUND_ROLES = ("review", "verify")
 MEDIUM_OR_WORSE = ("critical", "high", "medium")
@@ -2878,7 +3469,8 @@ def finding_is_medium_or_worse(item) -> bool:
 
 
 def loop_state(state) -> str:
-    return (state or {}).get("loop_state") or LOOP_OPEN
+    loop = (state or {}).get("loop_state") or LOOP_OPEN
+    return LOOP_ESCALATE if loop == LOOP_LEGACY_DESIGN else loop
 
 
 def set_loop_state(state, new: str, round_no, because: str) -> None:
@@ -2892,7 +3484,7 @@ def set_loop_state(state, new: str, round_no, because: str) -> None:
 def touch_activity(state) -> None:
     """Record that something happened to the unit (spawn, findings, result,
     verdict, claim), for `status --order`. Kept apart from last_event_ts,
-    which only a stage change sets."""
+    which the stall watchdog reads."""
     state["activity_ts"] = now_ts()
 
 
@@ -2929,22 +3521,6 @@ def counted_rounds(state) -> int:
     rounds = state.get("review_rounds") or []
     last = rounds[-1].get("round", len(rounds)) if rounds else 0
     return max(len(rounds), last, spawned_rounds(state))
-
-
-def design_review_round(state):
-    """The round after which a design review was recorded, or None.
-
-    A state saved before the ladder carries `design_pass` instead; its round
-    is treated as a design review done, which is what the old controller
-    assumed when it routed the next blocking round to a takeover.
-    """
-    done = state.get("design_review_done_at_round")
-    if done is not None:
-        return done
-    old = state.get("design_pass")
-    if old:
-        return old.get("required_at_round") or 0
-    return None
 
 
 def last_blocking_mark(state) -> int:
@@ -2985,27 +3561,26 @@ def resolve_exceptional_command(step: int) -> str:
 def loop_recovery(run_id: str, unit: str, state) -> str:
     """What unblocks a halted loop, as commands."""
     loop = loop_state(state)
-    if loop == LOOP_DESIGN:
-        return (
-            "%s, then record it: plan-guard.py design-review --run-id %s --unit %s --file "
-            "<state table path> --reason \"<text>\"; then spawn one review: plan-guard.py "
-            "spawn --run-id %s --unit %s --role review"
-            % (STATE_TABLE_ADVICE, run_id, unit, run_id, unit)
-        )
     if loop == LOOP_ESCALATE:
         step = next_takeover_step(state)
         if takeover_since_blocking(state):
             return (
-                "the takeover is registered; spawn its verify review: plan-guard.py spawn "
-                "--run-id %s --unit %s --role verify, then record its findings: "
+                "the takeover is registered; spawn its verify review (a provider other than the "
+                "takeover's): plan-guard.py spawn --run-id %s --unit %s --role verify --note "
+                "\"provider=<p> model=<m>\", then record its findings: "
                 "plan-guard.py findings --run-id %s --unit %s --file <json>"
                 % (run_id, unit, run_id, unit)
             )
         return (
-            "resolve the exceptional role at step %d: %s; then spawn the takeover: "
-            "plan-guard.py spawn --run-id %s --unit %s --role takeover --step %d; then its "
-            "verify review: plan-guard.py spawn --run-id %s --unit %s --role verify"
-            % (step, resolve_exceptional_command(step), run_id, unit, step, run_id, unit)
+            "no review or repair is spawned until a takeover is registered. Resolve the takeover "
+            "target (T3: references/t3-delegation.md and scripts/t3-review-target.py, a provider "
+            "other than the builder's and the recurring reviewers'; otherwise the exceptional "
+            "role: %s), then spawn it: plan-guard.py spawn --run-id %s --unit %s --role takeover "
+            "--step %d --note \"provider=<p> model=<m> effort=high avoid=<providers of the "
+            "builder and the recurring reviewers>\"; then its verify review. Optional input for "
+            "it: %s, recorded with plan-guard.py design-review --run-id %s --unit %s --file "
+            "<state table> --reason \"<text>\""
+            % (resolve_exceptional_command(step), run_id, unit, step, STATE_TABLE_ADVICE, run_id, unit)
         )
     return (
         "the unit has stopped; tell the user in two lines what breaks and what is "
@@ -3023,6 +3598,73 @@ def require_briefed(man, unit: str, what: str) -> None:
         )
 
 
+NOTE_FIELD_RE = re.compile(r"\b([a-z_]+)=(\S+)")
+TAKEOVER_EFFORTS = ("high", "xhigh", "max")
+
+
+def note_fields(note) -> dict:
+    return dict(NOTE_FIELD_RE.findall(note or ""))
+
+
+def check_provider_note(man, args, state, role: str) -> None:
+    """A takeover and its verify review run on providers other than the author's.
+
+    T3 run (`lock --delegation t3`): the spawn --note names the provider, model
+    and effort (`provider=<p> model=<m> effort=high avoid=<p1,p2>`, avoid = the
+    builder's and the recurring reviewers' providers); a takeover on a provider
+    in `avoid`, or below high effort, is refused, and a verify review must name
+    a provider other than the takeover's. Any other run has one provider: the
+    takeover falls back to the exceptional role and the log says it was
+    same-provider, so the accounting can.
+    """
+    fields = note_fields(args.note)
+    if (man.get("delegation") or "native") != "t3":
+        if role == "takeover":
+            append_log(
+                args.run_id, "note",
+                "takeover of %s is same-provider: no second provider here, the exceptional role "
+                "(step %s) stands in" % (args.unit, args.step),
+                unit=args.unit, because="delegation is native (lock --delegation t3 for T3)",
+            )
+        return
+    need = ("provider", "model", "effort", "avoid") if role == "takeover" else ("provider", "model")
+    missing = [k for k in need if not fields.get(k)]
+    if missing:
+        raise Operational(
+            "REFUSED",
+            "a %s in a T3 run records where it runs: spawn --note must carry %s (missing: %s), "
+            "for example --note \"provider=<instance> model=<id> effort=high avoid=<providers of "
+            "the builder and the recurring reviewers>\". Resolve the target with "
+            "scripts/t3-review-target.py" % (role, ", ".join(k + "=" for k in need), ", ".join(missing)),
+            {"unit": args.unit, "role": role, "missing": missing},
+        )
+    provider = fields["provider"]
+    if role == "takeover":
+        if fields["effort"] not in TAKEOVER_EFFORTS:
+            raise Operational(
+                "REFUSED",
+                "a takeover runs at high reasoning effort (%s), not %s"
+                % ("|".join(TAKEOVER_EFFORTS), fields["effort"]),
+                {"unit": args.unit, "role": role},
+            )
+        if provider in fields["avoid"].split(","):
+            raise Operational(
+                "REFUSED",
+                "the takeover's provider %s is one of the builder's or the recurring reviewers' "
+                "(avoid=%s); it must be a different provider" % (provider, fields["avoid"]),
+                {"unit": args.unit, "role": role, "provider": provider},
+            )
+        return
+    takeovers = [e for e in state.get("spawns") or [] if e.get("role") == "takeover"]
+    if takeovers and note_fields(takeovers[-1].get("note")).get("provider") == provider:
+        raise Operational(
+            "REFUSED",
+            "the verify review runs on %s, the takeover's own provider; it must be a different one"
+            % provider,
+            {"unit": args.unit, "role": role, "provider": provider},
+        )
+
+
 def cmd_spawn(args):
     """Register one review, repair, takeover or verify agent before it runs."""
     man = load_manifest(args.run_id)
@@ -3030,16 +3672,10 @@ def cmd_spawn(args):
     state = unit_state(man, args.unit)
     loop, role = loop_state(state), args.role
     recovery = loop_recovery(args.run_id, args.unit, state)
-    if role == "review" and loop in LOOP_HALTED:
+    if role in ("review", "repair") and loop in LOOP_HALTED:
         raise Operational(
             "LOOP_STOPPED",
-            "%s is %s, so no review is spawned now; %s" % (args.unit, loop, recovery),
-            {"unit": args.unit, "loop_state": loop, "role": role},
-        )
-    if role == "repair" and loop == LOOP_STOPPED:
-        raise Operational(
-            "LOOP_STOPPED",
-            "%s has stopped, so no repair is spawned; %s" % (args.unit, recovery),
+            "%s is %s, so no %s is spawned now; %s" % (args.unit, loop, role, recovery),
             {"unit": args.unit, "loop_state": loop, "role": role},
         )
     if role == "takeover" and args.step is None:
@@ -3054,8 +3690,8 @@ def cmd_spawn(args):
     if role == "takeover" and loop != LOOP_ESCALATE:
         raise Operational(
             "REFUSED",
-            "%s is %s, not %s; a takeover follows only a blocking round after the design "
-            "review. %s"
+            "%s is %s, not %s; a takeover follows only a blocking round that stopped the "
+            "loop (a loop signal, the round cap included). %s"
             % (
                 args.unit,
                 loop,
@@ -3081,6 +3717,8 @@ def cmd_spawn(args):
         )
     if args.step is not None and args.step < 1:
         raise Operational("REFUSED", "--step must be 1 or more, got %d" % args.step)
+    if role in ("takeover", "verify"):
+        check_provider_note(man, args, state, role)
     cap, cap_source = review_round_cap(Path(man["repo"]))
     entry = {
         "role": role,
@@ -3089,12 +3727,16 @@ def cmd_spawn(args):
         "note": args.note,
         "at": now_ts(),
     }
+    key = None
+    if role in ROUND_ROLES:
+        key = secrets.token_hex(16)
+        entry.update({"key_sha": sha256_text(key), "used_findings": False, "used_verdict": False})
     state.setdefault("spawns", []).append(entry)
     touch_activity(state)
     save_manifest(man)
     counts = spawn_counts(state)
     rounds = counted_rounds(state)
-    return "SPAWNED", {
+    body = {
         "unit": args.unit,
         "role": role,
         "agent": args.agent,
@@ -3109,19 +3751,173 @@ def cmd_spawn(args):
         "reviews_left": max(0, cap - rounds),
         "loop_state": loop,
     }
+    if key:
+        body["key"] = key
+        body["note"] = (
+            "give this key to the reviewer in its brief; it submits its own findings and "
+            "verdict with it"
+        )
+    return "SPAWNED", body
+
+
+def submission_path(run_id: str, unit: str, index: int, kind: str) -> Path:
+    return run_dir(run_id) / SUBMISSIONS_DIR / ("%s-%d-%s.json" % (unit, index, kind))
+
+
+def spawn_for_key(state, key: str):
+    """(index, entry) of the review or verify spawn that holds this key, or (None, None)."""
+    wanted = sha256_text(key or "")
+    for index, entry in enumerate(state.get("spawns") or []):
+        if entry.get("role") in ROUND_ROLES and entry.get("key_sha") == wanted:
+            return index, entry
+    return None, None
+
+
+def read_submission(run_id: str, unit: str, index: int, entry, kind: str):
+    """The stored submission of one spawn, checked against the hash recorded for it."""
+    path = submission_path(run_id, unit, index, kind)
+    try:
+        data = read_secure(path)
+    except TrustFailure:
+        raise Operational(
+            "REFUSED", "the %s submitted for %s spawn %d is not on disk: %s" % (kind, unit, index, path)
+        )
+    if sha256_bytes(data) != entry.get("%s_sha" % kind):
+        raise TrustFailure("the %s submission %s no longer matches the hash recorded for it" % (kind, path))
+    return json.loads(data.decode("utf-8"))
+
+
+def cmd_submit(args):
+    """A reviewer submits its own findings or verdict with the key `spawn` printed."""
+    man = load_manifest(args.run_id)
+    require_briefed(man, args.unit, "accepting a reviewer's submission")
+    state = unit_state(man, args.unit)
+    index, entry = spawn_for_key(state, args.key)
+    if entry is None:
+        raise Operational(
+            "REFUSED",
+            "no review or verify agent of %s holds this key; the key comes from the SPAWNED "
+            "output of plan-guard.py spawn --run-id %s --unit %s --role review"
+            % (args.unit, args.run_id, args.unit),
+            {"unit": args.unit},
+        )
+    kind = args.kind
+    if entry.get("used_%s" % kind):
+        raise Operational(
+            "REFUSED",
+            "the key of %s spawn %d has already submitted its %s; a reviewer submits each "
+            "kind once. A new review needs a new spawn: plan-guard.py spawn --run-id %s "
+            "--unit %s --role review" % (args.unit, index, kind, args.run_id, args.unit),
+            {"unit": args.unit, "spawn": index, "kind": kind},
+        )
+    path = Path(args.file)
+    if not path.is_file():
+        raise Operational("NOT_FOUND", "file does not exist: %s" % path)
+    data = path.read_bytes()
+    try:
+        doc = json.loads(data.decode("utf-8"))
+    except ValueError as exc:
+        raise Operational("REFUSED", "not readable JSON: %s (%s)" % (path, exc))
+    if kind == "findings":
+        errors = validate_findings(doc, args.unit)
+    else:
+        errors = validate_verdict(doc, args.unit, man["plan_digest"])
+    if errors:
+        raise Operational(
+            "REFUSED",
+            "the submitted %s is rejected; fix the file and submit again: plan-guard.py submit "
+            "--run-id %s --unit %s --key <its key> --kind %s --file %s"
+            % (kind, args.run_id, args.unit, kind, args.file),
+            {"errors": errors},
+        )
+    write_secure(submission_path(args.run_id, args.unit, index, kind), data)
+    entry["%s_sha" % kind] = sha256_bytes(data)
+    entry["used_%s" % kind] = True
+    touch_activity(state)
+    save_manifest(man)
+    append_log(
+        args.run_id, "note", "reviewer of %s (spawn %d) submitted its %s" % (args.unit, index, kind),
+        unit=args.unit, because="sha256 %s" % entry["%s_sha" % kind][:12],
+    )
+    return "SUBMITTED", {"unit": args.unit, "kind": kind, "spawn": index}
+
+
+def round_spawn_indexes(state) -> list:
+    """The review and verify spawns of the round `findings` is about to record: the
+    ones registered since the last recorded round."""
+    rounds = state.get("review_rounds") or []
+    mark = rounds[-1].get("spawn_mark", 0) if rounds else 0
+    return [
+        i for i, s in enumerate(state.get("spawns") or [])
+        if i >= mark and s.get("role") in ROUND_ROLES
+    ]
+
+
+def _severity_rank(item) -> int:
+    """A finding with no severity blocks, so it ranks as high."""
+    severity = item.get("severity") or "high"
+    return len(SEVERITIES) - SEVERITIES.index(severity)
+
+
+def check_round_submissions(man, unit: str, state, merged) -> None:
+    """The driver's merged round must hold everything the reviewers submitted, and may add."""
+    run_id = man["run_id"]
+    indexes = round_spawn_indexes(state)
+    spawns = state.get("spawns") or []
+    missing = [i for i in indexes if not spawns[i].get("used_findings")]
+    if missing:
+        raise Operational(
+            "REFUSED",
+            "the reviewer of %s spawn%s %s has not submitted its findings; the reviewer submits "
+            "them, the driver does not write them: plan-guard.py submit --run-id %s --unit %s "
+            "--key <its key> --kind findings --file <json>"
+            % (unit, "s" if len(missing) > 1 else "", ", ".join(str(i) for i in missing), run_id, unit),
+            {"code": "missing_submissions", "unit": unit, "spawns": missing},
+        )
+    dropped, downgraded = [], []
+    for index in indexes:
+        submitted = read_submission(run_id, unit, index, spawns[index], "findings")
+        for item in submitted["findings"]:
+            same = [
+                m for m in merged
+                if m.get("file") == item.get("file") and m.get("title") == item.get("title")
+            ]
+            label = "%s: %s" % (item.get("file") or "(no file)", item["title"])
+            if not same:
+                dropped.append(label)
+            elif not any(
+                _severity_rank(m) >= _severity_rank(item)
+                and m.get("reachable") == item.get("reachable")
+                and m.get("origin") == item.get("origin")
+                for m in same
+            ):
+                downgraded.append(label)
+    for code, found, what in (
+        ("dropped", dropped, "left out of"),
+        ("downgraded", downgraded, "lowered, or given another reachable/origin, in"),
+    ):
+        if found:
+            raise Operational(
+                "REFUSED",
+                "the merged findings file %s a reviewer's finding (%s); keep every finding as "
+                "submitted (same file and title, severity not lower, reachable and origin "
+                "unchanged). The driver may add findings, never remove or soften one"
+                % (what, "; ".join(found[:5])),
+                {"code": code, "unit": unit, code: found},
+            )
 
 
 def cmd_design_review(args):
-    """Record the design review a LOOP_STOP asked for; the loop reopens."""
+    """Record the driver's state table as input for the takeover; the loop stays halted."""
     man = load_manifest(args.run_id)
     require_briefed(man, args.unit, "recording a design review")
     state = unit_state(man, args.unit)
     loop = loop_state(state)
-    if loop != LOOP_DESIGN:
+    if loop != LOOP_ESCALATE or takeover_since_blocking(state):
         raise Operational(
             "REFUSED",
-            "%s is %s; a design review is recorded only when a review round stopped the "
-            "loop with route design-review" % (args.unit, loop),
+            "%s is %s; a state table is recorded only as input for a takeover that is still "
+            "to be spawned (the loop stopped with route escalate)" % (args.unit, loop),
             {"unit": args.unit, "loop_state": loop},
         )
     reason = (args.reason or "").strip()
@@ -3151,23 +3947,22 @@ def cmd_design_review(args):
         }
     )
     state["design_review_done_at_round"] = round_no
-    set_loop_state(state, LOOP_OPEN, round_no, "design review recorded")
     touch_activity(state)
     save_manifest(man)
     append_log(
         args.run_id,
         "decision",
-        "design review for %s after round %d, state table %s" % (args.unit, round_no, table),
+        "state table for the takeover of %s after round %d: %s" % (args.unit, round_no, table),
         unit=args.unit,
         because=reason,
     )
     return "DESIGN_REVIEW_RECORDED", {
         "unit": args.unit,
         "round": round_no,
-        "loop_state": LOOP_OPEN,
+        "loop_state": loop,
         "next": (
-            "spawn one review that checks the state table: plan-guard.py spawn --run-id %s "
-            "--unit %s --role review" % (args.run_id, args.unit)
+            "name this table in the takeover's brief, then spawn the takeover: %s"
+            % loop_recovery(args.run_id, args.unit, state)
         ),
     }
 
@@ -3206,10 +4001,10 @@ def cmd_findings(args):
     record still counts. After each round the loop signals are computed: cap,
     fix-not-falling, returned, same-flow, neighbor (and repeating, for a
     blocking finding three rounds in a row). A blocking round climbs the
-    ladder: with a signal, LOOP_STOP route design-review; after a design
-    review, LOOP_STOP route escalate (resolve the exceptional role, spawn a
-    takeover, then a verify review); a blocking verify round, LOOP_STOP route
-    stop. Without a signal, a blocking finding repeated from the round before
+    ladder: with a signal (the cap included), LOOP_STOP route escalate (no
+    review or repair is spawned until a takeover by a different provider is
+    registered, then its verify review); a blocking verify round, LOOP_STOP
+    route stop. Without a signal, a blocking finding repeated from the round before
     is REPEATING, route new-builder.
     """
     man = load_manifest(args.run_id)
@@ -3225,7 +4020,10 @@ def cmd_findings(args):
         )
 
     state = unit_state(man, args.unit)
+    check_round_submissions(man, args.unit, state, doc["findings"])
     reviewed_sha = args.sha
+    if state.get("assignment_id"):
+        reviewed_sha = require_candidate_sha(man, state, args.unit, args.sha, "findings")
 
     # One entry per fingerprint: the same finding named twice is one finding,
     # and it blocks if any of its mentions does.
@@ -3331,14 +4129,9 @@ def cmd_findings(args):
             set_loop_state(state, LOOP_STOPPED, round_no, "verify round after the takeover is blocking")
         elif loop == LOOP_ESCALATE:
             route = "escalate"
-        elif loop == LOOP_DESIGN:
-            route = "design-review"
-        elif design_review_round(state) is not None:
-            route = "escalate"
-            set_loop_state(state, LOOP_ESCALATE, round_no, "blocking round after the design review")
         elif signals:
-            route = "design-review"
-            set_loop_state(state, LOOP_DESIGN, round_no, "signals: %s" % ", ".join(signals))
+            route = "escalate"
+            set_loop_state(state, LOOP_ESCALATE, round_no, "signals: %s" % ", ".join(signals))
     elif loop == LOOP_ESCALATE and takeover_verified:
         set_loop_state(state, LOOP_OPEN, round_no, "verify round after the takeover is not blocking")
     save_manifest(man)
@@ -3420,18 +4213,13 @@ def raise_loop_stop(args, state, route, round_no, cap, cap_source, signals, deta
     if same_flows:
         detail["same_flow"] = same_flows
     recovery = loop_recovery(args.run_id, args.unit, state)
-    if route == "design-review":
-        message = (
-            "review round %d on %s has %d blocking finding(s) (%s) and the loop signals "
-            "fired: %s. %s"
-            % (round_no, args.unit, len(detail["blocking"]), titles, ", ".join(signals) or "none new", recovery)
-        )
-    elif route == "escalate":
+    if route == "escalate":
         step = next_takeover_step(state)
         detail.update({"step": step, "resolve": resolve_exceptional_command(step)})
         message = (
-            "review round %d on %s still has %d blocking finding(s) after the design review "
-            "(%s). %s" % (round_no, args.unit, len(detail["blocking"]), titles, recovery)
+            "review round %d on %s has %d blocking finding(s) (%s) and the loop is not "
+            "converging (%s). Stop reviewing and repairing: %s"
+            % (round_no, args.unit, len(detail["blocking"]), titles, ", ".join(signals) or "still open", recovery)
         )
     else:
         detail["ask"] = "two lines for the user: what breaks, and what is proposed"
@@ -3606,7 +4394,14 @@ def cmd_claims(args):
         for claim in active_claims(man)
         if not args.unit or claim["unit"] == args.unit
     ]
-    return "CLAIMS", {"run_id": args.run_id, "unit": args.unit, "claims": rows}
+    detail = {"run_id": args.run_id, "unit": args.unit, "claims": rows}
+    if args.unit:
+        # What a commit of this unit may take: the same set the commit-msg hook checks.
+        state = (man.get("unit_state") or {}).get(args.unit) or {}
+        detail["covered"] = sorted(
+            set(unit_declared(man, args.unit) + own_claimed(man, args.unit) + list(state.get("auto_allowed") or {}))
+        )
+    return "CLAIMS", detail
 
 
 def staged_paths(repo: Path) -> list:
@@ -3618,9 +4413,9 @@ def own_claimed(man, unit: str) -> list:
     return [c["path"] for c in active_claims(man) if c["unit"] == unit]
 
 
-def staged_claim_refusal(man, unit: str, repo: Path, run_id: str) -> bool:
+def staged_claim_refusal(man, unit: str, repo: Path, run_id: str, others_only: bool = False) -> bool:
     """The commit takes exactly the unit's files: nothing claimed by another
-    open unit, and nothing neither declared nor claimed."""
+    open unit, and (unless others_only) nothing neither declared nor claimed."""
     staged = staged_paths(repo)
     if not staged:
         return False
@@ -3638,6 +4433,8 @@ def staged_claim_refusal(man, unit: str, repo: Path, run_id: str) -> bool:
                    run_id, blockers[0]["unit"], blockers[0]["path"])
             )
             return True
+    if others_only:
+        return False
     state = (man.get("unit_state") or {}).get(unit) or {}
     covered = unit_declared(man, unit) + own_claimed(man, unit) + sorted(state.get("auto_allowed") or {})
     outside = [p for p in staged if not _covered_by_declared(p, covered)]
@@ -3786,10 +4583,10 @@ def status_order(man) -> dict:
     repo = Path(man["repo"])
     states = man.get("unit_state") or {}
     committed = committed_units(man)
-    done = committed
+    done = shipped_dependencies(man)
     fan = unit_fan_out(man)
     units = man.get("units", {})
-    pending = [u for u in units if u not in committed]
+    pending = [u for u in scoped_units(man) if u not in committed]
     pending.sort(key=lambda u: (-fan.get(u, 0), units.get(u, {}).get("order", 0)))
     minutes, minutes_source = idle_alert_minutes(repo)
     now = clock_epoch()
@@ -3857,6 +4654,15 @@ def status_order(man) -> dict:
         "long_leg_minutes": leg_minutes,
         "long_leg_source": leg_source,
         "order": rows,
+        "areas": [
+            {
+                "area": name,
+                "units": len(members),
+                "committed": len([u for u in members if u in committed]),
+                "checkpoint": checkpoint_view(recorded_checkpoint(man, name)),
+            }
+            for name, members in areas_of(man).items()
+        ],
         "alerts": alerts,
         "notes": notes,
         "equip": equip_view(man),
@@ -3985,6 +4791,193 @@ def heavy_job_alerts(repo: Path, leg_minutes: int):
     return alerts, []
 
 
+def _resolve_commit(man, state, sha):
+    if not sha:
+        return None
+    wt = state.get("worktree")
+    repo = Path(wt) if wt and Path(wt).is_dir() else Path(man["repo"])
+    out = git(repo, "rev-parse", "--verify", "--quiet", sha + "^{commit}", check=False).strip()
+    return out or None
+
+
+def require_candidate_sha(man, state, unit: str, sha, what: str) -> str:
+    """The one rule for every review input of an assigned unit: it names the
+    unit's recorded current candidate, resolved to a full commit id."""
+    candidate = state.get("candidate_sha")
+    resolved = _resolve_commit(man, state, sha)
+    if not candidate or resolved is None or resolved != (_resolve_commit(man, state, candidate) or candidate):
+        raise Operational(
+            "REFUSED",
+            "%s is assigned: %s must name the unit's current candidate SHA (%s), not %s; "
+            "review the current candidate, then re-run with --sha %s"
+            % (unit, what, candidate or "none recorded yet", sha or "no --sha",
+               candidate or "<candidate sha>"),
+            {"unit": unit, "candidate_sha": candidate, "sha": sha},
+        )
+    return resolved
+
+
+def check_reviewed_candidate(man, state, unit: str, sha) -> None:
+    """An assigned unit is certified only at a SHA that is the unit worktree's
+    HEAD, with a clean tree, while the unit is under review (KTD20)."""
+    stage = unit_stage(state)
+    if stage != "reviewing":
+        raise Operational(
+            "REFUSED",
+            "%s is in stage %s; a verdict is recorded only while it is reviewing" % (unit, stage),
+            {"unit": unit, "stage": stage},
+        )
+    if not unit_declared(man, unit):
+        raise Operational(
+            "REFUSED",
+            "%s declares no files, so there is nothing a verdict could certify; declare its "
+            "files in the plan and relock" % unit,
+            {"unit": unit},
+        )
+    sha = require_candidate_sha(man, state, unit, sha, "the verdict")
+    worktree = Path(state.get("worktree") or "")
+    if not state.get("worktree") or not worktree.is_dir():
+        raise Operational(
+            "REFUSED",
+            "%s has no worktree on disk at %s; the builder must create it first"
+            % (unit, state.get("worktree")),
+        )
+    head = git(worktree, "rev-parse", "HEAD").strip()
+    full = git(worktree, "rev-parse", "--verify", "--quiet", sha + "^{commit}", check=False).strip()
+    if not full or full != head:
+        raise Operational(
+            "REFUSED",
+            "the worktree for %s is at %s, not the reviewed %s; certify exactly the commit "
+            "that was reviewed" % (unit, head[:12], sha),
+            {"unit": unit, "worktree_head": head, "sha": sha},
+        )
+    dirt = worktree_dirt(worktree)
+    if dirt:
+        raise Operational(
+            "REFUSED",
+            "the worktree for %s is dirty (%s); commit or remove the change, or git-ignore "
+            "it, then re-review" % (unit, "; ".join(dirt[:5])),
+            {"unit": unit, "dirty": dirt},
+        )
+
+
+def snapshot_blobs_at(man, state, unit: str, sha: str) -> None:
+    """The content baseline for an assigned unit, read from git at the reviewed
+    SHA rather than from a working tree (KTD20)."""
+    declared = sorted(set(unit_declared(man, unit)))
+    assert_declared_paths_safe(unit, declared)
+    repo = Path(state["worktree"])
+    full = git(repo, "rev-parse", sha).strip()
+    state["certified_sha"] = full
+    if not declared:
+        state["content_baseline"] = None
+        state["certified_blobs"] = {}
+        return
+    baseline = {rel: _entry_at_commit(repo, full, rel) for rel in declared}
+    state["content_baseline"] = baseline if any(baseline.values()) else None
+    state["certified_blobs"] = blob_set_at(repo, full, declared)
+
+
+def submitted_verdict(man, unit: str, file_arg):
+    """The verdict a reviewer submitted: the latest one, or the one `--file` holds.
+
+    The driver never writes a verdict. A file passed with --file must be, byte for
+    byte, one a reviewer submitted for this unit.
+    """
+    run_id = man["run_id"]
+    spawns = (man.get("unit_state", {}).get(unit) or {}).get("spawns") or []
+    done = [i for i, s in enumerate(spawns) if s.get("role") in ROUND_ROLES and s.get("used_verdict")]
+    recovery = (
+        "the reviewer submits its verdict: plan-guard.py submit --run-id %s --unit %s --key <its key> "
+        "--kind verdict --file <json>" % (run_id, unit)
+    )
+    if not done:
+        raise Operational(
+            "REFUSED", "no verdict was submitted for %s; %s" % (unit, recovery),
+            {"code": "no_submitted_verdict", "unit": unit},
+        )
+    if not file_arg:
+        index = done[-1]
+        return read_submission(run_id, unit, index, spawns[index], "verdict")
+    path = Path(file_arg)
+    if not path.is_file():
+        raise Operational("NOT_FOUND", "file does not exist: %s" % path)
+    data = path.read_bytes()
+    digest = sha256_bytes(data)
+    if digest not in {spawns[i].get("verdict_sha") for i in done}:
+        raise Operational(
+            "REFUSED",
+            "%s is not a verdict a reviewer of %s submitted; %s" % (file_arg, unit, recovery),
+            {"code": "verdict_not_submitted", "unit": unit},
+        )
+    try:
+        return json.loads(data.decode("utf-8"))
+    except ValueError as exc:
+        raise Operational("REFUSED", "not readable JSON: %s (%s)" % (path, exc))
+
+
+def unit_content_fingerprint(man, unit: str) -> str:
+    """One digest of the content of every file the unit declares or claims.
+
+    Read from the unit's worktree when it has an assignment, else from the repo. A
+    declared directory covers the files git lists under it (tracked, or untracked
+    and not ignored); a path that is not there reads as absent.
+    """
+    state = (man.get("unit_state") or {}).get(unit) or {}
+    worktree = state.get("worktree")
+    root = Path(worktree) if state.get("assignment_id") and worktree and Path(worktree).is_dir() else Path(man["repo"])
+    declared = sorted(set(unit_declared(man, unit)))
+    assert_declared_paths_safe(unit, declared)
+    entries = {}
+    for rel in sorted(set(declared) | set(own_claimed(man, unit))):
+        listed = git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", rel, check=False)
+        for path in sorted(p for p in listed.split("\0") if p) or [rel]:
+            entries[path] = _entry_worktree(root, path)
+    return sha256_text(canonical(entries))
+
+
+def require_driver_read(man, unit: str) -> None:
+    """The driver reads the final diff before a verdict (trivial rigor is exempt)."""
+    state = (man.get("unit_state") or {}).get(unit) or {}
+    if (state.get("rigor") or {}).get("level") == "trivial":
+        return
+    now = unit_content_fingerprint(man, unit)
+    if any(r.get("fingerprint") == now for r in state.get("driver_reads") or []):
+        return
+    raise Operational(
+        "REFUSED",
+        "no read of the final diff of %s is recorded for the files as they are now; read the diff "
+        "and record it: plan-guard.py read --run-id %s --unit %s --note \"<what you checked>\""
+        % (unit, man["run_id"], unit),
+        {"code": "read_missing", "unit": unit},
+    )
+
+
+def cmd_read(args):
+    """The driver records that it read the unit's final diff, and what it checked."""
+    man = load_manifest(args.run_id)
+    require_briefed(man, args.unit, "recording a read of its diff")
+    note = (args.note or "").strip()
+    if len(note) < READ_NOTE_MIN_CHARS:
+        raise Operational(
+            "REFUSED",
+            "the note has %d characters; at least %d are needed. Say what you checked in the "
+            "diff: the data each statement reads, the states it handles, what you would refuse"
+            % (len(note), READ_NOTE_MIN_CHARS),
+            {"unit": args.unit, "length": len(note), "minimum": READ_NOTE_MIN_CHARS},
+        )
+    state = unit_state(man, args.unit)
+    fingerprint = unit_content_fingerprint(man, args.unit)
+    state.setdefault("driver_reads", []).append({"at": now_ts(), "note": note, "fingerprint": fingerprint})
+    touch_activity(state)
+    save_manifest(man)
+    append_log(
+        args.run_id, "note", "driver read the diff of %s: %s" % (args.unit, note),
+        unit=args.unit, because="content fingerprint %s" % fingerprint[:12],
+    )
+    return "READ", {"unit": args.unit, "fingerprint": fingerprint, "reads": len(state["driver_reads"])}
+
+
 def cmd_verdict(args):
     man = load_manifest(args.run_id)
 
@@ -4010,16 +5003,17 @@ def cmd_verdict(args):
             {"unit": args.unit, "loop_state": loop_state(loop_view)},
         )
 
-    doc = read_json_file(Path(args.file))
+    doc = submitted_verdict(man, args.unit, args.file)
     errors = validate_verdict(doc, args.unit, man["plan_digest"])
     if errors:
         raise Operational(
             "REFUSED",
-            "conformance verdict rejected; fix the reviewer's return and re-run: "
-            "plan-guard.py verdict --run-id %s --unit %s --file %s"
-            % (args.run_id, args.unit, args.file),
+            "conformance verdict rejected; the reviewer fixes its return and submits it again: "
+            "plan-guard.py submit --run-id %s --unit %s --key <its key> --kind verdict --file <json>"
+            % (args.run_id, args.unit),
             {"errors": errors},
         )
+    require_driver_read(man, args.unit)
 
     # A conforming verdict is the last gate before a commit token, so it is
     # where the severity gate is enforced rather than merely advised. Checked
@@ -4059,8 +5053,14 @@ def cmd_verdict(args):
         ]
 
     state = unit_state(man, args.unit)
+    assigned = bool(state.get("assignment_id"))
+    if assigned:
+        check_reviewed_candidate(man, state, args.unit, args.sha)
     state["verdict"] = doc
-    snapshot_content_baseline(man, state, args.unit)
+    if assigned:
+        snapshot_blobs_at(man, state, args.unit, args.sha)
+    else:
+        snapshot_content_baseline(man, state, args.unit)
 
     if doc["verdict"] == "drift":
         # The counter is incremented here, by the thing that observes the
@@ -4075,6 +5075,8 @@ def cmd_verdict(args):
         prior_fps = state.get("last_drift_fingerprints") or []
         repeating = bool(drift_fps) and bool(set(prior_fps) & set(drift_fps))
         state["last_drift_fingerprints"] = drift_fps
+        if assigned:
+            transition(man, args.unit, "fixing", "drift verdict")
         touch_activity(state)
         save_manifest(man)
         append_log(
@@ -4117,8 +5119,10 @@ def cmd_verdict(args):
             },
         )
 
-    quality_gate(man, state, args.unit)
+    quality_gate(man, state, args.unit, state.get("certified_sha") if assigned else None)
     payload = sha256_text(canonical(doc))
+    if assigned:
+        payload = sha256_text(canonical({"verdict": payload, "blobs": state["certified_blobs"]}))
     token = mint_token(
         args.run_id,
         args.unit,
@@ -4128,6 +5132,7 @@ def cmd_verdict(args):
     )
     state["commit_token"] = token
     state["token_source"] = "verdict"
+    state["verdict_source"] = "submitted"
     certify_stage(man, args.unit, "clean conformance verdict")
     touch_activity(state)
     save_manifest(man)
@@ -4149,10 +5154,8 @@ def cmd_verdict(args):
     return "VERDICT_CLEAN", body
 
 
-def cmd_release_flight(args):
-    """Abandon an in-flight unit: drop it back to pending so another may be briefed."""
-    man = load_manifest(args.run_id)
-    unit = args.unit
+def abandon_flight(man, unit: str):
+    """Drop an in-flight unit back to pending."""
     if unit not in (man.get("unit_state") or {}):
         raise Operational(
             "NOT_FOUND",
@@ -4170,6 +5173,10 @@ def cmd_release_flight(args):
         transition(man, unit, "pending", "in-flight unit abandoned", reset=True)
     save_manifest(man)
     return "RELEASED", {"unit": unit, "in_flight": False}
+
+
+def cmd_release_flight(args):
+    return abandon_flight(load_manifest(args.run_id), args.unit)
 
 
 def cmd_commit_token(args):
@@ -4199,6 +5206,7 @@ def cmd_override(args):
     )
     state["commit_token"] = token
     state["token_source"] = "override"
+    state["verdict_source"] = "override"
     certify_stage(man, args.unit, "override: %s" % args.reason)
     record_bypass(state, args.reason)
     # An override skips the conformance verdict; it does not get to skip the
@@ -4263,9 +5271,8 @@ def read_fix_paths(paths_from: str, repo: Path) -> list:
 def units_touched_by(man, paths) -> list:
     """Open units whose declared files or active claims overlap any of `paths`."""
     committed = committed_units(man)
-    units = man.get("units", {})
     touched = []
-    for unit in sorted(units, key=lambda u: units[u].get("order", 0)):
+    for unit in scoped_units(man):
         if unit in committed:
             continue
         scope = unit_declared(man, unit) + own_claimed(man, unit)
@@ -4277,9 +5284,9 @@ def units_touched_by(man, paths) -> list:
 def cmd_fix_commit(args):
     """Record a driver fix that spans units and mint its one-time commit token.
 
-    A fix the driver has to make across units is reviewed as no unit's work,
-    so it does not go in under some unit's token, nor around the hook. Here it
-    is a decision on the record, with the exact files it may commit, and the
+    Without this a fix the driver had to make across units had no sanctioned
+    path: it either went in under some unit's token, or outside the hook. Here
+    it is a decision on the record, with the exact files it may commit, and the
     audit lists it to be read like an override."""
     man = load_manifest(args.run_id)
     repo = Path(man["repo"])
@@ -4333,7 +5340,7 @@ def cmd_allow_dependency(args):
     What `packet` used to advise was a `log --kind decision` call, which
     changes no state: the operator followed the printed recovery, re-ran
     packet, and hit the identical block. This is the recovery that actually
-    recovers -- and it is drift in the audit afterwards, because a
+    recovers -- and, per KTD9, it is drift in the audit afterwards, because a
     deliberately out-of-order unit is an exception someone has to read.
     """
     man = load_manifest(args.run_id)
@@ -4346,7 +5353,7 @@ def cmd_allow_dependency(args):
             % (args.unit, man["plan_rel"], ", ".join(sorted(parsed["units"])) or "none"),
         )
 
-    done = committed_units(man)
+    done = shipped_dependencies(man)
     unmet = [
         dep
         for dep in parsed["units"][args.unit]["dependencies"]
@@ -4463,8 +5470,8 @@ def cmd_audit(args):
         worktree_digest = sha256_bytes(plan_file.read_bytes())
     findings["plan_digest_matches"] = worktree_digest == man["plan_digest"]
 
-    planned = sorted(man.get("units", {}), key=lambda u: man["units"][u]["order"])
-    records = commit_records(repo, man.get("base_head"))
+    planned = sorted(scoped_units(man), key=lambda u: man["units"][u]["order"])
+    records = commit_records(repo, man.get("base_head"), history_ref(man))
     per_unit = {}
     per_fix = {}
     unattributed = []
@@ -4519,7 +5526,15 @@ def cmd_audit(args):
         # override is exactly the case where a post-hoc check matters most.
         baseline = state.get("content_baseline")
         shas = [rec["sha"] for rec in per_unit[unit]]
-        if not baseline:
+        if state.get("assignment_id") and not unit_declared(man, unit):
+            missing_baseline.append(unit)
+        elif state.get("assignment_id") and state.get("certified_blobs") is not None:
+            # The recorded blob set is the authority for an assigned unit; an
+            # empty set is an observed certification (every declared file
+            # deleted), not an absent one.
+            if not certified_blobs_hold(man, unit, shas[-1]):
+                uncertified_content.append(unit)
+        elif not baseline:
             # None, or an empty mapping from a unit that declared no files:
             # either way nothing was recorded, so nothing can be checked.
             missing_baseline.append(unit)
@@ -4547,9 +5562,17 @@ def cmd_audit(args):
                 overridden.append(entry)
 
     others_claimed = claimed_by_other(man, repo, per_unit)
+    verdict_source = {}
+    for unit in sorted(man.get("unit_state") or {}):
+        state = man["unit_state"][unit]
+        source = state.get("verdict_source") or ("override" if state.get("token_source") == "override" else None)
+        if source:
+            verdict_source[unit] = source
 
     findings.update(
         {
+            "verdict_source": verdict_source,
+            "plan_check_skipped": (man.get("plan_check") or {}).get("skipped"),
             "claimed_by_other": others_claimed,
             "units_planned": planned,
             "units_committed": committed,
@@ -4578,6 +5601,11 @@ def cmd_audit(args):
             "auto_allowed_files are new tests/fixtures beside declared code or configured "
             "generated files; read them, they were not separately declared"
         )
+    if man.get("only_unit"):
+        findings["out_of_scope"] = sorted(
+            (u for u in man.get("units", {}) if u != man["only_unit"]),
+            key=lambda u: man["units"][u]["order"],
+        )
     if uncertified_content:
         findings["advisory"].append(
             "uncertified_content compares each reviewed file with the unit's LAST "
@@ -4599,6 +5627,11 @@ def cmd_audit(args):
             "claimed_by_other names committed files that another open unit had claimed "
             "when the commit landed; one unit's commit took another unit's work"
         )
+    if findings["plan_check_skipped"]:
+        findings["advisory"].append(
+            "plan_check_skipped counts as drift by design: the plan was locked without its plan "
+            "check (skipped because: %s)" % findings["plan_check_skipped"]
+        )
     if missing_baseline:
         findings["advisory"].append(
             "missing_content_baseline means no record of what was reviewed exists for "
@@ -4613,10 +5646,11 @@ def cmd_audit(args):
     if findings["equip"]["gate"] == "off":
         findings["advisory"].append("equip: " + findings["equip"]["note"])
 
+    status_repo = Path(man["head_worktree"]) if man.get("teams") else repo
     dirty = bool(
         [
             ln
-            for ln in git(repo, "status", "--porcelain", check=False).splitlines()
+            for ln in git(status_repo, "status", "--porcelain", check=False).splitlines()
             if ln.strip()
         ]
     )
@@ -4636,6 +5670,7 @@ def cmd_audit(args):
         or driver_fixes
         or missing_baseline
         or others_claimed
+        or findings["plan_check_skipped"]
     )
     if drift:
         raise Operational(
@@ -4743,7 +5778,7 @@ def cmd_check_citations(args):
 #   A mutable tag can be repointed at new code after review; a commit SHA
 #   cannot.
 #
-#   And nothing in this repository pushes, publishes, or creates a remote.
+#   And R9: nothing in this repository pushes, publishes, or creates a remote.
 # Searched anywhere on the line rather than anchored to the start, because YAML
 # offers too many shapes for one anchor: a mapping key, a list item, a quoted
 # key, and an inline flow sequence (`on: [pull_request, pull_request_target]`)
@@ -4760,7 +5795,7 @@ WORKFLOW_PINNED = re.compile(r"@[0-9a-f]{40}$")
 # Defence in depth, and deliberately not the load-bearing control. A blocklist
 # of outward commands cannot be complete -- `gh api`, `scp`, `curl -X POST` and
 # whatever ships next are all ways to send bytes somewhere. What actually
-# enforces the no-push rule in CI is the absence of credentials: `contents: read`, no
+# enforces R9 in CI is the absence of credentials: `contents: read`, no
 # secrets, and `persist-credentials: false`, so a push has nothing to push
 # with. This catches the recognisable attempts early and legibly.
 WORKFLOW_REMOTE_ACTION = re.compile(
@@ -4845,7 +5880,7 @@ def cmd_status(args):
     states = man.get("unit_state", {})
     if sync_committed_stages(man):
         save_manifest(man)
-    body["limits"] = {PARALLEL_KEY: max_parallel_units(Path(man["repo"]))[0]}
+    body["limits"] = run_limits(Path(man["repo"]))
     if args.unit:
         body["unit"] = args.unit
         body["state"] = states.get(args.unit, {})
@@ -4854,6 +5889,7 @@ def cmd_status(args):
         body["units"] = {
             uid: {
                 "title": info.get("title"),
+                "area": info.get("area") or DEFAULT_AREA,
                 "dependencies": info.get("dependencies"),
                 "has_packet": bool(states.get(uid, {}).get("packet_digest")),
                 "has_result": bool(states.get(uid, {}).get("result")),
@@ -4864,7 +5900,7 @@ def cmd_status(args):
                 "rounds_counted": counted_rounds(states.get(uid, {})),
                 "spawns": spawn_counts(states.get(uid, {})),
                 "loop_state": loop_state(states.get(uid, {})),
-                "design_review_done_at_round": design_review_round(states.get(uid, {})),
+                "design_review_done_at_round": states.get(uid, {}).get("design_review_done_at_round"),
                 "last_outcome": states.get(uid, {}).get("last_outcome"),
                 # The attempt `packet` will accept next, so a driver never has
                 # to guess it back from the refusal.
@@ -4878,7 +5914,7 @@ def cmd_status(args):
             state = states.get(uid, {})
             view["stage"] = unit_stage(state)
             if view["stage"] not in TERMINAL_STAGES:
-                for key in STAGE_VIEW_KEYS:
+                for key in OWNER_VIEW_KEYS:
                     view[key] = state.get(key)
         body["in_flight"] = sorted(uid for uid, state in states.items() if is_in_flight(state))
     body["equip"] = equip_view(man)
@@ -4895,7 +5931,7 @@ HOOK_MARKER = "# installed by ship-loop plan-guard"
 # file to fail to find at install time.
 #
 # The runs root is written in because the hook finds the active run through
-# SHIP_LOOP_RUNS_ROOT: a commit made from a shell without that variable would
+# SHIP_LOOP_RUNS_ROOT: a commit made from a shell without that variable used to
 # look under the default root, find no run, and pass ungated. The committer's
 # own value still wins when it is set.
 COMMIT_MSG_HOOK_SHIM = """#!/bin/sh
@@ -4932,6 +5968,50 @@ def hook_body() -> str:
     return re.sub(r"@(PLAN_GUARD|RUNS_ROOT)@", lambda m: values[m.group(1)], COMMIT_MSG_HOOK_SHIM)
 
 
+def installed_hook_root(hook_path: Path):
+    """The runs root a marked hook was installed for, or None.
+
+    None when the hook is absent, is not ours, or carries no embedded root (an older
+    hook: it belongs to whichever runs root is current, as before).
+    """
+    try:
+        text = hook_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    if HOOK_MARKER not in text:
+        return None
+    match = re.search(r"^[ \t]*SHIP_LOOP_RUNS_ROOT=(.+)$", text, re.M)
+    if not match:
+        return None
+    try:
+        words = shlex.split(match.group(1))
+    except ValueError:
+        return None
+    if len(words) != 1 or not os.path.isabs(words[0]):
+        return None
+    return Path(words[0])
+
+
+def foreign_hook_root(hook_path: Path):
+    """The runs root a hook serves when it is not this call's and still exists, else None.
+
+    Runs of another runs root are invisible to this call, so a hook armed for that root
+    is not this call's to remove or redirect. A root directory that is gone has no runs
+    that could need the hook: it is stale and stays removable.
+    """
+    root = installed_hook_root(hook_path)
+    if root is None:
+        return None
+    if os.path.realpath(str(root)) == os.path.realpath(str(runs_root())):
+        return None
+    return root if root.is_dir() else None
+
+
+def foreign_release_command(root, repo) -> str:
+    return "SHIP_LOOP_RUNS_ROOT=%s %s release --all --repo %s" % (
+        sh_quote(str(root)), sh_quote(str(Path(__file__).resolve())), sh_quote(str(repo)))
+
+
 def hook_target(man) -> Path:
     common = git(Path(man["repo"]), "rev-parse", "--git-common-dir", check=False).strip()
     if not common:
@@ -4944,13 +6024,23 @@ def hook_target(man) -> Path:
 
 def cmd_install_hook(args):
     man = load_manifest(args.run_id)
-    touch_active_run(Path(man["repo"]), args.run_id, create=True)
+    touch_active_run(run_pointer_repos(man)[0], args.run_id, create=True)
     target = hook_target(man)
     secure_dir_parent = target.parent
     secure_dir_parent.mkdir(parents=True, exist_ok=True)
     body = hook_body()
 
     backup = target.parent / "commit-msg.pre-ship-loop"
+    foreign = foreign_hook_root(target)
+    if foreign is not None and not args.force:
+        raise Operational(
+            "REFUSED",
+            "the commit-msg hook (%s) serves the runs root %s, whose runs would lose their gate "
+            "if it were rewritten for this one. Release them from that root first: %s; or re-run "
+            "with --force to take the hook over anyway"
+            % (target, foreign, foreign_release_command(foreign, man["repo"])),
+            {"hook": str(target), "runs_root": str(foreign)},
+        )
     if target.exists():
         existing = target.read_text(encoding="utf-8", errors="replace")
         if HOOK_MARKER not in existing:
@@ -4992,6 +6082,16 @@ def _uninstall_hook_locked(args, man):
     # reported failure while the gate was gone.
     records = [rec for rec in active_records(repo) if rec["run_id"] != args.run_id]
 
+    foreign = foreign_hook_root(target)
+    if foreign is not None:
+        raise Operational(
+            "REFUSED",
+            "the commit-msg hook (%s) serves the runs root %s; runs there are invisible to "
+            "this call, and removing the hook would leave them ungated. Release them from "
+            "that root: %s" % (target, foreign, foreign_release_command(foreign, repo)),
+            {"hook": str(target), "runs_root": str(foreign)},
+        )
+
     all_ids, unreadable_pointers = _scan_active_run_ids()
     if unreadable_pointers:
         raise Operational(
@@ -5032,6 +6132,13 @@ def _uninstall_hook_locked(args, man):
         os.chmod(target, 0o755)
         restored = True
     set_active_records(repo, records)
+    for extra in run_pointer_repos(man):
+        if extra == repo:
+            continue
+        with pointer_lock(extra):
+            set_active_records(
+                extra, [rec for rec in active_records(extra) if rec["run_id"] != args.run_id]
+            )
     ids = [rec["run_id"] for rec in records]
     return "HOOK_REMOVED", {
         "hook": str(target),
@@ -5039,6 +6146,209 @@ def _uninstall_hook_locked(args, man):
         "restored_backup": restored,
         "still_active": ids,
     }
+
+
+def _remove_worktree(repo: Path, path: Path, removed: list, kept: list, failures: list, label: str):
+    if not path.is_dir():
+        return True
+    proc = subprocess.run(
+        ["git", "-C", str(repo), "worktree", "remove", str(path)], capture_output=True, text=True
+    )
+    if proc.returncode != 0 and not worktree_dirt(path):
+        # Everything left is a root-level tool artifact or ignored: expendable.
+        proc = subprocess.run(
+            ["git", "-C", str(repo), "worktree", "remove", "--force", str(path)],
+            capture_output=True, text=True,
+        )
+    if proc.returncode == 0:
+        removed.append({"worktree": str(path), "for": label})
+        return True
+    reason = proc.stderr.strip() or "git worktree remove failed"
+    (kept if worktree_dirt(path) else failures).append(
+        {"worktree": str(path), "for": label, "reason": reason}
+    )
+    return False
+
+
+def _unintegrated(repo: Path, tip: str, base: str):
+    """(commits on `tip` that `base` lacks, None), or (None, why) when git cannot
+    say. Callers that delete must treat the second form as "keep"."""
+    for rev in (tip, base):
+        proc = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "--verify", "--quiet", rev + "^{commit}"],
+            capture_output=True, text=True,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return None, "%s is not a commit%s" % (rev, (": " + proc.stderr.strip()) if proc.stderr.strip() else "")
+    proc = subprocess.run(
+        ["git", "-C", str(repo), "rev-list", "--count", "%s..%s" % (base, tip)],
+        capture_output=True, text=True,
+    )
+    out = proc.stdout.strip()
+    if proc.returncode != 0 or not out.isdigit():
+        return None, proc.stderr.strip() or "git rev-list gave no count"
+    return int(out), None
+
+
+def _head_reference(man, repo: Path) -> str:
+    """What unit branches are compared against: the run head while it exists,
+    else the SHA recorded when release retired it."""
+    head = man.get("run_head_branch") or ""
+    exists = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "--verify", "--quiet", "refs/heads/" + head],
+        capture_output=True,
+    ).returncode == 0
+    if not exists and man.get("retired_run_head_sha"):
+        return man["retired_run_head_sha"]
+    return head
+
+
+def cleanup_git_side(man, everything: bool = False) -> dict:
+    """Remove worktrees and merged branches. Never raises: whatever could not
+    be done is reported.
+
+    By default only integrated units are considered. With `everything` (the run
+    is ending) every unit is, and a unit's worktree and branch go only when it
+    is clean (artifacts aside) and holds no commit the run head lacks.
+    """
+    removed, kept, failures = [], [], []
+    repo = Path(man["repo"])
+    head = _head_reference(man, repo)
+    for uid, state in sorted((man.get("unit_state") or {}).items()):
+        integrated = unit_stage(state) == "integrated"
+        if not integrated and not everything:
+            continue
+        try:
+            wt = Path(state["worktree"]) if state.get("worktree") else None
+            branch = state.get("branch")
+            exists = bool(branch) and bool(git(
+                repo, "rev-parse", "--verify", "--quiet", "refs/heads/" + branch, check=False
+            ).strip())
+            tip = branch if exists else None
+            if tip is None and wt and wt.is_dir():
+                tip = git(wt, "rev-parse", "HEAD", check=False).strip() or None
+                if not tip:
+                    kept.append({"worktree": str(wt), "for": uid, "reason": "unknown: cannot read its HEAD"})
+                    continue
+            ahead, why = _unintegrated(repo, tip, head) if tip else (0, None)
+            if ahead is None:
+                reason = "unknown: %s" % why
+                if wt and wt.is_dir():
+                    kept.append({"worktree": str(wt), "for": uid, "reason": reason})
+                if exists:
+                    kept.append({"branch": branch, "for": uid, "reason": reason})
+                continue
+            if everything:
+                dirt = worktree_dirt(wt) if wt and wt.is_dir() else []
+                if ahead or dirt:
+                    reason = ("unintegrated_commits: %d" % ahead) if ahead else ("dirty: " + "; ".join(dirt[:5]))
+                    if wt and wt.is_dir():
+                        kept.append({"worktree": str(wt), "for": uid, "reason": reason})
+                    if exists:
+                        kept.append({"branch": branch, "for": uid, "reason": reason})
+                    continue
+            gone = True
+            if wt:
+                gone = _remove_worktree(repo, wt, removed, kept, failures, uid)
+            if exists:
+                if not gone:
+                    kept.append({"branch": branch, "for": uid, "reason": "its worktree is still present"})
+                elif ahead:
+                    kept.append({"branch": branch, "for": uid, "reason": "unintegrated_commits: %d" % ahead})
+                else:
+                    proc = subprocess.run(
+                        ["git", "-C", str(repo), "branch", "-D", branch], capture_output=True, text=True
+                    )
+                    if proc.returncode == 0:
+                        removed.append({"branch": branch, "for": uid})
+                    else:
+                        failures.append({"branch": branch, "for": uid, "reason": proc.stderr.strip()})
+        except Exception as exc:  # reported, never raised
+            failures.append({"unit": uid, "reason": str(exc)})
+    return {"removed": removed, "kept": kept, "failures": failures}
+
+
+def _fast_forward_operator(man, repo: Path):
+    """(True, None) when the operator's branch was fast-forwarded, else (False, why)."""
+    units = man.get("unit_state") or {}
+    pending = [u for u in scoped_units(man) if unit_stage(units.get(u) or {}) != "integrated"]
+    if pending:
+        return False, "units not integrated: %s" % ", ".join(pending)
+    original = man.get("original_branch")
+    current = git(repo, "symbolic-ref", "--short", "-q", "HEAD", check=False).strip()
+    if not original or current != original:
+        return False, "the main checkout is on %s, not %s" % (current or "a detached HEAD", original)
+    dirt = [ln for ln in git(repo, "status", "--porcelain", check=False).splitlines() if ln.strip()]
+    if dirt:
+        return False, "the main checkout has uncommitted or untracked files: %s" % "; ".join(dirt[:3])
+    proc = subprocess.run(
+        ["git", "-C", str(repo), "merge", "--ff-only", man["run_head_branch"]],
+        capture_output=True, text=True,
+    )
+    if proc.returncode != 0:
+        return False, "fast-forward refused: %s" % proc.stderr.strip()
+    return True, None
+
+
+def teams_release(man) -> dict:
+    """The git side of releasing a Teams run. Never raises."""
+    out = {"cleanup": None, "run_head_branch": man.get("run_head_branch"),
+           "operator_branch_fast_forwarded": False, "failures": []}
+    try:
+        out["cleanup"] = cleanup_git_side(man, everything=True)
+        out["failures"].extend(out["cleanup"]["failures"])
+        repo = Path(man["repo"])
+        head = man["run_head_branch"]
+        head_alive = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "--verify", "--quiet", "refs/heads/" + head],
+            capture_output=True,
+        ).returncode == 0
+        ok, why = _fast_forward_operator(man, repo) if head_alive else (False, None)
+        out["operator_branch_fast_forwarded"] = ok
+        retire = ok
+        if not head_alive:
+            out["head_removed"] = True
+        elif not ok:
+            out["head_kept"] = why
+            original = man.get("original_branch")
+            if original:
+                ahead, reason = _unintegrated(repo, head, original)
+                if ahead == 0:
+                    retire = True
+                elif ahead is None:
+                    out["head_kept"] = "%s; unknown: %s" % (out["head_kept"], reason)
+        if retire:
+            removed, kept, failures = [], [], []
+            final = git(repo, "rev-parse", "--verify", "--quiet", head + "^{commit}", check=False).strip()
+            if not final:
+                out["head_kept"] = "cannot resolve the run head commit"
+            elif _remove_worktree(repo, Path(man["head_worktree"]), removed, kept, failures, "head"):
+                man["retired_run_head_sha"] = final
+                subprocess.run(
+                    ["git", "-C", str(repo), "branch", "-D", head], capture_output=True, text=True
+                )
+                out["head_removed"] = True
+                out.pop("head_kept", None)
+                try:
+                    worktrees_dir(repo, man["run_id"]).rmdir()
+                except OSError:
+                    pass
+            else:
+                out["head_kept"] = "head worktree removal failed"
+            out["failures"].extend(failures + kept)
+    except Exception as exc:  # reported, never raised
+        out["failures"].append({"reason": str(exc)})
+    return out
+
+
+BRIEF_SKILL_SECTIONS = (
+    "# No stubs, no shortcuts, no future-pass deferrals",
+    "# Test discipline",
+)
+REPORT_KINDS = ("candidate", "review", "integrate-ready", "failure")
+REPORT_ROLES = ("builder", "reviewer")
+INFO_ACTIONS = ("arm-watchdog", "settle", "escalate")
+WATCHDOG_MARGIN_SECONDS = 60
 
 
 def ts_epoch(ts) -> float:
@@ -5050,6 +6360,28 @@ def ts_epoch(ts) -> float:
 
 def epoch_iso(epoch) -> str:
     return datetime.fromtimestamp(float(epoch), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def escalate_unit(man, unit: str, because: str) -> None:
+    """Walk the shortest legal path to `escalated` and record why."""
+    state = unit_state(man, unit)
+    start = unit_stage(state)
+    if start == "escalated":
+        return
+    paths = {start: [start]}
+    queue = [start]
+    while queue:
+        node = queue.pop(0)
+        for nxt in TRANSITIONS.get(node, ()):
+            if nxt not in paths:
+                paths[nxt] = paths[node] + [nxt]
+                queue.append(nxt)
+    if "escalated" not in paths:
+        append_log(man["run_id"], "note", "%s cannot escalate from %s" % (unit, start), unit=unit, because=because)
+        return
+    for stage in paths["escalated"][1:]:
+        transition(man, unit, stage, because)
+    state["escalation_reason"] = because
 
 
 REMOVAL_RUNNER_KEYS = ("removable", "kept", "flagged", "exempt", "unreached", "elapsed_seconds", "overrun_seconds")
@@ -5070,9 +6402,10 @@ def lift_removal_data(doc) -> None:
             leg.setdefault("findings", [])
 
 
-QUALITY_KINDS = ("mutation", "dry", "crap", "removal")
+QUALITY_KINDS = ("mutation", "dry", "crap", "removal", "acceptance")
 ADVISORY_KINDS = ("dry", "removal")
-QUALITY_STATUSES = ("ran", "partial", "skipped", "restored")
+QUALITY_STATUSES = ("ran", "partial", "skipped", "restored", "pass", "fail")
+PASS_FAIL_KINDS = ("acceptance",)
 
 
 def _is_count(value) -> bool:
@@ -5135,6 +6468,12 @@ def _validate_leg_data(i: int, kind, data: dict) -> list:
                 for s in items
             ):
                 errors.append("legs[%d].data.%s must be a list of {candidate, %s}" % (i, key, field))
+    elif kind == "acceptance":
+        exit_code = data.get("exit_code")
+        if exit_code is not None and (isinstance(exit_code, bool) or not isinstance(exit_code, int)):
+            errors.append("legs[%d].data.exit_code must be an integer or null" % i)
+        if "output_tail" in data and not isinstance(data["output_tail"], str):
+            errors.append("legs[%d].data.output_tail must be text" % i)
     elif kind == "crap":
         funcs = data.get("functions", [])
         if not isinstance(funcs, list) or not all(
@@ -5148,11 +6487,13 @@ def _validate_leg_data(i: int, kind, data: dict) -> list:
     return errors
 
 
-def validate_quality(doc) -> list:
+def validate_quality(doc, require_sha: bool = True) -> list:
     if not isinstance(doc, dict):
         return ["quality file must be a JSON object"]
     errors = []
-    if doc.get("sha") is not None and not isinstance(doc.get("sha"), str):
+    if require_sha and (not isinstance(doc.get("sha"), str) or not doc.get("sha")):
+        errors.append("sha: non-empty string required")
+    elif not require_sha and doc.get("sha") is not None and not isinstance(doc.get("sha"), str):
         errors.append("sha must be a string")
     equivalents = doc.get("equivalents", [])
     if not isinstance(equivalents, list) or not all(
@@ -5172,6 +6513,8 @@ def validate_quality(doc) -> list:
             errors.append("legs[%d].kind must be one of %s" % (i, "|".join(QUALITY_KINDS)))
         if leg.get("status") not in QUALITY_STATUSES:
             errors.append("legs[%d].status must be one of %s" % (i, "|".join(QUALITY_STATUSES)))
+        elif leg["status"] in ("pass", "fail") and leg.get("kind") not in PASS_FAIL_KINDS:
+            errors.append("legs[%d].status %s belongs to the %s leg only" % (i, leg["status"], "|".join(PASS_FAIL_KINDS)))
         if leg.get("reason") is not None and not isinstance(leg.get("reason"), str):
             errors.append("legs[%d].reason must be a string or null" % i)
         elif leg.get("status") == "skipped" and not (leg.get("reason") or "").strip():
@@ -5256,12 +6599,13 @@ def _judge_mutation(leg, rigor: str, threshold: int, declared: dict):
             findings.append(_finding(
                 "high",
                 "Partial mutation run under critical rigor: %d site(s) not reached%s. Narrow the test "
-                "command or raise the budget; lowering the rigor is a logged decision for the orchestrator"
+                "command or raise the budget; lowering the rigor is a logged decision for the Lead"
                 % (len(unreached), (": " + _site_list(unreached)) if unreached else ""),
                 key="mutation partial run"))
     elif live and killed * 100 < threshold * effective:
+        # Below the threshold under normal rigor it is reported, not blocking: only critical code is held to it.
         findings.append(_finding(
-            "high",
+            "low",
             "Mutation kill rate %s%% is below the %d%% threshold; %d survivor(s): %s"
             % (rate, threshold, len(live), _site_list([s["site"] for s in live])),
             key="mutation kill rate below threshold"))
@@ -5273,7 +6617,7 @@ def _span_text(span) -> str:
 
 
 def _judge_dry(leg, threshold: float):
-    """(status, reason, findings, summary) for one dry leg carrying raw pairs.
+    """(status, reason, findings, summary) for one dry leg carrying raw pairs (KTD25).
     A pair is a candidate, never a gate: every finding is low."""
     pairs = [p for p in leg["data"].get("pairs", []) if p["score"] >= threshold]
     findings, removal_candidates = [], []
@@ -5298,7 +6642,7 @@ def _judge_dry(leg, threshold: float):
 
 
 def _judge_removal(leg):
-    """(status, reason, findings, summary) for one removal leg. It is informational:
+    """(status, reason, findings, summary) for one removal leg (KTD7). It is informational:
     a candidate the check could not decide is low severity, and the verdicts are recorded."""
     data = leg["data"]
     findings = []
@@ -5315,7 +6659,8 @@ def _judge_removal(leg):
     return leg["status"], leg.get("reason"), findings, summary
 
 
-def _judge_crap(leg, threshold: int, fix_max: int):
+def _judge_crap(leg, threshold: int, fix_max: int, rigor=None):
+    """A breach blocks under critical rigor and is reported (low) otherwise."""
     functions = leg["data"].get("functions", [])
     if not functions:
         return "skipped", "no changed functions were scored", [], {}
@@ -5331,9 +6676,40 @@ def _judge_crap(leg, threshold: int, fix_max: int):
             fix = ("simplify or split the function; adding tests also qualifies because its complexity is at or below %d" % fix_max
                    if f["complexity"] <= fix_max else "simplify or split the function; tests alone cannot bring it down")
             findings.append(_finding(
-                "high", "CRAP score %s exceeds %d for %s (complexity %d): %s" % (f["score"], threshold, where, f["complexity"], fix),
+                "high" if rigor == "critical" else "low", "CRAP score %s exceeds %d for %s (complexity %d): %s" % (f["score"], threshold, where, f["complexity"], fix),
                 f["file"], key="crap: " + where))
     return leg["status"], leg.get("reason"), findings, {"functions": len(functions), "breaches": breaches, "threshold": threshold}
+
+
+def _tail_lines(text, count: int) -> str:
+    lines = [ln for ln in str(text or "").splitlines() if ln.strip()]
+    return " / ".join(lines[-count:])
+
+
+def _judge_acceptance(leg, rigor, repo: Path):
+    """(status, reason, findings, summary) for the acceptance leg: the project's own command
+    ran the unit's real entry points on realistic data. Failing it blocks; not having one
+    blocks too, unless the unit is trivial or the project states why it has none."""
+    data = leg.get("data") or {}
+    status, reason = leg["status"], leg.get("reason")
+    summary = {"command": data.get("command"), "exit_code": data.get("exit_code"), "seconds": data.get("seconds")}
+    failed = status == "fail" or (status == "pass" and data.get("exit_code") not in (None, 0))
+    if failed:
+        code = data.get("exit_code")
+        how = "exit %s" % code if code is not None else (reason or "no exit code")
+        return "fail", reason, [_finding(
+            "high", "acceptance failed (%s): %s" % (how, _tail_lines(data.get("output_tail"), 5) or "no output"),
+            key="acceptance")], summary
+    if status == "skipped":
+        excused = rigor == "trivial" or (read_repo_config(repo).get(ACCEPTANCE_GAP_KEY) or "").strip()
+        return "skipped", reason, [_finding(
+            "low" if excused else "high",
+            "acceptance did not run (%s): set %s in %s to a command that runs the unit's real entry "
+            "points on realistic data and checks the project's budgets%s"
+            % (reason, ACCEPTANCE_COMMAND_KEY, CONFIG_REL,
+               "" if excused else "; or, if this project has none, state why as %s" % ACCEPTANCE_GAP_KEY),
+            key="acceptance gap")], summary
+    return status, reason, [], summary
 
 
 # A mutation leg skipped for one of these reasons did not measure the code: the
@@ -5345,8 +6721,9 @@ MUTATION_GAP_KEY = "MUTATION_GAP_REASON"
 
 
 def mutation_gap(kind, status, reason, rigor, repo: Path):
-    """A blocking finding for a mutation leg skipped for missing tooling, unless the
-    unit is trivial or the project states MUTATION_GAP_REASON; else None."""
+    """A blocking finding (low under normal rigor: reported, not blocking) for a mutation
+    leg skipped for missing tooling, unless the unit is trivial or the project states
+    MUTATION_GAP_REASON; else None."""
     if kind != "mutation" or status != "skipped" or (rigor or {}).get("level") == "trivial":
         return None
     if not MUTATION_GAP_RE.search(reason or ""):
@@ -5354,7 +6731,7 @@ def mutation_gap(kind, status, reason, rigor, repo: Path):
     if (read_repo_config(repo).get(MUTATION_GAP_KEY) or "").strip():
         return None
     return _finding(
-        "high",
+        "low" if (rigor or {}).get("level") == "normal" else "high",
         "mutation did not run (%s): the changed code is not mutation-tested. Install the tool or add a "
         "mutation adapter for the language, then measure again; or, if this project cannot be "
         "mutation-tested, state why as %s in %s" % (reason, MUTATION_GAP_KEY, CONFIG_REL),
@@ -5376,9 +6753,10 @@ def quality_limits(repo: Path) -> dict:
 def apply_quality(man, unit: str, state, sha, doc):
     """Judge one quality file and record one round per leg, at one SHA.
 
-    Returns (word, detail); the caller saves the manifest. Nothing is
-    recorded when a bar is misspelled or a mutation leg needs a rigor nobody
-    recorded.
+    The single home of KTD2: ingest's candidate report and the `quality`
+    command both land here. Returns (word, detail); the caller saves the
+    manifest and routes the unit. Nothing is recorded when a bar is
+    misspelled or a mutation leg needs a rigor nobody recorded.
     """
     repo = Path(man["repo"])
     limits = quality_limits(repo)
@@ -5408,7 +6786,9 @@ def apply_quality(man, unit: str, state, sha, doc):
             status, reason, findings, summary = _judge_removal(leg)
         elif kind == "crap" and "data" in leg:
             status, reason, findings, summary = _judge_crap(
-                leg, limits[CRAP_KEY], limits[CRAP_FIX_KEY])
+                leg, limits[CRAP_KEY], limits[CRAP_FIX_KEY], (rigor or {}).get("level"))
+        elif kind == "acceptance":
+            status, reason, findings, summary = _judge_acceptance(leg, (rigor or {}).get("level"), repo)
         if status == "skipped" and leg["status"] != "skipped":
             findings = []
         gap = mutation_gap(kind, status, reason, rigor, repo)
@@ -5458,6 +6838,22 @@ def apply_quality(man, unit: str, state, sha, doc):
         {"kind": f["kind"], "severity": f["severity"], "title": f["title"], "file": f.get("file")} for f in blocking],
         "residual": residual, "skipped": skipped, "quality_cap": cap}
     return word, detail
+
+
+def route_quality(man, unit: str, state, sha, word: str, blocking: list) -> None:
+    """On the Teams tier a candidate with a blocking quality finding goes straight back to
+    its builder as a fix; no reviewer is spent on it (KTD33)."""
+    if not blocking:
+        return
+    _fix_context(
+        state, "quality", sha=sha,
+        findings=[{"kind": f["kind"], "severity": f["severity"], "title": f["title"], "file": f.get("file")}
+                  for f in blocking],
+    )
+    if unit_stage(state) == "candidate":
+        transition(man, unit, "fixing", "quality round has %d blocking finding(s)" % len(blocking))
+    if word == "ESCALATE":
+        escalate_unit(man, unit, "quality rounds past the cap")
 
 
 def cmd_rigor(args):
@@ -5693,9 +7089,14 @@ def cmd_equip_check(args):
                     "the test command uses %.2f cores on 1 token (more than %.1f): lower its workers with "
                     "SHIP_INNER_WORKERS or count them in the job width; its real width is about %d"
                     % (measured, OVER_WIDTH_FACTOR, int(math.ceil(measured))))
+    acceptance = (read_repo_config(repo).get(ACCEPTANCE_COMMAND_KEY) or "").strip() or None
     detail = {"legs": legs, "settings_digest": doc["settings_digest"], "samples": samples,
-              "affinity": affinity or None, "measured_cores": measured, "whole_suite_accepted": accepted}
-    lines = "\n".join(_leg_line(leg) for leg in legs)
+              "affinity": affinity or None, "measured_cores": measured, "whole_suite_accepted": accepted,
+              "acceptance": acceptance}
+    lines = "\n".join(
+        [_leg_line(leg) for leg in legs]
+        + ["acceptance: %s" % (acceptance or "(missing: %s is not set in %s)" % (ACCEPTANCE_COMMAND_KEY, CONFIG_REL))]
+    )
     if problems:
         detail["problems"] = problems
         raise Operational(
@@ -5786,12 +7187,10 @@ def equip_gate(man, unit: str) -> None:
             )
 
 
-
-
 def cmd_quality(args):
     """Record quality rounds for a unit's SHA; gate on blocking findings as `findings` does.
 
-    Words: QUALITY_CLEAR, QUALITY_SKIPPED (no leg evaluated the code),
+    Words: QUALITY_CLEAR, QUALITY_SKIPPED (no leg evaluated the code, R36),
     QUALITY_FINDINGS, REPEATING (same-kind blocking findings repeat the previous round of
     that kind), ESCALATE (a blocking round beyond MAX_QUALITY_ROUNDS), EQUIP_REQUIRED (no
     equip-check for the run, or the leg settings changed since; see equip_gate).
@@ -5810,7 +7209,7 @@ def cmd_quality(args):
         )
     doc = read_json_file(Path(args.file))
     lift_removal_data(doc)
-    errors = validate_quality(doc)
+    errors = validate_quality(doc, require_sha=False)
     if errors:
         raise Operational(
             "REFUSED",
@@ -5819,6 +7218,15 @@ def cmd_quality(args):
             {"errors": errors},
         )
     sha = args.sha
+    if man.get("teams"):
+        stage = unit_stage(state)
+        if stage != "candidate":
+            raise Operational(
+                "REFUSED",
+                "%s is in stage %s; quality results are recorded while the unit is a candidate" % (args.unit, stage),
+                {"unit": args.unit, "stage": stage},
+            )
+        sha = require_candidate_sha(man, state, args.unit, args.sha, "the quality round")
     if doc.get("sha") and sha and not (doc["sha"].startswith(sha) or sha.startswith(doc["sha"])):
         raise Operational(
             "REFUSED",
@@ -5826,6 +7234,8 @@ def cmd_quality(args):
             {"unit": args.unit, "sha": sha, "file_sha": doc["sha"]},
         )
     word, detail = apply_quality(man, args.unit, state, sha, doc)
+    if man.get("teams"):
+        route_quality(man, args.unit, state, sha, word, detail["blocking"])
     save_manifest(man)
     if word == "ESCALATE":
         append_log(
@@ -5851,8 +7261,8 @@ def cmd_quality(args):
     return word, detail
 
 
-def quality_gate(man, state, unit: str) -> None:
-    """QUALITY_HARD_GATE=on: a verdict is refused until the last review
+def quality_gate(man, state, unit: str, sha) -> None:
+    """QUALITY_HARD_GATE=on (KTD9): a verdict is refused until the last review
     round and the last round of every quality kind are free of blocking findings, and each
     applicable leg has a recorded round, whatever its status."""
     repo = Path(man["repo"])
@@ -5870,11 +7280,11 @@ def quality_gate(man, state, unit: str) -> None:
     reviews = state.get("review_rounds") or []
     if reviews and round_blocking(reviews[-1]):
         problems.append("the last review round still has blocking findings")
-    rounds = state.get("quality_rounds") or []
-    applicable = ["dry", "crap"] if rigor == "trivial" else ["mutation", "dry", "crap"]
+    rounds = [r for r in state.get("quality_rounds") or [] if not sha or r.get("sha") == sha]
+    applicable = ["dry", "crap"] if rigor == "trivial" else ["mutation", "dry", "crap", "acceptance"]
     for kind in applicable:
         if not [r for r in rounds if r["kind"] == kind]:
-            problems.append("no %s quality round is recorded" % kind)
+            problems.append("no %s quality round is recorded%s" % (kind, " at " + sha[:12] if sha else ""))
     for kind in sorted({r["kind"] for r in rounds}):
         if [r for r in rounds if r["kind"] == kind][-1].get("fingerprints"):
             problems.append("the last %s quality round still has blocking findings" % kind)
@@ -5886,6 +7296,10 @@ def quality_gate(man, state, unit: str) -> None:
         )
 
 
+def _fix_context(state, kind: str, **fields) -> None:
+    state["fix_context"] = dict(kind=kind, **fields)
+
+
 def _norm(path: str) -> str:
     return path.replace("\\", "/").strip("/")
 
@@ -5893,6 +7307,17 @@ def _norm(path: str) -> str:
 def files_overlap(a: str, b: str) -> bool:
     a, b = _norm(a), _norm(b)
     return a == b or a.startswith(b + "/") or b.startswith(a + "/")
+
+
+REPORT_SCHEMAS = {
+    "candidate": '"payloads": {"result": "<path to the CE implementation-result JSON>", "quality": "<path to the quality file below>"}  (sha = your branch tip; commit first, leave the worktree clean)',
+    "review": '"payloads": {"findings": "<path to {\\"unit\\": ..., \\"findings\\": [...]}>", "verdict": "<path to the conformance verdict JSON; required when nothing blocks>"}  (sha = the candidate sha you reviewed)',
+    "integrate-ready": '"payloads": {"verification": "<path to {\\"commands\\": [...], \\"passed\\": true|false, \\"output_tail\\": \\"...\\"}>"}  (sha = your rebased commit)',
+    "failure": '"payloads": {"reason": "<what stopped you>"}  (sha = your last commit, or null)',
+}
+
+
+NEAR_DUPLICATE_RE = re.compile(r"near-duplicate", re.IGNORECASE)
 
 
 def cmd_release(args):
@@ -5940,7 +7365,20 @@ def cmd_release(args):
         if args.all:
             for run_id in run_ids:
                 held.enter_context(run_lock(run_id))
-        return _release_locked(args, cwd_repo, run_ids, pointer_reset)
+        teams_reports = {}
+        for run_id in run_ids:
+            try:
+                man = load_manifest(run_id, touch=False)
+            except (Operational, TrustFailure):
+                continue
+            if man.get("teams"):
+                teams_reports[run_id] = teams_release(man)
+                if man.get("retired_run_head_sha"):
+                    save_manifest(man)
+        outcome = _release_locked(args, cwd_repo, run_ids, pointer_reset)
+        if teams_reports:
+            outcome[1]["teams"] = teams_reports
+        return outcome
 
 
 def _release_locked(args, cwd_repo, run_ids, pointer_reset):
@@ -5958,6 +7396,8 @@ def _release_locked(args, cwd_repo, run_ids, pointer_reset):
             man = None
         if man and man.get("repo"):
             targets.setdefault(Path(man["repo"]), set()).add(run_id)
+            for extra in run_pointer_repos(man):
+                targets.setdefault(extra, set()).add(run_id)
 
     # Pointer first, hook second. The reverse order left a window in which the
     # hook was gone while a record still claimed the run was active: a
@@ -6013,6 +7453,14 @@ def _release_locked(args, cwd_repo, run_ids, pointer_reset):
         if hook_path in hooks:
             still_active.setdefault(str(hook_path), []).append(run_id)
 
+    # A hook armed for another runs root serves runs this call cannot see: keep it.
+    foreign_hooks = {}
+    for hook_path, hook_repo in hooks.items():
+        root = foreign_hook_root(hook_path)
+        if root is not None:
+            foreign_hooks[str(hook_path)] = (str(root), hook_repo)
+            still_active.setdefault(str(hook_path), []).append("<runs root %s>" % root)
+
     hook_removed = False
     backup_restored = False
     for hook_path in hooks:
@@ -6033,13 +7481,21 @@ def _release_locked(args, cwd_repo, run_ids, pointer_reset):
         mark_run_collectable(run_id)
     prune_collectable_state()
 
-    return "RELEASED", {
+    out = {
         "cleared_run_ids": run_ids,
         "hook_removed": hook_removed,
         "backup_restored": backup_restored,
         "still_active": {k: sorted(set(v)) for k, v in still_active.items()},
+        "foreign_hooks": {k: root for k, (root, _) in foreign_hooks.items()},
         "pointer_reset": sorted(set(pointer_reset)),
     }
+    if foreign_hooks:
+        out["note"] = (
+            "kept: a hook armed for another runs root keeps those runs gated; release them "
+            "from that root: "
+            + "; ".join(foreign_release_command(root, hook_repo) for root, hook_repo in foreign_hooks.values())
+        )
+    return "RELEASED", out
 
 
 def cmd_hook_check(args):
@@ -6053,13 +7509,13 @@ def cmd_hook_check(args):
     # reap_stale_runs.
     ids = reap_stale_runs(repo, allow_pid_reap=False)
     if not ids:
-        return 0
+        return refuse_unregistered_worktree(repo, args.msg_file)
     if len(ids) > 1:
         sys.stderr.write(
             "plan-guard: %d active runs for this repository (%s); clear all but one "
             "with: plan-guard.py release --run-id <id>\n"
             "plan-guard: use release, not uninstall-hook: one hook file is shared by every "
-            "working tree of the repository, so "
+            "worktree of the repository and gates the worktrees of the active runs, so "
             "removing it would leave the remaining run active but "
             "ungated, and release also works when a run's manifest is unreadable.\n"
             % (len(ids), ", ".join(ids))
@@ -6081,7 +7537,13 @@ def cmd_hook_check(args):
     message = Path(args.msg_file).read_text(encoding="utf-8", errors="replace")
     units = TRAILER_UNIT_RE.findall(message)
     tokens = TRAILER_TOKEN_RE.findall(message)
+    candidates = TRAILER_CANDIDATE_RE.findall(message)
     fixes = TRAILER_FIX_RE.findall(message)
+    mapped = unit_for_worktree(man, repo)
+    if candidates:
+        return check_candidate_commit(
+            man, run_id, mapped, candidates[-1], bool(units or tokens or fixes), repo
+        )
     if fixes:
         if units:
             sys.stderr.write(
@@ -6089,21 +7551,38 @@ def cmd_hook_check(args):
                 "commit carries exactly one Plan-Unit trailer\n" % (units[-1], fixes[-1])
             )
             return 1
-        return check_fix_commit(run_id, fixes[-1], tokens, repo)
+        return check_fix_commit(run_id, fixes[-1], tokens, mapped, repo)
     if not units or not tokens:
         sys.stderr.write(
             "plan-guard: run '%s' is active, so this commit needs both trailers:\n"
             "    Plan-Unit: <U-ID>\n    Ship-Token: <token>\n"
-            "Earn a token with a clean conformance verdict:\n"
+            "%sEarn a token with a clean conformance verdict:\n"
             "    plan-guard.py verdict --run-id %s --unit <U-ID> --file <json>\n"
             "or record a deliberate exception:\n"
             "    plan-guard.py override --run-id %s --unit <U-ID> --reason \"<why>\"\n"
             "or, for a driver fix that spans units:\n"
             "    plan-guard.py fix-commit --run-id %s --reason \"<why>\" --paths-from <file>\n"
-            % (run_id, run_id, run_id, run_id)
+            % (
+                run_id,
+                "    (or, in the worktree registered for a building unit: Ship-Candidate: <U-ID>)\n"
+                if mapped
+                else "",
+                run_id,
+                run_id,
+                run_id,
+            )
         )
         return 1
     unit, token = units[-1], tokens[-1]
+    if mapped is not None and unit != mapped:
+        sys.stderr.write(
+            "plan-guard: this worktree belongs to %s; a Plan-Unit/Ship-Token commit here must "
+            "name %s, not %s. Another unit's token authorizes nothing in this worktree\n"
+            % (mapped, mapped, unit)
+        )
+        return 1
+    if mapped is not None and staged_outside_declared(man, mapped, repo, run_id):
+        return 1
     expected = man.get("unit_state", {}).get(unit, {}).get("commit_token")
     if not expected:
         sys.stderr.write(
@@ -6121,12 +7600,18 @@ def cmd_hook_check(args):
         return 1
     if staged_claim_refusal(man, unit, repo, run_id):
         return 1
-    return 0
+    return check_staged_blobs(man, run_id, unit, repo)
 
 
-def check_fix_commit(run_id: str, fix_id: str, tokens, repo: Path) -> int:
+def check_fix_commit(run_id: str, fix_id: str, tokens, mapped, repo: Path) -> int:
     """Accept a `Plan-Unit: FIX-<n>` commit only with that fix's token, used
     once, staging exactly the paths `fix-commit` recorded."""
+    if mapped is not None:
+        sys.stderr.write(
+            "plan-guard: this worktree belongs to %s; a driver fix (%s) spans units, so it is "
+            "committed outside any unit's worktree\n" % (mapped, fix_id)
+        )
+        return 1
     if not tokens:
         sys.stderr.write(
             "plan-guard: Plan-Unit: %s needs its Ship-Token; print a fix's token with:\n"
@@ -6135,8 +7620,6 @@ def check_fix_commit(run_id: str, fix_id: str, tokens, repo: Path) -> int:
         )
         return 1
     try:
-        # Read, check and mark used under one run lock, so two commits racing
-        # on the same token cannot both see it unused.
         with run_lock(run_id):
             man = load_manifest(run_id)
             fix = find_fix(man, fix_id)
@@ -6183,6 +7666,124 @@ def check_fix_commit(run_id: str, fix_id: str, tokens, repo: Path) -> int:
     return 0
 
 
+def staged_outside_declared(man, unit: str, repo: Path, run_id: str) -> bool:
+    """Refuse (and say so) when anything staged against HEAD, deletions and both
+    sides of a rename included, is outside the unit's declared files."""
+    declared = unit_declared(man, unit)
+    if not declared:
+        sys.stderr.write(
+            "plan-guard: %s declares no files, so no commit in its worktree can be certified "
+            "or accepted as a candidate; declare its files in the plan and relock\n" % unit
+        )
+        return True
+    covered = declared + own_claimed(man, unit)
+    outside = [p for p in staged_paths(repo) if not _covered_by_declared(p, covered)]
+    if outside:
+        sys.stderr.write(
+            "plan-guard: %s is staged but outside the files declared for %s (%s); a unit "
+            "commits only its declared files, or files it claimed on the record: "
+            "plan-guard.py claim --run-id %s --unit %s --file %s\n"
+            % (", ".join(outside[:5]), unit, ", ".join(declared), run_id, unit, outside[0])
+        )
+        return True
+    return False
+
+
+def check_candidate_commit(
+    man, run_id: str, mapped, unit: str, has_token: bool, repo: Path
+) -> int:
+    """Accept a `Ship-Candidate:` commit only in the unit's own registered
+    worktree while the unit is being built or fixed (KTD21)."""
+    if has_token:
+        sys.stderr.write(
+            "plan-guard: a Ship-Candidate commit carries no Plan-Unit or Ship-Token; only "
+            "the certified commit does\n"
+        )
+        return 1
+    if mapped is None:
+        sys.stderr.write(
+            "plan-guard: Ship-Candidate is accepted only in a worktree registered for a unit "
+            "of run '%s'; this checkout is not one. Commit in the unit's assigned worktree, "
+            "or earn a token with plan-guard.py verdict\n" % run_id
+        )
+        return 1
+    stage = unit_stage((man.get("unit_state") or {}).get(mapped))
+    if unit != mapped or stage not in ("building", "fixing"):
+        sys.stderr.write(
+            "plan-guard: Ship-Candidate: %s refused in the worktree of %s (stage %s); a "
+            "candidate commit names the worktree's own unit while it is building or fixing\n"
+            % (unit, mapped, stage)
+        )
+        return 1
+    if staged_outside_declared(man, mapped, repo, run_id):
+        return 1
+    if staged_claim_refusal(man, mapped, repo, run_id, others_only=True):
+        return 1
+    return 0
+
+
+def check_staged_blobs(man, run_id: str, unit: str, repo: Path) -> int:
+    """For an assigned unit, the staged declared files must be the certified
+    blob set; refuse on the first difference, naming the file (KTD20)."""
+    state = (man.get("unit_state") or {}).get(unit) or {}
+    if not state.get("assignment_id"):
+        return 0
+    if not unit_declared(man, unit):
+        sys.stderr.write(
+            "plan-guard: %s declares no files, so its token certifies nothing; declare its "
+            "files in the plan and relock\n" % unit
+        )
+        return 1
+    if state.get("certified_blobs") is None:
+        return 0
+    staged = staged_blob_set(repo, unit_declared(man, unit))
+    certified = state["certified_blobs"]
+    for path in sorted(set(staged) | set(certified)):
+        if staged.get(path) != certified.get(path):
+            sys.stderr.write(
+                "plan-guard: %s differs from what the verdict certified for %s (staged %s, "
+                "certified %s); the token covers the reviewed content only. Re-review the "
+                "changed content, then: plan-guard.py verdict --run-id %s --unit %s --sha "
+                "<sha> --file <json>\n"
+                % (path, unit, staged.get(path) or "absent", certified.get(path) or "absent",
+                   run_id, unit)
+            )
+            return 1
+    return 0
+
+
+def refuse_unregistered_worktree(repo: Path, msg_file: str) -> int:
+    """A Ship-Candidate commit in a checkout no run registered is refused while a
+    run is active against the same repository (a unit builder committed in the
+    wrong place). Any other commit there is not the run's own, so it passes:
+    unregistered linked worktrees, the main checkout, and unrelated repositories."""
+    common = git_common_dir(repo)
+    git_dir = _git_discovered(repo, "rev-parse", "--absolute-git-dir").strip()
+    if not common or not git_dir:
+        return 0
+    message = Path(msg_file).read_text(encoding="utf-8", errors="replace")
+    if not TRAILER_CANDIDATE_RE.search(message):
+        return 0
+    try:
+        active_ids, _unreadable = _scan_active_run_ids()
+    except (OSError, TrustFailure):
+        return 0
+    for other in sorted(active_ids):
+        try:
+            other_man = load_manifest(other, touch=False)
+        except (Operational, TrustFailure):
+            continue
+        if other_man.get("repo") and git_common_dir(Path(other_man["repo"])) == common:
+            sys.stderr.write(
+                "plan-guard: run '%s' is active for this repository and this checkout "
+                "is not registered for it, so the commit is refused. Commit in a worktree "
+                "assigned with plan-guard.py assign, or release the run: plan-guard.py "
+                "release --run-id %s\n" % (other, other)
+            )
+            return 1
+    return 0
+
+
 # ------------------------------------------------------------------- plumbing
 
 
@@ -6194,7 +7795,25 @@ def build_parser():
     p.add_argument("--run-id", required=True)
     p.add_argument("--plan", required=True)
     p.add_argument("--repo")
+    p.add_argument("--teams", action="store_true", help="run on the Teams tier: cut ship/<run-id>/head into its own worktree")
+    p.add_argument("--only", help="with --teams: scope the run to this one unit (standalone ship-unit)")
+    p.add_argument("--plan-check", help="the plan check, written against the user's request: a file with the headings %s" % ", ".join("## " + h for h in PLAN_CHECK_HEADINGS))
+    p.add_argument("--approval", help="optional: the user's own words, quoted, when the user approved the plan check")
+    p.add_argument("--delegation", choices=("native", "t3"), help="how agents are spawned: t3 makes a takeover and its verify review prove they ran on a provider other than the author's (default native); kept for the run")
+    p.add_argument("--no-plan-check", metavar="REASON", help="lock without a plan check; the reason is logged and audit reports it as drift")
     p.set_defaults(func=cmd_lock)
+
+    checkpoint_help = (
+        "record that a finished area (every unit of it committed or removed by a relock) was tested "
+        "end to end: the report file, and with CHECKPOINT=user the user's words; with CHECKPOINT=area "
+        "or user, packet refuses the next area until it is recorded"
+    )
+    p = sub.add_parser("checkpoint", help=checkpoint_help, description=checkpoint_help)
+    p.add_argument("--run-id", required=True)
+    p.add_argument("--area", required=True)
+    p.add_argument("--report", required=True, help="the end-to-end test report of the area (at least %d non-blank characters)" % CHECKPOINT_REPORT_MIN_CHARS)
+    p.add_argument("--approval", help="the user's own words, quoted; required with CHECKPOINT=user")
+    p.set_defaults(func=cmd_checkpoint)
 
     p = sub.add_parser("packet", help="extract one unit's brief verbatim from the plan")
     p.add_argument("--run-id", required=True)
@@ -6205,8 +7824,8 @@ def build_parser():
 
     findings_help = (
         "record one review round: FINDINGS_CLEAR, FINDINGS_NONBLOCKING or "
-        "FINDINGS_RECORDED, or refuse with LOOP_STOP (route design-review, then "
-        "escalate, then stop) or REPEATING (route new-builder). Optional finding "
+        "FINDINGS_RECORDED, or refuse with LOOP_STOP (route escalate: a takeover by a "
+        "different provider, then stop) or REPEATING (route new-builder). Optional finding "
         "fields: flow (the user-visible flow or state machine), neighbor (true when "
         "the previous repair broke the code next to it)"
     )
@@ -6214,7 +7833,7 @@ def build_parser():
     p.add_argument("--run-id", required=True)
     p.add_argument("--unit", required=True)
     p.add_argument("--file", required=True)
-    p.add_argument("--sha", help="the commit reviewed, recorded with the round")
+    p.add_argument("--sha", help="the candidate SHA reviewed; required for an assigned unit")
     p.set_defaults(func=cmd_findings)
 
     spawn_help = (
@@ -6232,8 +7851,9 @@ def build_parser():
     p.set_defaults(func=cmd_spawn)
 
     design_help = (
-        "record the design review a LOOP_STOP (route design-review) asked for: the state "
-        "table the fix was written against; logs a decision and reopens the loop"
+        "record the state table the driver wrote as optional input for a takeover (after "
+        "LOOP_STOP route escalate, before the takeover is spawned); logs a decision, the "
+        "loop stays halted"
     )
     p = sub.add_parser("design-review", help=design_help, description=design_help)
     p.add_argument("--run-id", required=True)
@@ -6289,7 +7909,7 @@ def build_parser():
                    help="run the mutation leg's command once and measure the cores it uses")
     p.set_defaults(func=cmd_equip_check)
 
-    p = sub.add_parser("release-flight", help="abandon an in-flight unit so another may be briefed")
+    p = sub.add_parser("release-flight", help="alias of recover without --assignment: abandon an in-flight unit so another may be briefed")
     p.add_argument("--run-id", required=True)
     p.add_argument("--unit", required=True)
     p.set_defaults(func=cmd_release_flight)
@@ -6305,10 +7925,34 @@ def build_parser():
     p.add_argument("--file", required=True)
     p.set_defaults(func=cmd_result)
 
-    p = sub.add_parser("verdict", help="validate a conformance verdict and mint a token")
+    submit_help = "a reviewer submits its own findings or verdict; the driver never writes them"
+    p = sub.add_parser("submit", help=submit_help, description=submit_help)
     p.add_argument("--run-id", required=True)
     p.add_argument("--unit", required=True)
+    p.add_argument("--key", required=True, help="the key `spawn` printed for this review or verify agent")
+    p.add_argument("--kind", required=True, choices=SUBMISSION_KINDS)
     p.add_argument("--file", required=True)
+    p.set_defaults(func=cmd_submit)
+
+    read_help = (
+        "the driver records that it read a unit's final diff (the files it declares and claims, "
+        "as they are now) and what it checked; verdict refuses without it unless rigor is trivial"
+    )
+    p = sub.add_parser("read", help=read_help, description=read_help)
+    p.add_argument("--run-id", required=True)
+    p.add_argument("--unit", required=True)
+    p.add_argument("--note", required=True, help="at least %d characters: what you checked in the diff" % READ_NOTE_MIN_CHARS)
+    p.set_defaults(func=cmd_read)
+
+    verdict_help = (
+        "validate a conformance verdict and mint a token; the verdict is the one a reviewer "
+        "submitted (plan-guard.py submit), the latest unless --file names another submitted one"
+    )
+    p = sub.add_parser("verdict", help=verdict_help, description=verdict_help)
+    p.add_argument("--run-id", required=True)
+    p.add_argument("--unit", required=True)
+    p.add_argument("--file", help="a verdict file a reviewer submitted, byte for byte")
+    p.add_argument("--sha", help="the reviewed SHA; required for an assigned unit")
     p.set_defaults(func=cmd_verdict)
 
     p = sub.add_parser("commit-token", help="print the token issued for a unit")

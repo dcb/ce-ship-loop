@@ -1,6 +1,6 @@
 # Run tooling: measure the run, and build the project's own tools
 
-`ship-loop` Step 2b and the between-rounds step read this file. It applies to every project, in any language. The skill ships only the generic helpers in `ship-loop/tools/bin/`: `cpu`, `waitfor`, `show`, `replace`, `mine` and `breakred`. Everything project-specific in this file is something **you build for the project you are in**, in its own tools folder, in its own languages and conventions. The project's rules (languages allowed, host limits, what may be installed) bind these tools like any other code. A new technology that the project's rules say needs the user's yes still needs it.
+`ship-loop` Step 2 and the between-rounds step read this file. It applies to every project, in any language. The skill ships only the generic helpers in `ship-loop/tools/bin/`: `cpu`, `waitfor`, `show`, `replace`, `mine` and `breakred`, and the five tools of the driver's own ritual: `ship-commit`, `standalone-check`, `review-round`, `quality-legs` and `brief-fill` (section 9). Everything project-specific in this file is something **you build for the project you are in**, in its own tools folder, in its own languages and conventions. The project's rules (languages allowed, host limits, what may be installed) bind these tools like any other code. A new technology that the project's rules say needs the user's yes still needs it.
 
 **Why this file exists.** In a measured run of 785 agents over 19 hours:
 - every tool call re-read about 75 k tokens of context;
@@ -14,18 +14,15 @@ None of it was measured while the run was going. A build that does not measure i
 
 ## 1. Measure every round, and turn repeated actions into tools
 
-A **round** is a batch of agent reports you have integrated, such as a wave of builders or a set of reviews and repairs.
+A **round** is a batch of agent reports you have integrated: a wave of builders, or a set of reviews and repairs. After each round:
 
-In Codex and Antigravity, review the round’s available worker reports and controller events for repeated work, failed commands and waits. Log the resulting tooling or brief changes in the decision log and check their adoption in the next round.
-
-In Claude Code, after each round:
-
-1. Run `mine` on the transcripts of the agents that finished in that round, with `--compare` pointing at the previous round's output. In Claude Code they are the `*.jsonl` files in `~/.claude/projects/<project-slug>/<session-id>/subagents/`. `mine` is a script, not an agent: its output is a report, so your context doesn't fill with transcripts.
+1. Run `mine` on the transcripts of the agents that finished in that round, with `--compare` pointing at the previous round's output. In Claude Code they are the `*.jsonl` files in `~/.claude/projects/<project-slug>/<session-id>/subagents/`; add the session's own `<session-id>.jsonl` so the driver is counted. `mine` is a script, not an agent: its output is a report, so your context doesn't fill with transcripts. The report has a **Cost** section: per model and per agent (top 15) the input, cache-creation, cache-read and output tokens, the turns, the median and maximum context per turn and an estimated cost from `tools/prices.conf` (prices there are assumptions to update; the code holds none), and the driver's share of the total.
 2. Read the report's **Proposals** and act on each one:
    - **`make a tool`**: one command in the project's tools folder that does the repeated sequence in one call, with output cut to what an agent needs. Add one line to the brief's tool table (section 7).
    - **`fix the brief`**: a refusal or mistake that most agents make goes as one line at the top of the brief.
    - **`make the hook rewrite the call`**: when a hook refuses a call that has a right equivalent, change the hook to rewrite the call (where the harness allows it) instead of refusing it.
    - **`run it in the background with waitfor`**: waiting by `sleep` and `cat`, or calls cut by the tool time limit, become one background run plus one `waitfor`.
+   - **`move work out of the driver`**: the driver is over 35% of the run's estimated cost. Batch the driver's repeated steps into tools (section 9 has four), read summaries and findings files, not transcripts or full diffs, read a unit's diff once at the final round, and give a builder or a scout the mechanical work.
 3. Log each action: `plan-guard.py log --kind decision --text "<tool made / brief line>" --because "<the measure>"`.
 4. Next round, check adoption in the `--compare` column. A pattern made into a tool should fall by 80% or more. If it doesn't, the brief line is not being read or the tool doesn't fit: fix that, not the agents.
 
@@ -114,20 +111,83 @@ Done when the load stays within the budget with the queue full, and the slowest 
   3. tell the other sessions working in it;
   4. check the tree is unchanged since your snapshot before switching;
   5. update the run's records (claims, result files) to the new paths;
-  6. check the committed branch still builds alone (`ship-loop` Step 3).
+  6. check the committed branch still builds alone (`ship-loop` Step 4).
 
 ## 7. Briefs are files
 
 Write every brief to a file, and spawn the agent with one line that names the file. A brief opens with:
 
-1. **The tool table:** each tool's exact syntax and one line on when to use it. It holds the project's tools and the generic helpers, and grows with each round's proposals.
+1. **The tool table:** each tool's exact syntax and one line on when to use it. It holds the project's tools and the generic helpers, and grows with each round's proposals. The generic helpers, with the exact call (an agent that has to run `--help` to learn a tool has cost a call and context; in a measured run, 16 such calls):
+
+   | tool | exact call | use |
+   |---|---|---|
+   | `waitfor` | `waitfor /tmp/job.log '^DONE' --max 540` (REGEX is `grep -E`; also `waitfor --pid 1234`, `waitfor --gone FILE`) | block until a line matches, a process ends or a file is gone; one call instead of `sleep` and `cat` |
+   | `breakred` | `breakred src/a.go --old 'x > 0' --new 'x >= 0' --copy -- go test ./pkg/a` | prove a test goes red (R8): `--copy` works in a temporary worktree and never touches the shared tree; "red as expected" or "STILL GREEN" |
+   | `show` | `show src/a.go:10-60 src/b.go:1-40 docs/x.md` | several file ranges, with line numbers, in one call |
+   | `replace` | `replace src/a.go --old 'foo(1)' --new 'foo(2)'` | an exact edit that fails unless the old text matches once (`--all` for every match) |
+   | `cpu` | `cpu run --width 4 -- CMD` | any job that uses more than one core |
+
 2. **The output rules:**
-   - cut long output;
+   - cut long output (`| tail -n 40`, `| head -n 40`);
    - never print files that hold secrets;
-   - no `sleep` and `cat` polling (use `waitfor`);
+   - **never sleep-poll**: no `sleep` and `cat` loops (in a measured run, 11 builders lost 77 minutes to them): start the job in the background and block with `waitfor`;
+   - **never `pkill`, `killall` or kill by name**: stop only a process you started, by the pid you were given;
+   - **never run a test over the whole module** (`go test ./...`, a bare `pytest`, `npm test` at the root): name the packages or files, or use the project's make targets; a project hook may refuse the whole-module call;
    - never read the same range twice;
    - don't edit lint or analysis config to pass a check;
    - run **finish** at the end.
 3. Then the task: the packet path, the claim rule, and the checks to run before reporting (`ship-unit` Step 4).
+4. **The closing line, on every brief template** (builder, repair, review, takeover, verify, scout, unit orchestrator): "Return at most 15 lines; the detail goes in your result/findings file." The driver reads a file only when a summary is not enough. Templates: `references/` (`role-briefs`, `review-brief`, `takeover-brief`, `unit-orchestrator-brief`, `design-note-template`).
 
 The same table and rules go into review and repair briefs. A reviewer that has a lookup tool reads the code in fewer calls than one that greps.
+
+## 8. The acceptance command: the unit works on realistic data
+
+Tests prove behaviour on the data they set up, which is small. A defect of data access (a query per item in a loop, a function run once per row, a work list that reads all of history, whole records read for one field) costs nothing on small data and everything on real data. In a measured run, every such defect passed review, mutation and complexity gates for days and was found by the user. The acceptance command is the gate that sees them. You build it for the project at `ship-loop` Step 2, in the project's languages, and set it in `.plan-guard.conf`:
+
+```
+ACCEPTANCE_COMMAND=<project tool> {unit}
+ACCEPTANCE_TIMEOUT_SECONDS=1800
+```
+
+`quality-run.py acceptance` runs it with `{unit}` replaced by the unit id; exit code 0 passes. What it does, for the unit it is given:
+
+1. **Finds the unit's entry points**: the routes, screens, commands, jobs or public functions the unit adds or changes (from the unit's declared and claimed files, or a map the project keeps).
+2. **Runs each one on realistic data**: a copy of production with personal data removed, or generated data at production volume and shape. Never the small test fixtures. The database tier of section 3, "a full copy", is what it uses; it leases a copy and does not build one per run.
+3. **Checks the project's budgets**, which the project states once (in its docs or the plan's Verification Contract), for example:
+   - time per request or job (a percentile, measured warm, without debugging extensions);
+   - **data read against data returned**: rows or documents read, from the store's own plan or statistics tool, against rows or items returned, with a small fixed allowance for the request's constant lookups. A list that reads thousands of rows to show fifty fails, however fast it is today;
+   - no access to a store inside a loop over items, and no function that queries per row, as seen in the store's statistics for the run (call counts per statement), not only by reading the code;
+   - writes: the cost of the actions a person does most (placing, paying, receiving), measured the same way.
+4. **Prints the cause of each failure**: the entry point, the statement, its numbers against the budget.
+
+Prove it both ways before any unit relies on it: plant a known fault (a query in a loop, a full scan behind a limit, a read of all history) in a throwaway copy and see it fail; run it on correct code and see it pass. Keep the planted cases as its self-test and run them when the command changes.
+
+Units with no entry point of their own (a library, a schema object used by others) pass by checking the entry points of the units that use them, once those exist; until then the command says so and passes, and the area checkpoint (`ship-loop` Step 5) runs them all.
+
+A project that truly cannot run its code on realistic data (no data, no copy allowed) states why as `ACCEPTANCE_GAP_REASON`; the accounting reports every unit accepted without it.
+
+## 9. The driver's ritual in five tools, and the `.plan-guard.conf` keys they read
+
+Each is a bash script in `ship-loop/tools/bin/`; each prints a usage text with `-h` and, with no arguments, exits 64.
+
+| tool | call | what it replaces |
+|---|---|---|
+| `ship-commit` | `ship-commit --run-id R --unit U --message-file F [--coauthor "Name <email>"]` | the commit token, the path list, the temporary index, the trailers and the index reset: refuses and lists a changed path the unit's claims do not cover, commits exactly the others, prints `<sha> <n> files`, never pushes |
+| `standalone-check` | `standalone-check --units "U1 U2" [--rev HEAD] [--times FILE --prev FILE]` | the clean-worktree check after a commit, and the CI timing at an area check: a detached worktree, the configured steps with seconds, the restore always run, the worktree removed |
+| `review-round` | `review-round --run-id R --unit U --round N --lens L [--lens L...] [--model-note TEXT]` | the unit's diff (generated paths left out), the interdiff from round 2, and one keyed brief per lens from `references/review-brief.md` (placing the Test discipline from `ship-unit` and each lens's key in its own brief only) |
+| `brief-fill` | `brief-fill TEMPLATE --out FILE [--set N=V] [--file N=PATH] [--list N=GLOB] [--flag F]` | filling a brief template (`takeover-brief`, `unit-orchestrator-brief`): placeholders, `@@if` blocks and file lists; refuses, writing nothing, on a placeholder no option filled or an option the template does not use |
+| `quality-legs` | `quality-legs --run-id R --unit U --rigor L [--equivalents FILE] [--width N] [--legs LIST]` | the four quality-run commands, each leg's `.out` and `.json`, and `quality.json`. It does not record: `plan-guard.py quality` is one round per call, so the driver records once per real round |
+
+Keys read from `.plan-guard.conf` (the environment wins; empty by default; a value may be wrapped in one pair of quotes):
+
+| key | meaning |
+|---|---|
+| `GENERATED_PATHS` | comma-separated globs of generated files (fnmatch: `*` crosses `/`; a glob ending in `/` is a directory). `review-round` leaves them out of the diff; `quality-run.py` leaves them out of mutation, dry and crap, so a language whose only changed files are generated is not "missing coverage tooling". When unset, `AUTO_ALLOW_GENERATED` is used. |
+| `STANDALONE_SETUP` | run once, first, in the clean worktree: build from scratch (a fresh database from the committed migrations, dependencies). A failure skips the rest. |
+| `STANDALONE_CHECK` | run once per unit with `{unit}` replaced: the acceptance command. Required with `--units`. |
+| `STANDALONE_COMMANDS` | space-separated; each word is a make target, except a word containing `/`, which is run as a command. Run once each, timed: they are the project's CI targets. |
+| `STANDALONE_RESTORE` | run last, from the main tree, always: puts back what the setup took (a database, a port). |
+| `CI_BUDGET_SECONDS` | optional: a step that takes longer is marked `OVER-BUDGET`. |
+
+**CI in the loop.** At each area check `standalone-check` times every CI target in the clean worktree (`--times`, compared with the previous area through `--prev`). A target 20% slower than at the previous area, or over `CI_BUDGET_SECONDS`, is a finding for the driver with a proposed fix: a cache, a path filter, a split job, an affected-only run. When a unit changes CI configuration, its review also runs the `ci` lens.

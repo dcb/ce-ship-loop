@@ -4,7 +4,7 @@
     jscpd-sync.py              install at the pin (no-op if current)
     jscpd-sync.py --uninstall  remove only <tools>/jscpd
 
-Same root as tools-sync.sh: ${SKILL_ROOT%/}.ship-loop-tools, in its own jscpd/
+Same root as tools-sync.sh: ${SKILL_ROOT%/}.wonderful-ce-tools, in its own jscpd/
 directory, so neither installer touches the other's files. The tarball's sha256 is
 checked before anything is read from it, and the one binary is the only member
 extracted. No npm, and no package scripts are run.
@@ -42,7 +42,7 @@ def tools_dir() -> Path:
     root = os.path.realpath(root or os.path.expanduser("~/.claude/skills"))
     if root == "/":
         die("refusing SKILL_ROOT /: it has no sibling to hold the tools")
-    return Path(root + ".ship-loop-tools")
+    return Path(root + ".wonderful-ce-tools")
 
 
 def read_pin() -> dict:

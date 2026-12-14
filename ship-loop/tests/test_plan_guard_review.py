@@ -19,6 +19,28 @@ from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "plan-guard.py"
 
+PLAN_CHECK = """## Request
+
+One unit that makes foo do the thing.
+
+## Size
+
+One unit, one file.
+
+## Design risks
+
+None beyond foo itself.
+
+## Cuts proposed
+
+None.
+"""
+
+READ_NOTE = (
+    "Read the whole diff of the unit: every statement of foo.go, the data each one reads, the states it "
+    "handles, and what I would refuse to merge; nothing is left unchecked."
+)
+
 PLAN = """---
 artifact_readiness: implementation-ready
 execution: code
@@ -63,6 +85,10 @@ UNIT = "U1"
 
 
 class Harness(unittest.TestCase):
+    # The review tests are about the review gate; the quality gate (on by default)
+    # is off unless a test turns it on. QualityHarness leaves the default alone.
+    base_conf = "QUALITY_HARD_GATE=off\n"
+
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="plan-guard-test-")).resolve()
         self.addCleanup(shutil.rmtree, str(self.tmp), True)
@@ -85,17 +111,28 @@ class Harness(unittest.TestCase):
         )
         for name in ("GIT_DIR", "PLAN_GUARD_NOW", "PLAN_GUARD_CPU_CMD", "PLAN_GUARD_QUALITY_CMD", "CPU_AFFINITY"):
             self.env.pop(name, None)
+        self.keys = {}
         self.git("init", "-q")
         self.write("pkg/foo.go", "package pkg\n")
         self.write("pkg/existing_test.go", "package pkg\n")
         self.write("docs/plan.md", PLAN)
+        if self.base_conf:
+            self.write(".plan-guard.conf", self.base_conf)
         self.commit("base")
-        proc = self.guard("lock", "--run-id", RUN, "--plan", "docs/plan.md", "--repo", str(self.repo))
+        proc = self.guard(
+            "lock", "--run-id", RUN, "--plan", "docs/plan.md", "--repo", str(self.repo), *self.plan_check_args()
+        )
         self.assertEqual(proc[0], "LOCKED", proc)
         proc = self.guard("packet", "--run-id", RUN, "--unit", UNIT)
         self.assertEqual(proc[0], "PREPARED", proc)
 
     # ------------------------------------------------------------ plumbing
+
+    def plan_check_args(self):
+        """A plan check the user approved, outside the repo, as `lock` wants it."""
+        path = self.tmp / "plan-check.md"
+        path.write_text(PLAN_CHECK, encoding="utf-8")
+        return ["--plan-check", str(path), "--approval", "yes, build it"]
 
     def git(self, *args):
         proc = subprocess.run(
@@ -136,28 +173,62 @@ class Harness(unittest.TestCase):
                 body = json.loads(lines[1])
             except ValueError:
                 body = None
+        if word == "SPAWNED" and body and body.get("key"):
+            unit = args[args.index("--unit") + 1]
+            index = body["reviews"] + body["verifies"] + body["repairs"] + body["takeovers"] - 1
+            self.keys[(unit, index)] = body["key"]
         return word, body, proc.returncode, proc.stderr
+
+    def submit(self, kind, path, unit=UNIT, key=None, index=None):
+        """Submit a file as the reviewer of a spawn; the key of the latest keyed spawn by default."""
+        if key is None:
+            index = max(i for (u, i) in self.keys if u == unit) if index is None else index
+            key = self.keys[(unit, index)]
+        return self.guard("submit", "--run-id", RUN, "--unit", unit, "--key", key, "--kind", kind, "--file", str(path))
+
+    def submit_pending(self, path, unit=UNIT):
+        """Every review or verify spawn of the open round that has not submitted its findings does so."""
+        state = self.manifest()["unit_state"].get(unit) or {}
+        rounds = state.get("review_rounds") or []
+        mark = rounds[-1].get("spawn_mark", 0) if rounds else 0
+        for index, spawn in enumerate(state.get("spawns") or []):
+            if index >= mark and spawn.get("key_sha") and not spawn.get("used_findings") and (unit, index) in self.keys:
+                self.assertEqual(self.submit("findings", path, unit, index=index)[0], "SUBMITTED")
+
+    def read(self, unit=UNIT, note=READ_NOTE):
+        return self.guard("read", "--run-id", RUN, "--unit", unit, "--note", note)
 
     def findings(self, items, unit=UNIT):
         path = self.tmp / "findings.json"
         path.write_text(json.dumps({"unit": unit, "findings": items}), encoding="utf-8")
+        self.submit_pending(path, unit)
         return self.guard("findings", "--run-id", RUN, "--unit", unit, "--file", str(path))
 
-    def verdict(self, kind="conforms"):
-        man = self.manifest()
+    def verdict_file(self, kind="conforms", extra=(), missing=()):
         path = self.tmp / "verdict.json"
         path.write_text(
             json.dumps(
                 {
                     "unit": UNIT,
-                    "plan_digest": man["plan_digest"],
+                    "plan_digest": self.manifest()["plan_digest"],
                     "verdict": kind,
-                    "extra_work": [],
-                    "missing_work": [],
+                    "extra_work": list(extra),
+                    "missing_work": list(missing),
                 }
             ),
             encoding="utf-8",
         )
+        return path
+
+    def verdict(self, kind="conforms", extra=(), missing=(), read=True):
+        """What the controller wants before a verdict: a reviewer spawned and its verdict
+        submitted, and the driver's read of the diff. A halted loop spawns no review, and
+        its verdict is refused before either is looked at."""
+        path = self.verdict_file(kind, extra, missing)
+        if self.guard("spawn", "--run-id", RUN, "--unit", UNIT, "--role", "review")[0] == "SPAWNED":
+            self.assertEqual(self.submit("verdict", path)[0], "SUBMITTED")
+        if read:
+            self.read()
         return self.guard("verdict", "--run-id", RUN, "--unit", UNIT, "--file", str(path))
 
     def result(self, requested):
@@ -324,51 +395,62 @@ class Verdict(Harness):
         self.assertEqual(notes[0]["because"], "severity gate")
 
     def test_drift_verdict_does_not_need_rounds(self):
-        man = self.manifest()
-        path = self.tmp / "drift.json"
-        path.write_text(
-            json.dumps(
-                {
-                    "unit": UNIT,
-                    "plan_digest": man["plan_digest"],
-                    "verdict": "drift",
-                    "extra_work": ["added x"],
-                    "missing_work": [],
-                }
-            ),
-            encoding="utf-8",
-        )
-        word, _, rc, _ = self.guard("verdict", "--run-id", RUN, "--unit", UNIT, "--file", str(path))
+        word, _, rc, _ = self.verdict("drift", extra=["added x"])
         self.assertEqual((word, rc), ("VERDICT_DRIFT", 1))
 
 
 class RoundCap(Harness):
-    def design_review(self, reason="state table written"):
+    def spawn(self, role, *extra):
+        return self.guard("spawn", "--run-id", RUN, "--unit", UNIT, "--role", role, *extra)
+
+    def test_cap_at_round_three_escalates_and_blocks_review_and_repair(self):
+        for title in ("a", "b"):
+            self.assertEqual(self.findings([blocking(title)])[0], "FINDINGS_RECORDED")
+        word, body, rc, err = self.findings([blocking("c")])
+        self.assertEqual((word, rc), ("LOOP_STOP", 1))
+        self.assertEqual((body["route"], body["signals"], body["round_cap"]), ("escalate", ["cap"], 3))
+        self.assertEqual(body["blocking"], ["c"])
+        self.assertIn("takeover", err)
+        self.assertEqual(self.manifest()["unit_state"][UNIT]["loop_state"], "escalation-required")
+        # No review and no repair until a takeover is registered.
+        for role in ("review", "repair"):
+            word, _, rc, err = self.spawn(role)
+            self.assertEqual((word, rc), ("LOOP_STOPPED", 1), role)
+            self.assertIn("--role takeover", err)
+        # Still blocked: the same route, not a skip ahead.
+        word, body, _, _ = self.findings([blocking("d")])
+        self.assertEqual((word, body["route"]), ("LOOP_STOP", "escalate"))
+        self.assertIn("ship-models.py resolve --harness claude --role exceptional --step 1", self.findings([blocking("e")])[3])
+        self.assertEqual(self.spawn("verify")[0], "REFUSED")  # nothing to verify yet
+        self.assertEqual(self.spawn("takeover")[0], "REFUSED")  # no resolved step
+        word, body, _, _ = self.spawn("takeover", "--step", "1")
+        self.assertEqual((word, body["takeovers"]), ("SPAWNED", 1))
+        # Plain Claude Code has one provider: the fallback is logged for the accounting.
+        self.assertTrue([e for e in self.log_entries() if "same-provider" in e["text"]])
+        self.assertEqual(self.spawn("review")[0], "LOOP_STOPPED")  # still halted until verified
+        self.assertEqual(self.spawn("verify")[0], "SPAWNED")
+        word, body, _, _ = self.findings([blocking("f")])
+        self.assertEqual((word, body["route"]), ("LOOP_STOP", "stop"))
+
+    def test_clean_verify_after_takeover_reopens_the_loop(self):
+        for title in ("a", "b", "c"):
+            self.findings([blocking(title)])
+        self.spawn("takeover", "--step", "1")
+        self.spawn("verify")
+        self.assertEqual(self.findings([])[0], "FINDINGS_CLEAR")
+        self.assertEqual(self.manifest()["unit_state"][UNIT]["loop_state"], "open")
+        self.assertEqual(self.spawn("review")[0], "SPAWNED")
+
+    def test_state_table_is_optional_input_and_does_not_reopen(self):
         table = self.tmp / "table.md"
         table.write_text("| input | state | must happen |\n", encoding="utf-8")
-        return self.guard(
-            "design-review", "--run-id", RUN, "--unit", UNIT, "--file", str(table), "--reason", reason
-        )
-
-    def test_cap_at_round_four_then_escalate(self):
+        args = ("design-review", "--run-id", RUN, "--unit", UNIT, "--file", str(table), "--reason", "x")
+        self.assertEqual(self.guard(*args)[0], "REFUSED")  # nothing has stopped yet
         for title in ("a", "b", "c"):
-            self.assertEqual(self.findings([blocking(title)])[0], "FINDINGS_RECORDED")
-        word, body, rc, err = self.findings([blocking("d")])
-        self.assertEqual((word, rc), ("LOOP_STOP", 1))
-        self.assertEqual((body["route"], body["signals"], body["round_cap"]), ("design-review", ["cap"], 4))
-        self.assertEqual(body["blocking"], ["d"])
-        self.assertIn("state table", err)
-        self.assertEqual(self.manifest()["unit_state"][UNIT]["loop_state"], "design-review-required")
-        # Still blocked and no design review: the same route, not a skip ahead.
-        word, body, _, _ = self.findings([blocking("e")])
-        self.assertEqual((word, body["route"]), ("LOOP_STOP", "design-review"))
-        self.assertEqual(self.design_review()[0], "DESIGN_REVIEW_RECORDED")
-        word, body, rc, err = self.findings([blocking("f")])
-        self.assertEqual((word, rc, body["route"]), ("LOOP_STOP", 1, "escalate"))
-        self.assertIn("ship-models.py resolve --harness claude --role exceptional --step 1", err)
-        notes = [e for e in self.log_entries() if e["kind"] == "note" and "LOOP_STOP" in e["text"]]
-        self.assertEqual(len(notes), 3)
-        self.assertTrue([e for e in self.log_entries() if e["kind"] == "decision"])
+            self.findings([blocking(title)])
+        self.assertEqual(self.guard(*args)[0], "DESIGN_REVIEW_RECORDED")
+        self.assertEqual(self.manifest()["unit_state"][UNIT]["loop_state"], "escalation-required")
+        self.assertEqual(self.spawn("review")[0], "LOOP_STOPPED")
 
     def test_nonblocking_round_never_hits_cap(self):
         for _ in range(5):
@@ -379,7 +461,7 @@ class RoundCap(Harness):
         for n in range(4):
             self.assertEqual(self.findings([blocking("f%d" % n)])[0], "FINDINGS_RECORDED")
         word, body, _, _ = self.findings([blocking("f4")])
-        self.assertEqual((word, body["route"]), ("LOOP_STOP", "design-review"))
+        self.assertEqual((word, body["route"]), ("LOOP_STOP", "escalate"))
         self.assertEqual(body["round_cap"], 5)
 
     def test_cap_typo_is_refused_and_records_nothing(self):
@@ -414,8 +496,8 @@ class FixNotFalling(Harness):
         self.assertEqual(self.findings([blocking("b", origin="fix")])[0], "FINDINGS_RECORDED")
         word, body, rc, err = self.findings([blocking("c", origin="fix")])
         self.assertEqual((word, rc), ("LOOP_STOP", 1))
-        self.assertEqual((body["route"], body["signals"]), ("design-review", ["fix-not-falling"]))
-        self.assertIn("state table", err)
+        self.assertEqual((body["route"], body["signals"]), ("escalate", ["fix-not-falling"]))
+        self.assertIn("takeover", err)
 
     def test_falling_count_does_not_fire(self):
         self.findings([blocking("a", origin="fix"), blocking("b", origin="fix")])
@@ -437,11 +519,11 @@ class FixNotFalling(Harness):
         word, _, _, _ = self.findings([blocking("c"), low("l3", origin="fix")])
         self.assertEqual(word, "FINDINGS_RECORDED")
 
-    def test_nonblocking_round_while_design_review_required_proceeds(self):
+    def test_nonblocking_round_while_escalation_required_proceeds(self):
         for title in ("a", "b", "c"):
             self.findings([blocking(title, origin="fix")])
         self.assertEqual(self.findings([low("c")])[0], "FINDINGS_NONBLOCKING")
-        self.assertEqual(self.manifest()["unit_state"][UNIT]["loop_state"], "design-review-required")
+        self.assertEqual(self.manifest()["unit_state"][UNIT]["loop_state"], "escalation-required")
         word, _, _, _ = self.verdict()
         self.assertEqual(word, "LOOP_STOPPED")
 
@@ -469,7 +551,7 @@ class Repeating(Harness):
         self.assertEqual((word, rc), ("REPEATING", 1))
         self.assertEqual(body["route"], "new-builder")
         word, body, _, _ = self.findings([blocking("same defect")])
-        self.assertEqual((word, body["route"], body["signals"]), ("LOOP_STOP", "design-review", ["repeating"]))
+        self.assertEqual((word, body["route"], body["signals"]), ("LOOP_STOP", "escalate", ["repeating"]))
 
     def test_low_then_blocking_same_title_is_not_a_repeat(self):
         self.findings([low("shape")])
@@ -507,11 +589,11 @@ class OldFormat(Harness):
         word, _, _, _ = self.findings([blocking("new", origin="fix")])
         self.assertEqual(word, "FINDINGS_RECORDED")
 
-    def test_old_design_pass_counts_as_a_design_review_done(self):
-        self.conf("MAX_REVIEW_ROUNDS=9\n")
-        self.inject(design_pass={"required_at_round": 1})
+    def test_old_design_review_state_is_an_escalation(self):
+        self.inject(loop_state="design-review-required")
         word, body, _, _ = self.findings([blocking("new")])
         self.assertEqual((word, body["route"]), ("LOOP_STOP", "escalate"))
+        self.assertEqual(self.guard("spawn", "--run-id", RUN, "--unit", UNIT, "--role", "review")[0], "LOOP_STOPPED")
 
 
 class Status(Harness):
@@ -522,12 +604,47 @@ class Status(Harness):
             (unit["review_rounds"], unit["loop_state"], unit["design_review_done_at_round"]),
             (0, "open", None),
         )
-        for n in range(4):
+        for n in range(3):
             self.findings([blocking("f%d" % n)])
         unit = self.guard("status", "--run-id", RUN)[1]["units"][UNIT]
-        self.assertEqual(unit["review_rounds"], 4)
-        self.assertEqual(unit["rounds_counted"], 4)
-        self.assertEqual(unit["loop_state"], "design-review-required")
+        self.assertEqual(unit["review_rounds"], 3)
+        self.assertEqual(unit["rounds_counted"], 3)
+        self.assertEqual(unit["loop_state"], "escalation-required")
+
+
+class TakeoverProvider(Harness):
+    """In a T3 run the takeover and its verify review prove they ran on another provider."""
+
+    OK = "provider=codex model=gpt-x effort=high avoid=claude"
+
+    def setUp(self):
+        super().setUp()
+        self.edit_manifest(lambda man: man.update(delegation="t3"))
+        for title in ("a", "b", "c"):
+            self.findings([blocking(title)])
+
+    def takeover(self, note):
+        args = ["spawn", "--run-id", RUN, "--unit", UNIT, "--role", "takeover", "--step", "1"]
+        return self.guard(*args, *(["--note", note] if note is not None else []))
+
+    def test_takeover_without_a_provider_note_is_refused(self):
+        for note in (None, "model=gpt-x effort=high avoid=claude", "provider=codex model=gpt-x effort=high"):
+            word, _, rc, err = self.takeover(note)
+            self.assertEqual((word, rc), ("REFUSED", 1), note)
+            self.assertIn("provider=", err)
+        self.assertEqual(self.manifest()["unit_state"][UNIT].get("takeovers", 0), 0)
+
+    def test_takeover_on_the_authors_provider_or_at_low_effort_is_refused(self):
+        self.assertIn("different provider", self.takeover("provider=claude model=m effort=high avoid=claude,codex")[3])
+        self.assertIn("high reasoning effort", self.takeover("provider=codex model=m effort=low avoid=claude")[3])
+
+    def test_takeover_and_verify_on_distinct_providers(self):
+        self.assertEqual(self.takeover(self.OK)[0], "SPAWNED")
+        verify = ["spawn", "--run-id", RUN, "--unit", UNIT, "--role", "verify"]
+        self.assertEqual(self.guard(*verify)[0], "REFUSED")
+        self.assertIn("different one", self.guard(*verify, "--note", "provider=codex model=m")[3])
+        self.assertEqual(self.guard(*verify, "--note", "provider=claude model=m")[0], "SPAWNED")
+        self.assertFalse([e for e in self.log_entries() if "same-provider" in e["text"]])
 
 
 class AutoAllowResult(Harness):

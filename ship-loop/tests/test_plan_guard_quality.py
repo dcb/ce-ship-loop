@@ -1,9 +1,11 @@
-"""Tests for plan-guard's rigor and quality rounds.
+"""Tests for plan-guard's rigor and quality rounds on the single-checkout path.
 
-These drive the commands the way ship-unit does: lock, packet, rigor,
-quality, findings, verdict. Every leg carries raw tool data; plan-guard
-assigns the severities itself (high for a surviving mutant, a low kill rate
-or a CRAP breach; low for duplication, undecided removals and N/A scores).
+The upstream selftest covers these commands only through the Pi Teams tier,
+which does not run under Claude Code. These drive the same commands the way
+ship-unit does here: lock, packet, rigor, quality, findings, verdict. Every
+leg carries raw tool data; plan-guard assigns the severities itself
+(high for a surviving mutant, a low kill rate or a CRAP breach; low for
+duplication, undecided removals and N/A scores).
 
 Run: python3 -m unittest discover -s ~/.claude/skills/ship-loop/tests -v
 """
@@ -72,7 +74,18 @@ def skipped(kind, reason="tool not installed"):
     return {"kind": kind, "status": "skipped", "reason": reason, "findings": []}
 
 
+def acceptance(status="pass", exit_code=0, reason=None, tail="all budgets held"):
+    return {
+        "kind": "acceptance",
+        "status": status,
+        "reason": reason,
+        "findings": [],
+        "data": {"command": "./accept U1", "exit_code": exit_code, "seconds": 1.5, "output_tail": tail},
+    }
+
+
 class QualityHarness(Harness):
+    base_conf = ""
     # `quality` records nothing before an equip-check (REQUIRE_EQUIP, on by
     # default); the harness passes one against a stand-in `quality-run.py commands`.
     equipped = True
@@ -145,13 +158,15 @@ class MutationTests(QualityHarness):
         self.assertTrue(any("2 surviving mutants share" in t for t in titles), titles)
         self.assertEqual(sum("Surviving mutant" in t for t in titles), 2, titles)
 
-    def test_normal_rigor_gates_on_the_kill_rate(self):
+    def test_normal_rigor_reports_the_kill_rate_without_blocking(self):
         self.rigor("normal")
         word, body, _, _ = self.quality([mutation(killed=19, survived=[(4, "> -> >=")])])
         self.assertEqual(word, "QUALITY_CLEAR", body)  # 95% >= 90%
         word, body, _, _ = self.quality([mutation(killed=3, survived=[(4, "a"), (5, "b")])])
-        self.assertEqual(word, "QUALITY_FINDINGS", body)  # 60% < 90%
-        self.assertIn("kill rate", body["blocking"][0]["title"])
+        # 60% < 90%: reported as low, it blocks only critical code
+        self.assertEqual(word, "QUALITY_CLEAR", body)
+        self.assertEqual(body["blocking"], [])
+        self.assertEqual([(r["severity"], "kill rate" in r["title"]) for r in body["residual"]], [("low", True)])
 
     def test_trivial_rigor_skips_mutation(self):
         self.rigor("trivial")
@@ -191,9 +206,13 @@ class AdvisoryLegTests(QualityHarness):
         leg["findings"] = [{"severity": "P1", "title": "old scale", "file": None}]
         self.assertEqual(self.quality([leg])[0], "REFUSED")
 
-    def test_crap_breach_is_high_and_na_is_low(self):
+    def test_crap_breach_is_low_under_normal_high_under_critical_and_na_is_low(self):
         word, body, _, _ = self.quality([crap(("Simple", 3, None), ("Fine", 4, 6.0))])
         self.assertEqual(word, "QUALITY_CLEAR", body)
+        word, body, _, _ = self.quality([crap(("Tangled", 12, 156.0))])
+        self.assertEqual(word, "QUALITY_CLEAR", body)  # normal rigor: reported, not blocking
+        self.assertEqual([(r["severity"], r["kind"]) for r in body["residual"]], [("low", "crap")])
+        self.rigor("critical")
         word, body, _, _ = self.quality([crap(("Tangled", 12, 156.0))])
         self.assertEqual(word, "QUALITY_FINDINGS", body)
         self.assertEqual(body["blocking"][0]["severity"], "high")
@@ -221,14 +240,15 @@ class HardGateTests(QualityHarness):
         word = self.findings([{"title": "rename var", "severity": "low", "file": "pkg/foo.go"}])[0]
         self.assertEqual(word, "FINDINGS_NONBLOCKING")
         self.assertEqual(
-            self.quality([mutation(killed=10), dry(), crap(("Fine", 2, 2.0))])[0], "QUALITY_CLEAR"
+            self.quality([mutation(killed=10), dry(), crap(("Fine", 2, 2.0)), acceptance()])[0], "QUALITY_CLEAR"
         )
         word, body, rc, err = self.verdict()
         self.assertEqual((word, rc), ("VERDICT_CLEAN", 0), err)
 
     def test_blocking_quality_round_blocks_the_verdict(self):
         self.findings([])
-        self.quality([mutation(killed=1, survived=[(4, "a"), (5, "b")]), dry(), crap(("Fine", 2, 2.0))])
+        self.rigor("critical")
+        self.quality([mutation(killed=1, survived=[(4, "a"), (5, "b")]), dry(), crap(("Fine", 2, 2.0)), acceptance()])
         word, _, rc, err = self.verdict()
         self.assertEqual((word, rc), ("REFUSED", 1))
         self.assertIn("mutation quality round still has blocking findings", err)
@@ -314,7 +334,7 @@ class EquipGateTests(QualityHarness):
     def test_a_mutation_leg_skipped_for_missing_tooling_blocks(self):
         # Units measured before an adapter existed recorded "unsupported language"
         # and were accepted as skipped: unmutated code would have committed.
-        self.rigor("normal")
+        self.rigor("critical")
         self.equip()
         gap = skipped("mutation", "unsupported language: .php; a mutation adapter for it can be added")
         word, body, rc, err = self.quality([gap, skipped("crap")])

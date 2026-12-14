@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+# ship-commit - commit one unit's files by path, with its trailers, in one call.
+#
+# Usage:
+#   ship-commit --run-id R --unit U --message-file F [--coauthor "Name <email>"]
+# Takes the unit's commit token (plan-guard.py commit-token) and the changed
+# paths (git status --porcelain --untracked-files=all). It refuses, lists the
+# paths and exits 1, when any changed path is not covered by the unit: its
+# declared files and directories, its claims and its auto-allowed files
+# (plan-guard.py claims). Otherwise it commits exactly those paths through a
+# temporary index (read-tree HEAD, add by path, commit), so the real index is
+# never used for the commit and `git add -A` is never run. The message is
+# F, then the trailers Plan-Unit and Ship-Token, then the co-author line if
+# given (no model name is built in). The real index is then reset to HEAD for
+# those paths. Prints one line: <sha> <n> files. Never pushes.
+# Exit: 0 committed, 1 refused or failed, 64 usage.
+
+here=$(dirname "$(readlink -f "$0")")
+. "$here/_conf.sh"
+
+run=; unit=; msgf=; coauthor=
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h|--help) usage_exit "$0" ;;
+    --run-id) [ $# -ge 2 ] || usage_exit "$0"; run="$2"; shift 2 ;;
+    --unit) [ $# -ge 2 ] || usage_exit "$0"; unit="$2"; shift 2 ;;
+    --message-file) [ $# -ge 2 ] || usage_exit "$0"; msgf="$2"; shift 2 ;;
+    --coauthor) [ $# -ge 2 ] || usage_exit "$0"; coauthor="$2"; shift 2 ;;
+    *) usage_exit "$0" ;;
+  esac
+done
+{ [ -n "$run" ] && [ -n "$unit" ] && [ -n "$msgf" ]; } || usage_exit "$0"
+[ -s "$msgf" ] || { echo "ship-commit: message file is missing or empty: $msgf" >&2; exit 1; }
+command -v jq >/dev/null || { echo "ship-commit: jq is required" >&2; exit 1; }
+top=$(git rev-parse --show-toplevel 2>/dev/null) || { echo "ship-commit: not in a git repository" >&2; exit 1; }
+cd "$top" || exit 1
+
+tok_out=$(plan_guard commit-token --run-id "$run" --unit "$unit" 2>&1) \
+  || { printf '%s\n' "$tok_out" >&2; exit 1; }
+token=$(printf '%s\n' "$tok_out" | sed -n 2p | jq -r '.commit_token // empty')
+[ -n "$token" ] || { printf 'ship-commit: no commit token for %s:\n%s\n' "$unit" "$tok_out" >&2; exit 1; }
+
+cov_out=$(plan_guard claims --run-id "$run" --unit "$unit" 2>&1) \
+  || { printf '%s\n' "$cov_out" >&2; exit 1; }
+mapfile -t covered < <(printf '%s\n' "$cov_out" | sed -n 2p | jq -r '.covered[]?')
+
+# Changed paths, NUL-separated. A rename lists the new path, then the old one.
+paths=()
+while IFS= read -r -d '' rec; do
+  code="${rec:0:2}"; p="${rec:3}"
+  paths+=("$p")
+  case "$code" in R*|C*) IFS= read -r -d '' old; [ "${code:0:1}" = R ] && paths+=("$old") ;; esac
+done < <(git status --porcelain=v1 -z --untracked-files=all)
+[ "${#paths[@]}" -gt 0 ] || { echo "ship-commit: nothing to commit" >&2; exit 1; }
+
+covers() { # path: exact, a declared directory, or a glob entry
+  local p="$1" c
+  for c in "${covered[@]}"; do
+    c="${c%/}"
+    [ "$p" = "$c" ] && return 0
+    case "$p" in "$c"/*) return 0 ;; esac
+    # shellcheck disable=SC2053
+    case "$c" in *[*?[]*) [[ "$p" == $c ]] && return 0 ;; esac
+  done
+  return 1
+}
+outside=()
+for p in "${paths[@]}"; do covers "$p" || outside+=("$p"); done
+if [ "${#outside[@]}" -gt 0 ]; then
+  printf 'ship-commit: %d changed path(s) are not covered by %s (declared, claimed or auto-allowed):\n' "${#outside[@]}" "$unit" >&2
+  printf '  %s\n' "${outside[@]:0:20}" >&2
+  [ "${#outside[@]}" -gt 20 ] && printf '  ... and %d more\n' $((${#outside[@]} - 20)) >&2
+  printf 'Claim one the unit really changed: plan-guard.py claim --run-id %s --unit %s --file <path>; leave the rest out of the tree (stash or move it) and run again.\n' "$run" "$unit" >&2
+  exit 1
+fi
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/ship-commit.XXXXXX"); trap 'rm -rf "$tmp"' EXIT
+idx="$tmp/index"
+printf '%s\0' "${paths[@]}" > "$tmp/paths"
+
+# The message: the file, then trailers (interpret-trailers merges into an existing block).
+cp "$msgf" "$tmp/msg"
+tr_args=(--trailer "Plan-Unit: $unit" --trailer "Ship-Token: $token")
+[ -n "$coauthor" ] && tr_args+=(--trailer "Co-Authored-By: $coauthor")
+git interpret-trailers --in-place "${tr_args[@]}" "$tmp/msg" || { echo "ship-commit: could not add trailers" >&2; exit 1; }
+
+export GIT_INDEX_FILE="$idx"
+git read-tree HEAD || { echo "ship-commit: read-tree failed" >&2; exit 1; }
+# --all with a pathspec file takes only these paths (additions, edits and deletions).
+git add --all --pathspec-from-file="$tmp/paths" --pathspec-file-nul || { echo "ship-commit: add failed" >&2; exit 1; }
+if git diff --cached --quiet HEAD; then echo "ship-commit: the paths hold no change against HEAD" >&2; exit 1; fi
+n=$(git diff --cached --name-only HEAD | wc -l | tr -d ' ')
+git commit -q -F "$tmp/msg" || { echo "ship-commit: git commit refused (see above); the real index is unchanged" >&2; exit 1; }
+sha=$(git rev-parse --short=12 HEAD)
+unset GIT_INDEX_FILE
+# The real index now matches HEAD for the committed paths; the working tree is untouched.
+git reset -q HEAD --pathspec-from-file="$tmp/paths" --pathspec-file-nul 2>/dev/null
+printf '%s %s files\n' "$sha" "$n"

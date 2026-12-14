@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Self-test of the generic helpers in ship-loop/tools/bin: cpu, waitfor, show,
-# replace, mine, breakred. Self-contained: temp dirs and synthetic fixtures only.
-# Usage: tools-selftest.sh [cpu|waitfor|show|replace|mine|breakred ...]   (default: all)
+# replace, mine, breakred, ship-commit, standalone-check, review-round, quality-legs, brief-fill.
+# Self-contained: temp dirs and synthetic fixtures only.
+# Usage: tools-selftest.sh [cpu|waitfor|show|replace|mine|breakred|shipcommit|standalone|reviewround|qlegs|minecost|brieffill ...]   (default: all)
 # TOOLS_BIN points the test at another copy of the commands (used to check
 # that every case can fail: break a copy, run the test against it).
 set -u
@@ -20,7 +21,7 @@ ok() { # name, then a command that must succeed
 eq() { [ "$1" = "$2" ]; }
 has() { grep -qF -- "$2" <<<"$1"; }
 lacks() { ! grep -qF -- "$2" <<<"$1"; }
-want="${*:-cpu waitfor show replace mine breakred}"
+want="${*:-cpu waitfor show replace mine breakred shipcommit standalone reviewround qlegs minecost brieffill}"
 sel() { case " $want " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 
 # ---------------------------------------------------------------- conf
@@ -501,8 +502,247 @@ C
   cd "$tmp" || exit 1
 fi
 
+# ---------------------------------------------------------------- shared fixture for the run-aware tools
+PG="$here/../scripts/plan-guard.py"
+export SHIP_LOOP_RUNS_ROOT="$tmp/runs"
+mkunit_repo() { # dir [conf line]: a repo with a locked one-unit plan (U1 declares src/ and docs/), packet written
+  local d="$1" name
+  name=$(basename "$d")
+  mkdir -p "$d/src" "$d/docs" && git -C "$d" init -q && git -C "$d" config user.email t@example.com \
+    && git -C "$d" config user.name t && git -C "$d" config commit.gpgsign false
+  printf 'seed\n' > "$d/seed.txt"; printf 'QUALITY_HARD_GATE=off\n%s\n' "${2:-}" > "$d/.plan-guard.conf"
+  printf '## Implementation Units\n\n### U1. One\n\n**Goal** - g\n**Dependencies** - none\n**Files** - `src/`, `docs/`\n**Approach** - x\n' > "$d/plan.md"
+  git -C "$d" add -A && git -C "$d" commit -qm seed
+  (cd "$d" && python3 "$PG" lock --plan plan.md --run-id "run-$name" --repo . --no-plan-check selftest >/dev/null \
+    && python3 "$PG" packet --run-id "run-$name" --unit U1 >/dev/null)
+}
+
+# ---------------------------------------------------------------- ship-commit
+if sel shipcommit; then
+  mkunit_repo "$tmp/sc"; R=run-sc
+  (cd sc && python3 "$PG" install-hook --run-id $R >/dev/null && python3 "$PG" override --run-id $R --unit U1 --reason selftest >/dev/null)
+  printf 'feat: add a\n\nbody line\n' > sc.msg
+  printf 'a\n' > sc/src/a.txt; printf 'stray\n' > sc/stray.txt
+  head0=$(git -C sc rev-parse HEAD)
+  out=$(cd sc && ship-commit --run-id $R --unit U1 --message-file ../sc.msg 2>&1); rc=$?
+  ok "ship-commit: a path the unit does not cover is refused (red)" eq "$rc" 1
+  ok "ship-commit: the refusal lists that path" has "$out" "stray.txt"
+  ok "ship-commit: the refusal is its own, before git and the hook" has "$out" "not covered by U1"
+  ok "ship-commit: a refusal commits nothing" eq "$(git -C sc rev-parse HEAD)" "$head0"
+  ok "ship-commit: a refusal stages nothing" git -C sc diff --cached --quiet
+  mv sc/stray.txt "$tmp/stray.txt"
+  out=$(cd sc && ship-commit --run-id $R --unit U1 --message-file ../sc.msg --coauthor "Pat Doe <pat@example.com>" 2>&1); rc=$?
+  ok "ship-commit: the covered path is committed (green)" eq "$rc" 0
+  ok "ship-commit: it prints one line, sha and file count" eq "$(printf '%s' "$out" | grep -cE '^[0-9a-f]{12} 1 files$')" 1
+  msg=$(git -C sc log -1 --format=%B)
+  ok "ship-commit: the message keeps the body" has "$msg" "body line"
+  ok "ship-commit: Plan-Unit trailer" has "$msg" "Plan-Unit: U1"
+  ok "ship-commit: Ship-Token trailer" has "$msg" "Ship-Token: "
+  ok "ship-commit: the co-author line is the one given" has "$msg" "Co-Authored-By: Pat Doe <pat@example.com>"
+  ok "ship-commit: the commit holds exactly the file" eq "$(git -C sc show --name-only --format= HEAD)" "src/a.txt"
+  ok "ship-commit: the real index matches HEAD afterwards" git -C sc diff --cached --quiet
+  ok "ship-commit: nothing is left changed in the tree" eq "$(git -C sc status --porcelain)" ""
+  printf 'x\n' > sc/docs/n.md; git -C sc add docs/n.md; printf 'y\n' >> sc/docs/n.md
+  (cd sc && ship-commit --run-id $R --unit U1 --message-file ../sc.msg >/dev/null 2>&1)
+  ok "ship-commit: a file staged and edited again is committed as the tree has it" eq "$(git -C sc show HEAD:docs/n.md | wc -l | tr -d ' ')" 2
+  git -C sc rm -q --cached src/a.txt; mv sc/src/a.txt "$tmp/a.gone"; printf 'z\n' > sc/docs/m.md
+  (cd sc && ship-commit --run-id $R --unit U1 --message-file ../sc.msg >/dev/null 2>&1)
+  ok "ship-commit: a deletion is committed with the rest" eq "$(git -C sc show --name-status --format= HEAD | sort | tr '\n\t' ' ')" "A docs/m.md D src/a.txt "
+  out=$(cd sc && ship-commit --run-id $R --unit U1 --message-file ../sc.msg 2>&1); rc=$?
+  ok "ship-commit: nothing to commit is an error" eq "$rc" 1
+  out=$(cd sc && ship-commit --run-id $R --unit U9 --message-file ../sc.msg 2>&1); rc=$?
+  ok "ship-commit: a unit with no commit token is refused" eq "$rc" 1
+fi
+
+# ---------------------------------------------------------------- standalone-check
+if sel standalone; then
+  mkdir sk && git -C sk init -q && git -C sk config user.email t@example.com && git -C sk config user.name t && git -C sk config commit.gpgsign false
+  printf 'good:\n\ttrue\nbad:\n\tfalse\nslow:\n\tsleep 2\n' > sk/Makefile; git -C sk add -A && git -C sk commit -qm mk
+  conf() { printf '%s\n' "$@" > sk/.plan-guard.conf; }
+  conf "STANDALONE_SETUP=touch built" "STANDALONE_CHECK=test {unit} = U1" "STANDALONE_COMMANDS=good bad" "STANDALONE_RESTORE=touch $tmp/restored"
+  out=$(cd sk && standalone-check --units "U1 U2" 2>&1); rc=$?
+  ok "standalone-check: a failing command fails the run (red)" eq "$rc" 1
+  ok "standalone-check: the failing command is named" has "$out" "FAIL bad "
+  ok "standalone-check: a unit whose check fails is named, {unit} replaced" has "$out" "FAIL check:U2 "
+  ok "standalone-check: a passing step is ok" has "$out" "ok   check:U1 "
+  ok "standalone-check: a later step runs after a failure" has "$out" "ok   good "
+  ok "standalone-check: setup ran" has "$out" "ok   setup "
+  ok "standalone-check: the restore ran although steps failed" test -f "$tmp/restored"
+  ok "standalone-check: the worktree is removed" eq "$(git -C sk worktree list | wc -l | tr -d ' ')" 1
+  ok "standalone-check: it names the log" has "$out" "log: "
+  mv "$tmp/restored" "$tmp/restored.1"
+  conf "STANDALONE_SETUP=false" "STANDALONE_CHECK=true" "STANDALONE_COMMANDS=good" "STANDALONE_RESTORE=touch $tmp/restored"
+  out=$(cd sk && standalone-check --units "U1" 2>&1); rc=$?
+  ok "standalone-check: a failed setup fails the run and still restores" eq "$rc$(test -f "$tmp/restored" && echo R)" "1R"
+  ok "standalone-check: a failed setup is named" has "$out" "FAIL setup "
+  ok "standalone-check: a failed setup skips the steps after it" lacks "$out" "ok   good "
+  conf "STANDALONE_CHECK=true" "STANDALONE_COMMANDS=good"
+  out=$(cd sk && standalone-check --units "U1" 2>&1); rc=$?
+  ok "standalone-check: everything green exits 0 (green)" eq "$rc" 0
+  conf "STANDALONE_COMMANDS=good"
+  out=$(cd sk && standalone-check --units "U1" 2>&1); rc=$?
+  ok "standalone-check: --units without STANDALONE_CHECK names the key" eq "$rc$(printf '%s' "$out" | grep -c STANDALONE_CHECK)" "11"
+  conf "# nothing"
+  out=$(cd sk && standalone-check --units "U1" 2>&1); rc=$?
+  ok "standalone-check: no commands configured names the keys" eq "$rc$(printf '%s' "$out" | grep -c 'STANDALONE_COMMANDS')" "11"
+  conf "STANDALONE_COMMANDS=slow" "CI_BUDGET_SECONDS=1"
+  printf 'slow\t1\n' > prev.tsv
+  out=$(cd sk && standalone-check --times "$tmp/times.tsv" --prev "$tmp/prev.tsv" 2>&1); rc=$?
+  ok "standalone-check: a step 20% slower than the previous area is marked" has "$out" "SLOWER+"
+  ok "standalone-check: a step over CI_BUDGET_SECONDS is marked" has "$out" "OVER-BUDGET"
+  ok "standalone-check: --times writes the seconds" eq "$(cut -f1 "$tmp/times.tsv")" "slow"
+  (cd sk && standalone-check --units U1 --rev nosuchrev >/dev/null 2>&1); ok "standalone-check: an unknown revision is refused" eq "$?" 1
+fi
+
+# ---------------------------------------------------------------- review-round
+if sel reviewround; then
+  mkunit_repo "$tmp/rr" "GENERATED_PATHS=gen/**"; R=run-rr
+  mkdir -p rr/gen; printf 'package gen\n' > rr/gen/x.go; printf 'one\n' > rr/src/a.txt; printf 'x\n' > rr/seed.txt
+  out=$(cd rr && review-round --run-id $R --unit U1 --round 1 --lens correctness --lens security --model-note "other family" 2>&1); rc=$?
+  ok "review-round: round 1 with two lenses succeeds" eq "$rc" 0
+  d="$SHIP_LOOP_RUNS_ROOT/$R"
+  ok "review-round: it prints the two brief paths" eq "$(printf '%s\n' "$out" | grep -c '^/.*U1-r1-.*\.md$')" 2
+  ok "review-round: the diff has the modified file" grep -q '^diff --git a/seed.txt' "$d/reviews/U1-r1.diff"
+  ok "review-round: the diff has the untracked file (intent-to-add)" grep -q '^diff --git a/src/a.txt' "$d/reviews/U1-r1.diff"
+  ok "review-round: the diff leaves out a GENERATED_PATHS file" eq "$(grep -c 'gen/x.go' "$d/reviews/U1-r1.diff")" 0
+  ok "review-round: the real index is untouched" git -C rr diff --cached --quiet
+  kc=$(sed -n 's/^Your key: `\([0-9a-f]*\)`.*/\1/p' "$d/briefs/U1-r1-correctness.md")
+  ks=$(sed -n 's/^Your key: `\([0-9a-f]*\)`.*/\1/p' "$d/briefs/U1-r1-security.md")
+  ok "review-round: each brief holds its own key" test -n "$kc" -a -n "$ks" -a "$kc" != "$ks"
+  ok "review-round: a key is in exactly one brief (correctness)" eq "$(grep -l "$kc" "$d"/briefs/U1-r1-*.md | wc -l | tr -d ' ')" 1
+  ok "review-round: a key is in exactly one brief (security)" eq "$(grep -l "$ks" "$d"/briefs/U1-r1-*.md | wc -l | tr -d ' ')" 1
+  ok "review-round: the correctness brief submits the verdict" grep -q -- "--kind verdict" "$d/briefs/U1-r1-correctness.md"
+  ok "review-round: the security brief submits findings only" eq "$(grep -c -- '--kind verdict' "$d/briefs/U1-r1-security.md")" 0
+  ok "review-round: the Test discipline is quoted from ship-unit" grep -q '^- \*\*R9\.\*\*' "$d/briefs/U1-r1-security.md"
+  ok "review-round: the model note is in the brief" grep -q 'other family' "$d/briefs/U1-r1-security.md"
+  digest=$(python3 "$PG" status --run-id $R | sed -n 2p | jq -r .plan_digest)
+  ok "review-round: the plan digest is in the verdict instruction" grep -q "$digest" "$d/briefs/U1-r1-correctness.md"
+  ok "review-round: no placeholder is left" eq "$(cat "$d"/briefs/U1-r1-*.md | grep -c '{{')" 0
+  # the submission a reviewer makes with the key in its brief is accepted by the controller
+  printf '{"unit":"U1","round":1,"lens":"security","findings":[]}\n' > rr.findings.json
+  out=$(cd rr && python3 "$PG" submit --run-id $R --unit U1 --key "$ks" --kind findings --file ../rr.findings.json 2>&1)
+  ok "review-round: the key in a brief is accepted by plan-guard submit" eq "$(printf '%s\n' "$out" | sed -n 1p)" SUBMITTED
+  # planted fault: without the conf line the generated file is in the diff
+  printf 'QUALITY_HARD_GATE=off\n' > rr/.plan-guard.conf
+  (cd rr && review-round --run-id $R --unit U1 --round 2 --lens correctness >/dev/null 2>&1)
+  ok "review-round: without GENERATED_PATHS the generated file is in the diff (red)" grep -q 'gen/x.go' "$d/reviews/U1-r2.diff"
+  ok "review-round: round 2 writes an interdiff" test -s "$d/reviews/U1-r1-to-r2.interdiff"
+  ok "review-round: the interdiff names the file that changed between rounds" grep -q '^=== gen/x.go' "$d/reviews/U1-r1-to-r2.interdiff"
+  ok "review-round: the interdiff leaves out files that did not change" eq "$(grep -c '^=== src/a.txt' "$d/reviews/U1-r1-to-r2.interdiff")" 0
+  ok "review-round: a round 2 brief verifies the fixes" grep -q 'verifies the fixes' "$d/briefs/U1-r2-correctness.md"
+  ok "review-round: a round 2 brief points at the interdiff" grep -q 'U1-r1-to-r2.interdiff' "$d/briefs/U1-r2-correctness.md"
+  (cd rr && review-round --run-id $R --unit U1 --round 3 --lens nonsense >/dev/null 2>&1); ok "review-round: an unknown lens is a usage error" eq "$?" 64
+  (cd rr && review-round --run-id no-such --unit U1 --round 1 --lens ci >/dev/null 2>&1); ok "review-round: an unknown run is refused" eq "$?" 1
+fi
+
+# ---------------------------------------------------------------- quality-legs
+if sel qlegs; then
+  mkunit_repo "$tmp/ql" "GENERATED_PATHS=**/*.gen.ts"; R=run-ql
+  printf 'export const x = 1;\n' > ql/src/api.gen.ts
+  d="$SHIP_LOOP_RUNS_ROOT/$R/quality/U1"
+  out=$(cd ql && quality-legs --run-id $R --unit U1 --rigor normal 2>&1); rc=$?
+  ok "quality-legs: a unit whose only changed file is generated runs (green)" eq "$rc" 0
+  ok "quality-legs: one summary line per leg" eq "$(printf '%s\n' "$out" | grep -cE '^(acceptance|mutation|dry|crap) ')" 4
+  ok "quality-legs: the mutation leg says only generated files changed" has "$out" "only generated files changed"
+  ok "quality-legs: no leg is a missing-coverage skip" lacks "$out" "coverage tooling missing"
+  ok "quality-legs: each leg's .out and .json are saved" eq "$(ls "$d" | grep -cE '^(acceptance|mutation|dry|crap)\.(out|json)$')" 8
+  ok "quality-legs: quality.json holds the sha" eq "$(jq -r .sha "$d/quality.json")" "$(git -C ql rev-parse HEAD)"
+  ok "quality-legs: quality.json holds four legs" eq "$(jq '.legs | length' "$d/quality.json")" 4
+  ok "quality-legs: quality.json is valid for plan-guard" python3 - "$PG" "$d/quality.json" <<'PYV'
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("pg", sys.argv[1]); pg = importlib.util.module_from_spec(spec); spec.loader.exec_module(pg)
+errors = pg.validate_quality(json.load(open(sys.argv[2])))
+sys.exit(1 if errors else 0)
+PYV
+  ok "quality-legs: it says it did not record" has "$out" "not recorded"
+  ok "quality-legs: it recorded no quality round" eq "$(python3 "$PG" status --run-id $R | sed -n 2p | jq -r '.units.U1.quality_rounds // 0')" 0
+  printf '[{"site":"src/a.go:3 a -> b","reason":"no test can tell"}]\n' > ql.eq
+  (cd ql && quality-legs --run-id $R --unit U1 --rigor normal --legs dry --equivalents ../ql.eq >/dev/null 2>&1)
+  ok "quality-legs: --equivalents goes into quality.json" eq "$(jq -r '.equivalents[0].reason' "$d/quality.json")" "no test can tell"
+  ok "quality-legs: --legs picks the legs" eq "$(jq '.legs | length' "$d/quality.json")" 1
+  # planted fault: a leg that errors (a unit the plan does not have)
+  out=$(cd ql && quality-legs --run-id $R --unit U9 --rigor normal 2>&1); rc=$?
+  ok "quality-legs: a leg that ends ERROR fails the call (red)" eq "$rc" 1
+  ok "quality-legs: it names the leg that failed" has "$out" "ERROR"
+  ok "quality-legs: it writes no quality.json for it" test ! -e "$SHIP_LOOP_RUNS_ROOT/$R/quality/U9/quality.json"
+  (cd ql && quality-legs --run-id $R --unit U1 --rigor odd >/dev/null 2>&1); ok "quality-legs: an unknown rigor is a usage error" eq "$?" 64
+fi
+
+# ---------------------------------------------------------------- mine: tokens, context and cost
+if sel minecost; then
+  mkdir -p mc/s1/subagents
+  ev() { # file id model input cache_creation cache_read output
+    jq -nc --arg id "$2" --arg m "$3" --argjson i "$4" --argjson cc "$5" --argjson cr "$6" --argjson o "$7" \
+      '{type:"assistant",timestamp:"2026-12-14T05:00:00Z",message:{id:$id,model:$m,content:[{type:"text",text:"x"}],usage:{input_tokens:$i,cache_creation_input_tokens:$cc,cache_read_input_tokens:$cr,output_tokens:$o}}}' >> "$1"
+  }
+  ev mc/s1.jsonl m1 claude-opus-5-5 10 1000 0 50
+  ev mc/s1.jsonl m1 claude-opus-5-5 10 1000 0 50
+  ev mc/s1.jsonl m2 claude-opus-5-5 20 0 1000 100
+  ev mc/s1/subagents/agent-a.jsonl s1 claude-sonnet-5-5 100 0 0 1000
+  ev mc/s1/subagents/agent-a.jsonl s2 mystery-model 5 0 0 5
+  printf 'CACHE_READ_MULT=0.1\nCACHE_CREATE_MULT=1.25\nclaude-opus-5 10000 50000\nclaude-sonnet-5 2000 10000\n' > mc/prices.conf
+  MINE_PRICES="$tmp/mc/prices.conf" mine --out mc/out mc/s1.jsonl mc/s1/subagents/agent-a.jsonl >/dev/null 2>&1
+  row() { awk -F'\t' -v a="$1" -v c="$2" 'NR==1{for(i=1;i<=NF;i++)h[$i]=i; next} $1==a{print $h[c]}' mc/out/cost.tsv; }
+  ok "mine cost: a message written twice is one turn" eq "$(row s1 turns)" 2
+  ok "mine cost: input tokens are summed over turns" eq "$(row s1 input)" 30
+  ok "mine cost: cache creation tokens" eq "$(row s1 cache_creation)" 1000
+  ok "mine cost: cache read tokens" eq "$(row s1 cache_read)" 1000
+  ok "mine cost: output tokens" eq "$(row s1 output)" 150
+  ok "mine cost: the median context is input + cache per turn" eq "$(row s1 median_context)" 1010
+  ok "mine cost: the max context" eq "$(row s1 max_context)" 1020
+  # 30 x 10000 + 1000 x 10000 x 1.25 + 1000 x 10000 x 0.1 + 150 x 50000 = 21,300,000 / 1e6 = 21.30
+  ok "mine cost: the cost comes from the price file" eq "$(row s1 cost_usd)" 21.30
+  ok "mine cost: a top-level transcript is marked" eq "$(row s1 top_level)" 1
+  ok "mine cost: a subagent transcript is not" eq "$(row agent-a top_level)" 0
+  tot() { awk -F'\t' -v k="$1" '$1==k{print $2}' "$2/totals.tsv"; }
+  ok "mine cost: the driver is the top-level session" eq "$(tot driver_agent mc/out)" s1
+  ok "mine cost: a model with no price is unpriced, not free" eq "$(tot unpriced_tokens mc/out)" 10
+  ok "mine cost: the report has a Cost section" grep -q '^## Cost' mc/out/report.md
+  ok "mine cost: a driver share over 35% is a proposal" grep -q 'move work out of the driver' mc/out/report.md
+  ev mc/s1/subagents/agent-b.jsonl s3 claude-sonnet-5-5 1000 0 0 1000000
+  MINE_PRICES="$tmp/mc/prices.conf" mine --out mc/out2 mc/s1.jsonl mc/s1/subagents/agent-a.jsonl mc/s1/subagents/agent-b.jsonl >/dev/null 2>&1
+  ok "mine cost: a driver under 35% proposes nothing (red for the rule)" eq "$(grep -c 'move work out of the driver' mc/out2/report.md)" 0
+fi
+
+# ---------------------------------------------------------------- brief-fill
+if sel brieffill; then
+  mkdir -p bf && printf 'ignored\n=== BRIEF ===\nHello {{WHO}}\n@@if loud\nLOUD {{WHO}}\n@@end\n@@if !loud\nquiet\n@@end\n{{FILES}}\n{{BODY}}\n' > bf/t.md
+  : > bf/a.txt; : > bf/b.txt; printf 'line one\nline & two\\n\n' > bf/body.txt
+  bfill() { brief-fill bf/t.md --out bf/o.md --set 'WHO=a&b' --list "FILES=$tmp/bf/*.txt" --file BODY=bf/body.txt "$@"; }
+  out=$(bfill); ok "brief-fill: prints the output path" eq "$out" bf/o.md
+  ok "brief-fill: a value with & is literal" grep -qF 'Hello a&b' bf/o.md
+  ok "brief-fill: text before the BRIEF line is dropped" lacks "$(cat bf/o.md)" ignored
+  ok "brief-fill: a negated block is kept without its flag" grep -qx quiet bf/o.md
+  ok "brief-fill: a flag block is dropped without its flag" lacks "$(cat bf/o.md)" LOUD
+  ok "brief-fill: --list gives sorted '- path' lines" eq "$(grep -c "^- $tmp/bf/[ab].txt$" bf/o.md)" 2
+  ok "brief-fill: --file inserts the file" grep -qF 'line & two' bf/o.md
+  ok "brief-fill: the output is mode 600" eq "$(stat -c %a bf/o.md)" 600
+  bfill --flag loud >/dev/null
+  ok "brief-fill: --flag keeps its block" grep -qF 'LOUD a&b' bf/o.md
+  ok "brief-fill: --flag drops the negated block" lacks "$(cat bf/o.md)" quiet
+  rm -f bf/o2.md
+  out=$(brief-fill bf/t.md --out bf/o2.md --set WHO=x 2>&1); rc=$?
+  ok "brief-fill: an unfilled placeholder is refused (red)" eq "$rc" 1
+  ok "brief-fill: the refusal names it" has "$out" "unfilled FILES"
+  ok "brief-fill: a refusal writes nothing" test ! -e bf/o2.md
+  out=$(bfill --set EXTRA=1 2>&1); rc=$?
+  ok "brief-fill: an option the template does not use is refused" eq "$rc" 1
+  ok "brief-fill: the refusal names the unused option" has "$out" "unused option EXTRA"
+  # the shipped templates fill, and end with the closing line
+  R="$BIN/../../references"
+  brief-fill "$R/takeover-brief.md" --out bf/tk.md --set UNIT=U1 --set RUN_ID=r --set RUN_DIR=/rd --set REPO=/x --set PACKET=p --set NOTE=n --set GUARD=g --set CHECKLIST=c --list "HISTORY=$tmp/bf/*.txt" >/dev/null
+  ok "brief-fill: the takeover brief fills" grep -q 'U1 takeover' bf/tk.md
+  ok "brief-fill: the takeover brief has no verify part" lacks "$(cat bf/tk.md)" 'verify review of the takeover'
+  brief-fill "$R/takeover-brief.md" --out bf/vf.md --flag verify --set UNIT=U1 --set RUN_ID=r --set RUN_DIR=/rd --set REPO=/x --set PACKET=p --set NOTE=n --set GUARD=g --set DIFF=d --set KEY=k --set FINDINGS_FILE=f --list "HISTORY=$tmp/bf/*.txt" >/dev/null
+  ok "brief-fill: the verify brief fills" grep -q 'verify review of the takeover' bf/vf.md
+  brief-fill "$R/unit-orchestrator-brief.md" --out bf/uo.md --set UNIT=U1 --set RUN_ID=r --set RUN_DIR=/rd --set REPO=/x --set SHIP_UNIT=/s/ship-unit/SKILL.md --set SHIP_LOOP=/s/ship-loop >/dev/null
+  for f in tk vf uo; do ok "brief-fill: the $f brief ends with the closing line" eq "$(tail -n 4 bf/$f.md | grep -c 'Return at most 15 lines')" 1; done
+  ok "brief-fill: the review template ends with the closing line" grep -q '^Return at most 15 lines' "$R/review-brief.md"
+  ok "brief-fill: the role skeletons carry the closing line" grep -q 'Return at most 15 lines' "$R/role-briefs.md"
+fi
+
 if sel cpu && sel waitfor; then
-  for c in cpu waitfor show replace mine breakred; do "$BIN/$c" -h >/dev/null 2>&1; ok "$c -h exits 64" eq "$?" 64; done
+  for c in cpu waitfor show replace mine breakred ship-commit standalone-check review-round quality-legs brief-fill; do "$BIN/$c" -h >/dev/null 2>&1; ok "$c -h exits 64" eq "$?" 64; done
 fi
 echo "tools-selftest: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

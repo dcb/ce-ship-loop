@@ -3,8 +3,7 @@
 
 Owns compiled-in defaults, write-time validation, and
 ~/.claude/ship-models.json. Tests set SHIP_MODELS_PATH; consumers
-must not. The only harness is claude (Claude Code); --harness claude is accepted
-and is the default.
+must not.
 
 Output contract
   success            status WORD on line 1, compact JSON on line 2, exit 0
@@ -22,8 +21,7 @@ import re
 import sys
 from pathlib import Path
 
-HARNESSES = ("claude",)
-DEFAULT_HARNESS = "claude"
+HARNESSES = ("claude", "openai", "pi", "t3")
 ROLES = (
     "orchestrator",
     "builder",
@@ -39,9 +37,11 @@ FLOOR_ROLES = tuple(role for role in ROLES if role not in ("builder", "scout"))
 FLOOR_RE = re.compile(r"(^|[^a-z0-9])(mini|nano|haiku|flash)([^a-z0-9]|$)", re.I)
 DATED_RE = re.compile(r"\d{8}")
 RECOVERY = "/ship-models"
+# Roles that must run on a provider other than the author's when T3 offers one.
+PROVIDER_ROLES = ("alternate-reviewer", "exceptional")
 
-# Aliases only. No version pins: Claude Code resolves an alias to that
-# family's newest model.
+# Aliases only. No version pins: pi resolve expands each alias to the latest
+# matching slug in the caller-supplied roster. claude and openai spawn the alias.
 DEFAULTS = {
     "claude": {
         "orchestrator": ["opus"],
@@ -51,11 +51,109 @@ DEFAULTS = {
         "scout": ["sonnet"],
         "exceptional": ["fable"],
     },
+    "openai": {
+        "orchestrator": ["sol"],
+        "builder": ["terra"],
+        "reviewer": ["sol"],
+        "alternate-reviewer": ["astra"],
+        "scout": ["luna"],
+        "exceptional": ["astra"],
+    },
+    "pi": {
+        "orchestrator": ["opus"],
+        "builder": ["grok"],
+        "reviewer": ["opus"],
+        "alternate-reviewer": ["sol"],
+        "scout": ["luna"],
+        "exceptional": ["astra", "fable"],
+    },
+    # T3: <driver>:<alias>[@<effort>]. The model id comes from the live
+    # orchestrator_capabilities catalog at resolve time, never from here.
+    "t3": {
+        "orchestrator": ["claudeAgent:opus"],
+        "builder": ["claudeAgent:sonnet"],
+        "reviewer": ["claudeAgent:opus"],
+        "alternate-reviewer": ["codex:astra@high"],
+        "scout": ["claudeAgent:haiku", "claudeAgent:sonnet"],
+        "exceptional": ["codex:astra@high"],
+    },
 }
 
 CATALOG = {
     "claude": frozenset({"opus", "sonnet", "fable", "haiku"}),
+    "openai": frozenset({"sol", "terra", "luna", "astra"}),
+    "pi": frozenset({"opus", "sonnet", "fable", "haiku", "grok", "glm", "sol", "terra", "luna", "astra"}),
 }
+T3_DRIVERS = {
+    "claudeAgent": frozenset({"opus", "sonnet", "fable", "haiku"}),
+    "codex": frozenset({"sol", "terra", "luna", "astra"}),
+    "antigravity": frozenset({"neon"}),
+}
+T3_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+T3_SMALL_ALIASES = frozenset({"haiku", "luna"})
+# The model option that carries reasoning effort, by option id.
+T3_EFFORT_OPTION_IDS = ("reasoningEffort", "thought_level", "effort")
+
+# Pi roster matchers. They run on the leaf of the slug (the id with every
+# provider prefix stripped), because a roster carries "wonderful-ai/grok-4.7"
+# as often as a bare "grok-4.7". Version digits stay out of the config; latest
+# is chosen from the live slug list the caller passes in.
+MATCHERS = {
+    "opus": lambda leaf: "claude-opus" in leaf,
+    "sonnet": lambda leaf: "claude-sonnet" in leaf,
+    "fable": lambda leaf: "claude-fable" in leaf,
+    "haiku": lambda leaf: "claude-haiku" in leaf,
+    "grok": lambda leaf: leaf.startswith("grok-"),
+    # GLM ids are upper-case (GLM-5.3); the -Flash variants are a smaller
+    # class and must never win "latest" for this alias.
+    "glm": lambda leaf: leaf.lower().startswith("glm-") and not leaf.lower().endswith("-flash"),
+    "sol": lambda leaf: leaf.endswith("-sol"),
+    "luna": lambda leaf: leaf.endswith("-luna"),
+    "terra": lambda leaf: leaf.endswith("-terra"),
+    "astra": lambda leaf: leaf.endswith("-astra"),
+}
+
+# T3 catalog matchers, on the leaf of the model id. Claude aliases reuse the pi matchers.
+T3_MATCHERS = {
+    **{a: MATCHERS[a] for a in ("opus", "sonnet", "fable", "haiku")},
+    **{a: (lambda leaf, a=a: leaf.startswith("gpt-") and a in leaf) for a in ("sol", "terra", "luna", "astra")},
+    # gemini-pro-orchestrator-neon is a different, larger class and must never win "neon".
+    "neon": lambda leaf: leaf.startswith("gemini-") and "neon" in leaf and "orchestrator" not in leaf,
+}
+
+FAMILIES = ("claude", "openai", "xai", "zai", "deepseek", "moonshot", "google", "unknown")
+ALIAS_FAMILY = {
+    "opus": "claude", "sonnet": "claude", "fable": "claude", "haiku": "claude",
+    "sol": "openai", "terra": "openai", "luna": "openai", "astra": "openai",
+    "grok": "xai", "glm": "zai", "neon": "google",
+}
+
+
+def leaf_of(slug: str) -> str:
+    return slug.rsplit("/", 1)[-1]
+
+
+def family_of(model: str) -> str:
+    """Vendor family of a slug, a bare id, or a compiled alias (KTD32)."""
+    if model in ALIAS_FAMILY:
+        return ALIAS_FAMILY[model]
+    lowered = model.lower()
+    leaf = leaf_of(lowered)
+    if leaf.startswith("claude-"):
+        return "claude"
+    if leaf.startswith("gpt-") or re.match(r"o\d", leaf):
+        return "openai"
+    if leaf.startswith("gemini-"):
+        return "google"
+    if leaf.startswith("grok-"):
+        return "xai"
+    if leaf.startswith("glm-") or "/zai-org/" in "/" + lowered:
+        return "zai"
+    if leaf.startswith("deepseek"):
+        return "deepseek"
+    if leaf.startswith("kimi") or "/moonshotai/" in "/" + lowered:
+        return "moonshot"
+    return "unknown"
 
 
 class Operational(Exception):
@@ -195,9 +293,107 @@ def require_role(value: str | None) -> str:
     return value
 
 
+def version_key(slug: str) -> tuple:
+    return tuple(int(part) for part in re.findall(r"\d+", leaf_of(slug)))
+
+
+def newer(left: str, right: str) -> bool:
+    """True when left is a newer version than right. Equal prefix: longer wins."""
+    a, b = version_key(left), version_key(right)
+    n = min(len(a), len(b))
+    if a[:n] != b[:n]:
+        return a[:n] > b[:n]
+    return len(a) > len(b)
+
+
+def roster_from_json(doc, path: str) -> list:
+    models = doc.get("models") if isinstance(doc, dict) else None
+    if not isinstance(models, list):
+        refuse("ROSTER", "roster %s is JSON without a models list." % path, path=path)
+    slugs = []
+    for entry in models:
+        if not isinstance(entry, dict) or not isinstance(entry.get("slug"), str):
+            refuse("ROSTER", "roster %s has a model entry without a slug." % path, path=path)
+        slug = entry["slug"].strip()
+        if entry.get("disabledReason") or not slug or leaf_of(slug) == "auto":
+            continue
+        if slug not in slugs:
+            slugs.append(slug)
+    return slugs
+
+
+def read_roster(path: str) -> list:
+    """Slugs from a sessions.models JSON document, or one id per line."""
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        refuse("ROSTER", "cannot read roster %s: %s" % (path, exc), path=path)
+        return []
+    try:
+        doc = json.loads(text)
+    except ValueError:
+        doc = None
+    if doc is not None:
+        slugs = roster_from_json(doc, path)
+    else:
+        slugs = []
+        for line in text.splitlines():
+            slug = line.split("#", 1)[0].strip()
+            if slug:
+                slugs.append(slug)
+    if not slugs:
+        refuse("ROSTER", "roster %s is empty." % path, path=path)
+    return slugs
+
+
+def latest(hits: list) -> str:
+    best = hits[0]
+    for slug in hits[1:]:
+        if newer(slug, best):
+            best = slug
+    return best
+
+
+def expand_alias(alias: str, slugs: list) -> str:
+    match = MATCHERS.get(alias)
+    if match is None:
+        refuse("ROSTER", "no pi matcher for alias %r." % alias, alias=alias)
+    hits = [slug for slug in slugs if match(leaf_of(slug))]
+    if not hits:
+        refuse(
+            "ROSTER",
+            "alias %r matches nothing in the live roster." % alias,
+            alias=alias,
+        )
+    return latest(hits)
+
+
+def parse_t3(entry: str):
+    """<driver>:<alias>[@<effort>] -> (driver, alias, effort or None), or None on bad syntax."""
+    m = re.fullmatch(r"([A-Za-z]+):([a-z]+)(?:@([a-z]+))?", entry)
+    return m.groups() if m else None
+
+
+def validate_t3(harness: str, role: str, model: str) -> None:
+    parts = parse_t3(model)
+    if parts is None:
+        refuse("SYNTAX", "a t3 entry is <driver>:<alias>[@<effort>], e.g. antigravity:neon@high.", harness=harness, role=role, model=model)
+    driver, alias, effort = parts
+    if driver not in T3_DRIVERS:
+        refuse("CATALOG", "unknown t3 driver %r; one of %s." % (driver, sorted(T3_DRIVERS)), harness=harness, role=role, model=model)
+    if alias not in T3_DRIVERS[driver]:
+        refuse("CATALOG", "alias %r is not in the compiled catalog for t3 driver %s." % (alias, driver), harness=harness, role=role, model=model)
+    if effort is not None and effort not in T3_EFFORTS:
+        refuse("SYNTAX", "effort %r is not one of %s." % (effort, list(T3_EFFORTS)), harness=harness, role=role, model=model)
+    if role in FLOOR_ROLES and alias in T3_SMALL_ALIASES:
+        refuse("FLOOR", "this role rejects small-class aliases (haiku, luna).", harness=harness, role=role, model=model)
+
+
 def validate_model(harness: str, role: str, model: str) -> None:
     if not model or re.search(r"\s", model) or DATED_RE.search(model):
         refuse("SYNTAX", "model id is empty, has whitespace, or looks dated.", harness=harness, role=role, model=model)
+    if harness == "t3":
+        return validate_t3(harness, role, model)
     if role in FLOOR_ROLES and FLOOR_RE.search(model):
         refuse(
             "FLOOR",
@@ -244,8 +440,76 @@ def cmd_show(args):
     }
 
 
+def _option_values(opt: dict) -> list:
+    return [v.get("id", v.get("value")) if isinstance(v, dict) else v for v in opt.get("values") or []]
+
+
+def t3_options(model: dict, effort: str | None, alias: str) -> dict:
+    """Map an effort to the model's option, refusing when the model lists options but none accepts it."""
+    opts = model.get("options")
+    if effort is None:
+        return {}
+    if not opts:
+        # A requested effort that cannot be applied must not vanish silently.
+        refuse("NO_MATCH", "model %s lists no options, so effort %r cannot be applied; re-run orchestrator_capabilities with search=%s." % (model.get("id"), effort, alias), alias=alias, effort=effort, model=model.get("id"))
+    for opt in opts if isinstance(opts, list) else []:
+        if isinstance(opt, dict) and opt.get("id") in T3_EFFORT_OPTION_IDS and effort in _option_values(opt):
+            return {opt["id"]: effort}
+    refuse(
+        "NO_MATCH",
+        "model %s lists options but none accepts effort %r." % (model.get("id"), effort),
+        alias=alias,
+        effort=effort,
+        model=model.get("id"),
+    )
+
+
+def t3_target(entry: str, roster_path: str | None) -> tuple[dict, str]:
+    driver, alias, effort = parse_t3(entry)
+    if not roster_path:
+        refuse(
+            "ROSTER",
+            "t3 resolve needs --roster: save the orchestrator_capabilities output to a file and pass it.",
+            harness="t3",
+        )
+    try:
+        doc = json.loads(Path(roster_path).read_text(encoding="utf-8"))
+        providers = doc.get("structuredContent", doc)["providers"]
+        lead = doc.get("structuredContent", doc).get("inheritedProviderInstanceId")
+    except (OSError, UnicodeError, ValueError, KeyError, AttributeError, TypeError) as exc:
+        refuse("ROSTER", "cannot read the capabilities catalog %s: %s" % (roster_path, exc), path=roster_path)
+    match = T3_MATCHERS[alias]
+    empty = None  # an eligible instance whose catalog lists no models at all
+    for prov in providers:
+        if prov.get("driverKind") != driver or not prov.get("canRunChildTask"):
+            continue
+        if prov.get("providerInstanceId") != lead and not prov.get("canRunCrossProviderChildTask"):
+            continue
+        entries = [m for m in prov.get("models") or [] if isinstance(m, dict) and isinstance(m.get("id"), str)]
+        if not entries:
+            empty = empty or prov.get("providerInstanceId")
+            continue
+        hits = [m["id"] for m in entries if match(leaf_of(m["id"]))]
+        if hits:
+            best = latest(hits)
+            model = next(m for m in entries if m["id"] == best)
+            return {
+                "providerInstanceId": prov["providerInstanceId"],
+                "model": best,
+                "options": t3_options(model, effort, alias),
+            }, best
+    refuse(
+        "NO_MATCH",
+        "no eligible %s instance lists a model for alias %r%s. Re-run orchestrator_capabilities with search=%r, save it, and pass that file."
+        % (driver, alias, " (instance %s lists no models)" % empty if empty else "", alias),
+        driver=driver,
+        alias=alias,
+        search=alias,
+    )
+
+
 def cmd_resolve(args):
-    harness = require_harness(args.harness or DEFAULT_HARNESS)
+    harness = require_harness(args.harness)
     role = require_role(args.role)
     raw_step = args.step
     if not isinstance(raw_step, str) or not raw_step.isdigit() or int(raw_step) < 1:
@@ -264,20 +528,48 @@ def cmd_resolve(args):
         )
     alias = models[step - 1]
     model = alias
-    return "RESOLVED", {
+    target = None
+    if harness == "t3":
+        target, model = t3_target(alias, args.roster_file)
+    elif harness == "pi":
+        if not args.roster_file:
+            refuse(
+                "ROSTER",
+                "pi resolve needs --roster-file: the sessions.models output, or one live slug per line.",
+                harness=harness,
+                role=role,
+            )
+        model = expand_alias(alias, read_roster(args.roster_file))
+    body = {
         "harness": harness,
         "role": role,
         "step": step,
         "alias": alias,
         "model": model,
+        "family": family_of(model),
         "models": models,
         "source": source,
     }
+    if target is not None:
+        body["target"] = target
+    if (args.t3 or harness == "t3") and role in PROVIDER_ROLES:
+        # In T3 the provider is part of the answer: the target comes from the live
+        # catalog, on a provider other than the author's. The model above is the
+        # fallback for a run with one provider (plain Claude Code).
+        body["provider_rule"] = "other-than-author"
+        body["resolve_with"] = "ship-loop/scripts/t3-review-target.py --author-provider <p> --author-model <m> < capabilities.json"
+    return "RESOLVED", body
+
+
+def cmd_family(args):
+    if not args.model or re.search(r"\s", args.model):
+        refuse("SYNTAX", "family needs one --model slug without whitespace.", model=args.model)
+    return "FAMILY", {"model": args.model, "family": family_of(args.model)}
 
 
 def cmd_set(args):
     path = config_path()
-    harness = require_harness(args.harness or DEFAULT_HARNESS)
+    harness = require_harness(args.harness)
     role = require_role(args.role)
     models = list(args.model or [])
     if not models:
@@ -337,7 +629,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_show)
 
     p = sub.add_parser("set", help="persist one cell after validation")
-    p.add_argument("--harness", default=DEFAULT_HARNESS)
+    p.add_argument("--harness", required=True)
     p.add_argument("--role", required=True)
     p.add_argument("--model", action="append", required=True)
     p.set_defaults(func=cmd_set)
@@ -348,10 +640,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_reset)
 
     p = sub.add_parser("resolve", help="return one step of a role for spawn")
-    p.add_argument("--harness", default=DEFAULT_HARNESS)
+    p.add_argument("--harness", required=True)
     p.add_argument("--role", required=True)
     p.add_argument("--step", default="1")
+    p.add_argument("--roster-file", "--roster", dest="roster_file", help="pi: live slug roster; t3: saved orchestrator_capabilities JSON")
+    p.add_argument("--t3", action="store_true", help="T3 run: for alternate-reviewer and exceptional, add provider_rule other-than-author and the resolver to use")
     p.set_defaults(func=cmd_resolve)
+
+    p = sub.add_parser("family", help="vendor family of one model slug")
+    p.add_argument("--model", required=True)
+    p.set_defaults(func=cmd_family)
 
     return parser
 
