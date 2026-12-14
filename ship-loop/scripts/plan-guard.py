@@ -3584,8 +3584,10 @@ def loop_recovery(run_id: str, unit: str, state) -> str:
         )
     return (
         "the unit has stopped; tell the user in two lines what breaks and what is "
-        "proposed. The only exit is: plan-guard.py override --run-id %s --unit %s "
-        "--reason \"<why>\"" % (run_id, unit)
+        "proposed. The exits take the user's decision as the reason: more repair, "
+        "plan-guard.py reopen --run-id %s --unit %s --reason \"<their words>\"; or commit as "
+        "it is, plan-guard.py override --run-id %s --unit %s --reason \"<their words>\""
+        % (run_id, unit, run_id, unit)
     )
 
 
@@ -3720,6 +3722,7 @@ def cmd_spawn(args):
     if role in ("takeover", "verify"):
         check_provider_note(man, args, state, role)
     cap, cap_source = review_round_cap(Path(man["repo"]))
+    cap += state.get("reopened_after_round", 0)
     entry = {
         "role": role,
         "agent": args.agent,
@@ -3967,6 +3970,16 @@ def cmd_design_review(args):
     }
 
 
+def finding_path(item, repo) -> str:
+    """The repo-relative path a finding names, without a :line suffix; "" when none."""
+    path = (item.get("file") or "").strip()
+    path = re.sub(r":\d+(-\d+)?$", "", path)
+    root = str(repo).rstrip("/") + "/"
+    if path.startswith(root):
+        path = path[len(root):]
+    return path[2:] if path.startswith("./") else path
+
+
 def round_signals(rounds, round_no, cap, blocking_fps, fix_mow, flows, neighbor_fps, streak):
     """The loop signals of a round about to be recorded, in a stable order."""
     previous = rounds[-1] if rounds else {}
@@ -4025,10 +4038,30 @@ def cmd_findings(args):
     if state.get("assignment_id"):
         reviewed_sha = require_candidate_sha(man, state, args.unit, args.sha, "findings")
 
+    # A finding in a file the unit neither declared nor claimed is not the unit's to
+    # fix (its builder could not claim the file): it is the driver's repair item, and
+    # it neither blocks this unit nor sets a loop signal. U8 once escalated at round 1
+    # on the driver's own CI defect marked "neighbor".
+    scope = unit_declared(man, args.unit) + own_claimed(man, args.unit)
+    outside = [
+        item for item in doc["findings"]
+        if finding_path(item, man["repo"]) and not _covered_by_declared(finding_path(item, man["repo"]), scope)
+    ]
+    for item in outside:
+        append_log(
+            args.run_id, "note",
+            "finding outside %s's files, a driver repair item: %s (%s)"
+            % (args.unit, item["title"], finding_path(item, man["repo"])),
+            unit=args.unit,
+            because="severity %s; not counted in the unit's round" % item.get("severity"),
+        )
+
     # One entry per fingerprint: the same finding named twice is one finding,
     # and it blocks if any of its mentions does.
     entries = {}
     for item in doc["findings"]:
+        if any(item is o for o in outside):
+            continue
         fp = fingerprint_text(item["title"], item.get("file"))
         blocking = finding_is_blocking(item)
         entry = entries.get(fp)
@@ -4078,6 +4111,8 @@ def cmd_findings(args):
     # and leaves no half-recorded round behind.
     repo = Path(man["repo"])
     cap, cap_source = review_round_cap(repo) if blocking_fps else (None, None)
+    if cap is not None:
+        cap += state.get("reopened_after_round", 0)  # a reopened unit gets the cap again, from there
 
     rounds = state.setdefault("review_rounds", [])
     previous = rounds[-1] if rounds else {}
@@ -4138,6 +4173,13 @@ def cmd_findings(args):
 
     hint = "; ".join(hints) if hints else None
     base = {"unit": args.unit, "round": round_no}
+    if outside:
+        base["outside"] = [o["title"] for o in outside]
+        base["outside_next"] = (
+            "these name files outside %s's declared and claimed files: logged as driver repair "
+            "items; fix each as a driver fix (fix-commit), or claim the file for this unit and "
+            "record the round again if the unit caused it" % args.unit
+        )
     if not registered:
         base["unregistered"] = True
         base["spawn_hint"] = (
@@ -5192,6 +5234,40 @@ def cmd_commit_token(args):
             "\"<why>\"" % (args.unit, args.run_id, args.unit, args.run_id, args.unit),
         )
     return "TOKEN", {"unit": args.unit, "commit_token": token, "source": state.get("token_source")}
+
+
+def cmd_reopen(args):
+    """The owner's way back into a stopped unit: the loop opens again, the round cap
+    counts from the last recorded round, and the reason (the owner's words) is logged.
+    Only a stopped unit reopens; an escalation is resolved by its takeover, not here."""
+    man = load_manifest(args.run_id)
+    state = unit_state(man, args.unit)
+    loop = loop_state(state)
+    if loop != LOOP_STOPPED:
+        raise Operational(
+            "REFUSED",
+            "%s is %s, not stopped: only a stopped unit reopens (an escalation goes to its "
+            "takeover and verify review)" % (args.unit, loop),
+            {"unit": args.unit, "loop_state": loop},
+        )
+    if len(args.reason.strip()) < 20:
+        raise Operational(
+            "REFUSED",
+            "--reason must carry the owner's decision in their words (at least 20 characters)",
+            {"unit": args.unit},
+        )
+    last = max([r.get("round", 0) for r in state.get("review_rounds") or []] or [0])
+    state["reopened_after_round"] = last
+    set_loop_state(state, LOOP_OPEN, last, "reopened: %s" % args.reason)
+    touch_activity(state)
+    save_manifest(man)
+    append_log(args.run_id, "decision", "%s reopened after round %d" % (args.unit, last),
+               unit=args.unit, because=args.reason)
+    return "REOPENED", {
+        "unit": args.unit,
+        "after_round": last,
+        "next": "repairs and reviews may be spawned again; the round cap counts from round %d" % last,
+    }
 
 
 def cmd_override(args):
@@ -7959,6 +8035,12 @@ def build_parser():
     p.add_argument("--run-id", required=True)
     p.add_argument("--unit", required=True)
     p.set_defaults(func=cmd_commit_token)
+
+    p = sub.add_parser("reopen", help="reopen a stopped unit on the owner's decision, logging why")
+    p.add_argument("--run-id", required=True)
+    p.add_argument("--unit", required=True)
+    p.add_argument("--reason", required=True)
+    p.set_defaults(func=cmd_reopen)
 
     p = sub.add_parser("override", help="mint a token without a verdict, logging why")
     p.add_argument("--run-id", required=True)

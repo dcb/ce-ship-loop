@@ -800,3 +800,63 @@ class Cli(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OutsideFindings(Harness):
+    """A finding in a file the unit neither declared nor claimed is the driver's repair item:
+    it does not block the unit and sets no loop signal (U8 escalated on the driver's CI defect)."""
+
+    def test_neighbor_outside_the_unit_neither_blocks_nor_stops(self):
+        ci = blocking("ci job lacks buf", file=".github/workflows/ci.yml:117", neighbor=True, origin="fix")
+        word, body, rc, _ = self.findings([ci])
+        self.assertEqual((word, rc), ("FINDINGS_CLEAR", 0), body)
+        self.assertEqual(body["outside"], ["ci job lacks buf"])
+        self.assertTrue([e for e in self.log_entries() if "driver repair item" in e["text"]])
+        self.assertEqual(self.manifest()["unit_state"][UNIT].get("loop_state", "open"), "open")
+
+    def test_neighbor_in_the_units_file_still_stops(self):
+        word, body, _, _ = self.findings([blocking("broke next door", file="pkg/foo.go:12", neighbor=True)])
+        self.assertEqual((word, body.get("signals")), ("LOOP_STOP", ["neighbor"]), body)
+        self.assertNotIn("outside", body)
+
+    def test_outside_finding_beside_an_inside_one_blocks_only_on_the_inside_one(self):
+        word, body, _, _ = self.findings([blocking("ci", file=".github/x.yml"), blocking("bug", file=str(self.repo / "pkg/foo.go"))])
+        self.assertEqual(word, "FINDINGS_RECORDED", body)
+        self.assertEqual((body["blocking_count"], body["outside"]), (1, ["ci"]))
+
+
+class Reopen(Harness):
+    def spawn(self, role, *extra):
+        return self.guard("spawn", "--run-id", RUN, "--unit", UNIT, "--role", role, *extra)
+
+    def reopen(self, reason):
+        return self.guard("reopen", "--run-id", RUN, "--unit", UNIT, "--reason", reason)
+
+    def stop_the_unit(self):
+        for title in ("a", "b", "c"):
+            self.findings([blocking(title)])
+        self.spawn("takeover", "--step", "1")
+        self.spawn("verify")
+        word, body, _, _ = self.findings([blocking("d")])
+        self.assertEqual((word, body["route"]), ("LOOP_STOP", "stop"))
+
+    def test_only_a_stopped_unit_reopens(self):
+        self.assertEqual(self.reopen("the owner wants more repair on this")[0], "REFUSED")
+        for title in ("a", "b", "c"):
+            self.findings([blocking(title)])
+        self.assertEqual(self.reopen("the owner wants more repair on this")[0], "REFUSED")  # escalation
+
+    def test_reopen_needs_the_owners_words_then_opens_the_loop_with_a_fresh_cap(self):
+        self.stop_the_unit()
+        self.assertEqual(self.spawn("repair")[0], "LOOP_STOPPED")
+        self.assertEqual(self.reopen("yes")[0], "REFUSED")
+        word, body, rc, _ = self.reopen("owner: go ahead and fix the two medium findings")
+        self.assertEqual((word, rc, body["after_round"]), ("REOPENED", 0, 4), body)
+        self.assertEqual(self.spawn("repair")[0], "SPAWNED")
+        self.assertEqual(self.spawn("review")[0], "SPAWNED")
+        # The cap counts from the reopen: two more blocking rounds pass, the third escalates.
+        self.assertEqual(self.findings([blocking("e")])[0], "FINDINGS_RECORDED")
+        self.assertEqual(self.findings([blocking("f")])[0], "FINDINGS_RECORDED")
+        word, body, _, _ = self.findings([blocking("g")])
+        self.assertEqual((word, body["signals"]), ("LOOP_STOP", ["cap"]))
+        self.assertTrue([e for e in self.log_entries() if e.get("kind") == "decision" and "reopened" in e["text"]])

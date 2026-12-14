@@ -133,6 +133,7 @@ Write every brief to a file, and spawn the agent with one line that names the fi
    - **never sleep-poll**: no `sleep` and `cat` loops (in a measured run, 11 builders lost 77 minutes to them): start the job in the background and block with `waitfor`;
    - **never `pkill`, `killall` or kill by name**: stop only a process you started, by the pid you were given;
    - **never run a test over the whole module** (`go test ./...`, a bare `pytest`, `npm test` at the root): name the packages or files, or use the project's make targets; a project hook may refuse the whole-module call;
+   - temporary files and scratch copies go under `$SCRATCH_DIR` when the project sets it (else `$TMPDIR`), never a hard-coded `/tmp`; run commands with `TMPDIR=$SCRATCH_DIR`, and remove your scratch copies when you finish;
    - never read the same range twice;
    - don't edit lint or analysis config to pass a check;
    - run **finish** at the end.
@@ -189,5 +190,6 @@ Keys read from `.plan-guard.conf` (the environment wins; empty by default; a val
 | `STANDALONE_COMMANDS` | space-separated; each word is a make target, except a word containing `/`, which is run as a command. Run once each, timed: they are the project's CI targets. |
 | `STANDALONE_RESTORE` | run last, from the main tree, always: puts back what the setup took (a database, a port). |
 | `CI_BUDGET_SECONDS` | optional: a step that takes longer is marked `OVER-BUDGET`. |
+| `SCRATCH_DIR` | where the run's temporary files go: the tools and `quality-run.py` export it as `TMPDIR` for everything they start, and every brief tells its agent to use it. Set it when `/tmp` is on a small system disk (a full disk fails builds with "no space left"); unset, `TMPDIR` or `/tmp` as usual. |
 
 **CI in the loop.** At each area check `standalone-check` times every CI target in the clean worktree (`--times`, compared with the previous area through `--prev`). A target 20% slower than at the previous area, or over `CI_BUDGET_SECONDS`, is a finding for the driver with a proposed fix: a cache, a path filter, a split job, an affected-only run. When a unit changes CI configuration, its review also runs the `ci` lens.

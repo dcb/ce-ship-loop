@@ -29,6 +29,9 @@ if sel cpu; then
   mkdir -p repo && (cd repo && git init -q . && printf '# c\nCPU_BUDGET = "2"\nSHOW_DENY=*.zzz\n' > .plan-guard.conf)
   v=$(cd repo && "$BIN/cpu" cores); ok "conf: CPU_BUDGET from .plan-guard.conf caps cores" eq "$v" 2
   v=$(cd repo && CPU_BUDGET=1 "$BIN/cpu" cores); ok "conf: environment overrides the file" eq "$v" 1
+  mkdir -p sd && (cd sd && git init -q . && printf 'SCRATCH_DIR=%s/sd-scratch\n' "$tmp" > .plan-guard.conf)
+  v=$(cd sd && TMPDIR=/nonexistent bash -c ". '$BIN/_conf.sh'; mktemp")
+  ok "conf: SCRATCH_DIR becomes TMPDIR for what the tools start" eq "${v%/*}" "$tmp/sd-scratch"
 fi
 
 # ---------------------------------------------------------------- cpu

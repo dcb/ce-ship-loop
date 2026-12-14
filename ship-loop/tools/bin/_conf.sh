@@ -34,6 +34,10 @@ conf_load() {
 }
 conf_load
 
+# SCRATCH_DIR: where the run's temporary files go. Exported as TMPDIR, so this tool and every
+# command it starts (mktemp, go, bun, git worktrees) write there, not to a small system /tmp.
+if [ -n "${SCRATCH_DIR:-}" ]; then mkdir -p "$SCRATCH_DIR" && export TMPDIR="$SCRATCH_DIR"; fi
+
 # Print the leading comment block of the calling script (its usage text) to
 # stderr and exit 64. Usage: usage_exit "$0"
 usage_exit() {

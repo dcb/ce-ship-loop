@@ -3804,7 +3804,8 @@ for u in U1 U2 U3 U4 U5 U6; do
   expect PREPARED 0 -- "$PY" "$GUARD" packet --run-id sig-run --unit "$u"
   expect RELEASED 0 -- "$PY" "$GUARD" release-flight --run-id sig-run --unit "$u"
 done
-sg() { printf '{"unit":"%s","findings":[%s]}\n' "$1" "$3" >"$WORK/sig-$1-$2.json"; }
+# Each finding names its unit's own file (Un declares sn.txt): a file outside the unit is a driver item, not a signal.
+sg() { printf '{"unit":"%s","findings":[%s]}\n' "$1" "${3//\"file\":\"f\"/\"file\":\"s${1#U}.txt\"}" >"$WORK/sig-$1-$2.json"; }
 sg_run() { expect "$1" "$2" -- "$PY" "$GUARD" findings --run-id sig-run --unit "$3" --file "$WORK/sig-$3-$4.json"; }
 hi() { printf '{"severity":"high","file":"f","title":"%s"%s}' "$1" "${2:-}"; }
 # fix-not-falling: fix-caused medium-or-worse findings 1, 1, 1 -- not falling from round 3.

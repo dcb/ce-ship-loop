@@ -426,8 +426,9 @@ refuses another review or repair spawn until a takeover is recorded.
    provider different from the takeover's (the same T3 check on its `--note`). It uses the verify
    template of the same brief.
 5. **`stop`**: if the verify review still has blocking findings the unit stops; two lines for
-   the top-level driver to carry to the user (what breaks, what is proposed). Its only exit is
-   `override` with the user's decision as the reason.
+   the top-level driver to carry to the user (what breaks, what is proposed). Its exits are the
+   user's decision, as the reason: `reopen` (more repair: the loop opens and the round cap counts
+   again from there) or `override` (commit as it is).
 
 Never resume a builder, start a new one or spawn another review to get around a `LOOP_STOP`;
 the controller refuses it.

@@ -882,6 +882,16 @@ def plan_summary(plan: dict) -> dict:
     return {k: ",".join(dict.fromkeys(g[k] for g in plan["groups"])) for k in ("source", "selection")}
 
 
+def use_scratch(repo: Path) -> None:
+    """SCRATCH_DIR (.plan-guard.conf, the environment wins): the temp dir for this run and the
+    commands it starts, as the shell tools do it."""
+    scratch = conf_setting(load_plan_guard().read_repo_config(repo), "SCRATCH_DIR")
+    if scratch:
+        os.makedirs(scratch, exist_ok=True)
+        os.environ["TMPDIR"] = scratch
+        tempfile.tempdir = scratch
+
+
 def conf_setting(conf: dict, key: str) -> str:
     return os.environ.get(key) or conf.get(key) or ""
 
@@ -2367,6 +2377,7 @@ def main(argv=None) -> int:
     m.add_argument("--run-head", help="diff against its merge-base with HEAD")
     args = parser.parse_args(argv)
     try:
+        use_scratch(Path(args.repo))
         return {"mutation": mutation, "removal": removal, "dry": dry, "crap": crap, "commands": commands, "acceptance": acceptance}[args.mode](args)
     except Stop as stop:
         return emit(stop.word, {"error": stop.message}, 1)
