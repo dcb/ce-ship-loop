@@ -1432,6 +1432,19 @@ expect RAN 0 -- cache_run
 cache_is '["reused"]' 2; cache_is '["measured"]' 0; cache_is '["files"]["src/a.py"]["cached"]' True
 [ "$(jget '["cache"]["files"]["src/a.py"]["key"]')" = "$FIRST_KEY_A" ] || fail "an unchanged file keeps its key"
 [ "$(jget '["data"]')" = "$FIRST_DATA" ] || fail "reused results give the same totals: $LAST_OUT"
+# a test command that runs a repository script: changing that script (or a script beside it, which it may call)
+# invalidates every result it measured, so a fixed test runner never leaves the broken runner's survivors cached
+mkdir -p "$R/tools"; printf '#!/bin/sh\nexit 0\n' >"$R/tools/run-tests"; printf 'one\n' >"$R/tools/helper"
+reset_stub
+expect RAN 0 -- cache_run --test-command "tools/run-tests {file}"
+reset_stub
+expect RAN 0 -- cache_run --test-command "tools/run-tests {file}"
+cache_is '["reused"]' 2
+printf 'two\n' >"$R/tools/helper"
+reset_stub
+expect RAN 0 -- cache_run --test-command "tools/run-tests {file}"
+cache_is '["reused"]' 0
+rm -rf "$R/tools"
 # a changed related test invalidates only the file it is related to; the other is reused and said so
 cp "$R/tests/test_c.py" "$WORK/test_c.before"
 printf 'def tc2():\n    pass\n' >>"$R/tests/test_c.py"

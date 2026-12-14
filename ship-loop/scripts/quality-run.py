@@ -1185,7 +1185,26 @@ def file_settings(repo: Path, conf: dict, test_command, coverage_command, path: 
     """The `commands` settings digest with this one file as the sample."""
     plans = [leg_plan(repo, conf, "mutation", test_command, [path]),
              leg_plan(repo, conf, "coverage", coverage_command, [path])]
-    return settings_digest(conf, plans, adapters)
+    templates = [g["template"] or "" for p in plans for g in p["groups"]]
+    scripts = command_scripts(repo, templates)
+    if not scripts:
+        return settings_digest(conf, plans, adapters)
+    return hashlib.sha256((settings_digest(conf, plans, adapters) + json.dumps(scripts, sort_keys=True)).encode("utf-8")).hexdigest()
+
+
+def command_scripts(repo: Path, templates: list) -> dict:
+    """The content of the repository scripts a leg's commands run, with their neighbours in the same folder (a
+    script calls the ones beside it): a fixed script must not leave results measured by the broken one in the cache."""
+    out = {}
+    for template in templates:
+        for word in template.split():
+            target = repo / word
+            if not word or word.startswith("{") or not target.is_file():
+                continue
+            for sibling in sorted(target.parent.iterdir()):
+                if sibling.is_file():
+                    out[str(sibling.relative_to(repo))] = path_blob(sibling)
+    return out
 
 
 def bundle_key(keys: dict, files: list) -> str:
