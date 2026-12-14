@@ -1045,6 +1045,17 @@ expect QUALITY_FINDINGS 0 -- "$PY" "$GUARD" quality --run-id qr-run --unit U1 --
 [ "$(jget '["blocking"][0]["severity"]')" = high ] && [ "$(jget '["blocking"].__len__()')" = 1 ] || fail "the survivor should be one high: $LAST_OUT"
 expect QUALITY_SKIPPED 0 -- "$PY" "$GUARD" quality --run-id qr-run --unit U1 --sha abc1234 --file "$WORK/uncovered-leg.json"
 case "$LAST_OUT" in *"no coverage data"*) ;; *) fail "the skip reason should reach the controller: $LAST_OUT" ;; esac
+# a file the unit claimed during the run (an authorized scope expansion) is the unit's code: the legs measure it
+# with --run-id, and leave it out until it is claimed
+printf 'def w():\n    return 3\n' >"$R/other/w.py"
+reset_stub
+expect RAN 0 -- run_mutation --run-id qr-run
+case "$(jget '["files"]')" in *other/w.py*) fail "an unclaimed file outside the declared set must not be mutated: $LAST_OUT" ;; esac
+expect CLAIMED 0 -- "$PY" "$GUARD" claim --run-id qr-run --unit U1 --file other/w.py
+reset_stub
+expect RAN 0 -- run_mutation --run-id qr-run
+case "$(jget '["files"]')" in *other/w.py*) ;; *) fail "a claimed file should be mutated with the declared ones: $LAST_OUT" ;; esac
+rm -f "$R/other/w.py"
 expect RELEASED 0 -- "$PY" "$GUARD" release --run-id qr-run --repo "$R"
 rm -f "$R/.plan-guard.conf"
 

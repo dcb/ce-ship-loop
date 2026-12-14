@@ -326,7 +326,15 @@ def declared_changes(pg, repo: Path, args, keep_generated: bool = False) -> list
     unit = parsed["units"].get(args.unit)
     if unit is None:
         raise Stop("ERROR", "%s is not a unit in %s" % (args.unit, args.plan))
-    paths = [p for p in changed_paths(repo, base_ref(repo, args)) if pg._covered_by_declared(p, unit["files"])]
+    # The unit's scope is its declared files plus what it claimed during the run (an authorized scope expansion is
+    # still the unit's code, and the commit takes it): the legs measure exactly what the commit will carry.
+    scope = list(unit["files"])
+    if getattr(args, "run_id", None):
+        try:
+            scope += pg.own_claimed(pg.load_manifest(args.run_id, touch=False), args.unit)
+        except pg.Operational:
+            pass  # a run id used only to name the result cache has no lock and so no claims
+    paths = [p for p in changed_paths(repo, base_ref(repo, args)) if pg._covered_by_declared(p, scope)]
     if keep_generated:
         return paths
     globs = generated_globs(pg, repo)
