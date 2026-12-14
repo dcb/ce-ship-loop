@@ -191,5 +191,6 @@ Keys read from `.plan-guard.conf` (the environment wins; empty by default; a val
 | `STANDALONE_RESTORE` | run last, from the main tree, always: puts back what the setup took (a database, a port). |
 | `CI_BUDGET_SECONDS` | optional: a step that takes longer is marked `OVER-BUDGET`. |
 | `SCRATCH_DIR` | where the run's temporary files go: the tools and `quality-run.py` export it as `TMPDIR` for everything they start, and every brief tells its agent to use it. Set it when `/tmp` is on a small system disk (a full disk fails builds with "no space left"); unset, `TMPDIR` or `/tmp` as usual. |
+| `MUTATION_TIMEOUT_FACTOR` | how long a mutant may run before it counts as killed by timeout, as a multiple of the baseline (`mutator --timeout-factor`, at least 2; default 10). Lower it when a broken mutant makes tests wait out their deadlines (polling for a state that never comes): each such mutant otherwise costs ten baselines. |
 
 **CI in the loop.** At each area check `standalone-check` times every CI target in the clean worktree (`--times`, compared with the previous area through `--prev`). A target 20% slower than at the previous area, or over `CI_BUDGET_SECONDS`, is a finding for the driver with a proposed fix: a cache, a path filter, a split job, an affected-only run. When a unit changes CI configuration, its review also runs the `ci` lens.

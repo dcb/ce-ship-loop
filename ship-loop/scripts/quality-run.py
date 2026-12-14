@@ -528,6 +528,21 @@ def width_plan(pg, repo: Path, args) -> dict:
     return {"allowed_cores": cores, "workers": max(1, cores // max(1, jobs)), "width_source": source}
 
 
+def timeout_factor_args(repo) -> list:
+    """`--timeout-factor` for mutator from MUTATION_TIMEOUT_FACTOR in .plan-guard.conf; empty keeps mutator's default (10).
+    A mutant that hangs (a test waiting out its deadline) costs this multiple of the baseline before it counts as killed."""
+    value = (load_plan_guard().read_repo_config(repo).get("MUTATION_TIMEOUT_FACTOR") or "").strip()
+    if not value:
+        return []
+    try:
+        factor = float(value)
+    except ValueError:
+        factor = 0
+    if factor < 2:
+        raise Stop("ERROR", "MUTATION_TIMEOUT_FACTOR=%s in .plan-guard.conf: give a number of at least 2" % value)
+    return ["--timeout-factor", value]
+
+
 def mutator_width(pg, repo: Path, args) -> int:
     return width_plan(pg, repo, args)["workers"]
 
@@ -1425,7 +1440,7 @@ def mutation(args) -> int:
                 for rest in measured[index:]:
                     unreached += unreached_sites(str(mutator), repo, env, [rest], set(), line_sets)
                 break
-            command = [str(mutator), "--root", str(repo), "--mutate-all", "--max-workers", str(workers)]
+            command = [str(mutator), "--root", str(repo), "--mutate-all", "--max-workers", str(workers)] + timeout_factor_args(repo)
             if template_for(test_plan, path):
                 command += ["--test-command", bind_file(template_for(test_plan, path), [path])]
             if path in reuse:
@@ -1719,7 +1734,7 @@ def removal(args) -> int:
                     timed_out = True
                     break
                 command = [str(mutator), "--root", str(repo), "--mutate-all", "--max-workers", str(workers),
-                           "--test-command", test_command] + targets
+                           "--test-command", test_command] + timeout_factor_args(repo) + targets
                 lines, code, _elapsed = run_tool(command, repo, env, max(1, int(left())))
                 restored += restore_from(state, repo)
                 mutate_restore(state, repo)
