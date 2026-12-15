@@ -139,6 +139,28 @@ class MutationTests(QualityHarness):
         self.assertEqual(body["blocking"][0]["severity"], "high")
         self.assertIn("Surviving mutant", body["blocking"][0]["title"])
 
+    def test_partial_run_with_every_reached_site_killed_is_a_low_recorded_finding(self):
+        self.rigor("critical")
+        word, body, _, _ = self.quality([mutation(killed=5, status="partial", unreached=["pkg/foo.go:9 + -> -", "pkg/foo.go:12 > -> >="])])
+        self.assertEqual(word, "QUALITY_CLEAR", body)
+        self.assertEqual(body["blocking"], [])
+        low = [r for r in body["residual"] if "not measured in the time box" in r["title"]]
+        self.assertEqual(len(low), 1, body["residual"])
+        self.assertEqual(low[0]["severity"], "low")
+        self.assertIn("2 sites not measured", low[0]["title"])
+        self.assertEqual(body["rounds"][0]["summary"]["unreached"], ["pkg/foo.go:9 + -> -", "pkg/foo.go:12 > -> >="])
+
+    def test_partial_run_with_a_reached_survivor_still_blocks(self):
+        self.rigor("critical")
+        word, body, _, _ = self.quality([mutation(killed=5, survived=[(4, "> -> >=")], status="partial", unreached=["pkg/foo.go:9 + -> -"])])
+        self.assertEqual(word, "QUALITY_FINDINGS", body)
+        self.assertTrue(any("Surviving mutant" in f["title"] for f in body["blocking"]), body["blocking"])
+
+    def test_partial_run_with_nothing_listed_as_unreached_still_blocks(self):
+        self.rigor("critical")
+        word, body, _, _ = self.quality([mutation(killed=5, status="partial")])
+        self.assertEqual(word, "QUALITY_FINDINGS", body)
+
     def test_declared_equivalent_clears_the_survivor(self):
         self.rigor("critical")
         word, body, _, _ = self.quality(

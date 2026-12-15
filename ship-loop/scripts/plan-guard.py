@@ -6715,6 +6715,9 @@ def _judge_mutation(leg, rigor: str, threshold: int, declared: dict):
         "equivalents": [s["site"] for s in equivalent], "reached": reached,
         "kill_rate": rate, "unreached": list(unreached), "overrun_seconds": data.get("overrun_seconds"),
     }
+    for key in ("skipped_arid", "skipped_per_line_cap"):
+        if key in data:
+            summary[key] = data[key]
     findings = []
     for site in shared:
         findings.append(_finding(
@@ -6726,7 +6729,13 @@ def _judge_mutation(leg, rigor: str, threshold: int, declared: dict):
             findings.append(_finding(
                 "high", "Surviving mutant%s: %s" % (" (no test covers it)" if s["uncovered"] else "", s["site"]),
                 s["file"], key="mutant: " + s["site"]))
-        if leg["status"] == "partial":
+        if leg["status"] == "partial" and not live and unreached:
+            # time box: every reached site is killed or declared equivalent and the rest is listed, so the gap is recorded, not blocking
+            findings.append(_finding(
+                "low",
+                "%d sites not measured in the time box: %s" % (len(unreached), _site_list(unreached)),
+                key="mutation sites not measured"))
+        elif leg["status"] == "partial":
             findings.append(_finding(
                 "high",
                 "Partial mutation run under critical rigor: %d site(s) not reached%s. Narrow the test "

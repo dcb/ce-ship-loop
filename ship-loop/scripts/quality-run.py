@@ -696,9 +696,10 @@ def parse_results(lines: list, only=None):
     return killed, survived, uncovered, seen
 
 
-def unreached_sites(mutator: str, repo: Path, env: dict, files: list, seen: set, lines=None) -> list:
+def unreached_sites(mutator, repo: Path, env: dict, files: list, seen: set, lines=None) -> list:
+    """mutator: the tool's path, or the command prefix that starts it (the capped wrapper)."""
     proc = subprocess.run(
-        [mutator, "--root", str(repo), "--scan"] + files, cwd=str(repo), env=env,
+        (mutator if isinstance(mutator, list) else [mutator]) + ["--root", str(repo), "--scan"] + files, cwd=str(repo), env=env,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, errors="replace",
         stdin=subprocess.DEVNULL, timeout=120,
     )
@@ -1250,7 +1251,7 @@ def split_report(report: dict, files: list):
                 "uncovered": [s for s in report["uncovered"] if s["file"] == f]} for f in files}
 
 
-def mutation_keys(pg, repo: Path, conf: dict, args, tools: Path, targets: list, groups: dict, changed: dict, env: dict, cache) -> dict:
+def mutation_keys(pg, repo: Path, conf: dict, args, tools: Path, targets: list, groups: dict, changed: dict, env: dict, cache, policy: str = "") -> dict:
     """file -> key, for every file the mutation leg would measure."""
     ids, adapters = content_ids(repo), adapter_fingerprints()
     list_command = project_setting(args.related_tests_command, pg, repo, "RELATED_TESTS_COMMAND")
@@ -1258,7 +1259,8 @@ def mutation_keys(pg, repo: Path, conf: dict, args, tools: Path, targets: list, 
     keys, version = {}, tool_version(tools, "mutator")
     for path in targets:
         keys[path] = result_key("mutation", path, ids, tests[path], lines=changed[path], tool=version,
-                                settings=file_settings(repo, conf, args.test_command, args.coverage_command, path, adapters))
+                                settings=file_settings(repo, conf, args.test_command, args.coverage_command, path, adapters),
+                                **({"policy": policy} if policy else {}))
     for adapter, files in groups.items():
         live = [f for f in files if changed[f]]
         named = adapter_tests(adapter, repo, live, ids, cache.notes) if live else {}
@@ -1267,6 +1269,167 @@ def mutation_keys(pg, repo: Path, conf: dict, args, tools: Path, targets: list, 
             keys[path] = result_key("mutation", path, ids, named[path], lines=changed[path], tool=version,
                                     settings=file_settings(repo, conf, args.test_command, args.coverage_command, path, adapters))
     return keys
+
+
+# Arid lines: mutants there change output nobody asserts on (a log line, an error message), so they survive for
+# no reason and cost a test run each. Per language: (kind, regex on the source line or, for "func", on the
+# function's header line, why). A project adds line patterns with MUTATION_ARID_PATTERNS (regexes separated by
+# ";;"). shortcut: the match is per line, so the continuation lines of a multi-line log call are not caught;
+# upgrade to a syntax-tree rule if that shows up in a unit's survivors.
+ARID_TABLE = {
+    "go": [
+        ("line", r"^\s*(?:[\w.]+\.)?(?:slog|log|logger|Logger)\.\w+\(", "log call: output only"),
+        ("line", r"^\s*(?:return\s+(?:[^,()]+,\s*)*|\w+\s*:?=\s*)?(?:fmt\.Errorf|errors\.New|apierr\.\w+)\(", "builds an error message"),
+        ("line", r"^\s*(?:[\w.]+\.)?(?:prometheus|\w*(?:[Mm]etrics?|[Cc]ounter|[Gg]auge|[Hh]istogram)\w*)\.\w+",
+         "updates a metric"),
+        ("line", r"^\s*defer\s+[\w.]+\.Close\(\)\s*$", "deferred Close: its error is not asserted"),
+        ("func", r"^func\s+\([^)]*\)\s*(?:String|GoString|LogValue|Error)\(", "formatting method"),
+    ],
+    "python": [
+        ("line", r"^\s*(?:self\.)?(?:logging|logger|log|_log|LOG)\.\w+\(", "log call: output only"),
+        ("line", r"^\s*raise\s+\w+\(\s*f?[\"']", "builds an error message"),
+        ("line", r"^\s*[\w.]*(?:metric|counter|gauge|histogram)\w*\.(?:inc|dec|set|observe|labels)\b", "updates a metric"),
+    ],
+    "js": [
+        ("line", r"^\s*(?:console|logger|log)\.\w+\(", "log call: output only"),
+        ("line", r"^\s*throw\s+new\s+\w*Error\(\s*[`\"']", "builds an error message"),
+        ("line", r"^\s*[\w.]*(?:[Mm]etric|[Cc]ounter|[Gg]auge|[Hh]istogram)\w*\.(?:inc|dec|set|observe|labels)\(",
+         "updates a metric"),
+    ],
+    "java": [
+        ("line", r"^\s*(?:LOG|LOGGER|log|logger)\.\w+\(", "log call: output only"),
+        ("line", r"^\s*throw\s+new\s+\w+\(\s*\"", "builds an error message"),
+    ],
+    "rust": [
+        ("line", r"^\s*(?:log::|tracing::)?(?:trace|debug|info|warn|error|println|eprintln)!\(", "log call: output only"),
+    ],
+}
+MAX_PER_LINE_KEY, ARID_PATTERNS_KEY, PERTEST_MAP_KEY = "MUTATION_MAX_PER_LINE", "MUTATION_ARID_PATTERNS", "MUTATION_PERTEST_MAP"
+NARROW_TESTS = 2  # a site reached by at most this many tests runs in the first tier of a time-boxed run
+
+
+def arid_language(path: str):
+    return suffix_language(path) or ("java" if path.endswith(".java") else None)
+
+
+def arid_rows(path: str, conf: dict) -> list:
+    rows = [(kind, re.compile(rx), why) for kind, rx, why in ARID_TABLE.get(arid_language(path), [])]
+    for rx in filter(None, (p.strip() for p in conf_setting(conf, ARID_PATTERNS_KEY).split(";;"))):
+        try:
+            rows.append(("line", re.compile(rx), "%s: %s" % (ARID_PATTERNS_KEY, rx)))
+        except re.error as exc:
+            raise Stop("ERROR", "%s in .plan-guard.conf: %r is not a regex (%s)" % (ARID_PATTERNS_KEY, rx, exc))
+    return rows
+
+
+def go_functions(text: str) -> list:
+    """[(start, end, header)] of the top-level functions of gofmt'd Go source: `func` at column 0 up to the `}` at column 0."""
+    lines, out, start = text.split("\n"), [], None
+    for number, line in enumerate(lines, 1):
+        if start is None and line.startswith("func "):
+            if line.rstrip().endswith("}") and not line.rstrip().endswith("{"):
+                out.append((number, number, line.strip()))
+            else:
+                start = number
+        elif start is not None and line.startswith("}"):
+            out.append((start, number, lines[start - 1].strip()))
+            start = None
+    return out
+
+
+def arid_lines(path: str, text: str, wanted: set, rows: list) -> dict:
+    """{line: reason} for the wanted lines no mutant is worth running on."""
+    lines, found = text.split("\n"), {}
+    for kind, rx, why in rows:
+        if kind == "func" and path.endswith(".go"):
+            for start, end, header in go_functions(text):
+                if rx.search(header):
+                    found.update({n: why for n in wanted if start <= n <= end})
+        elif kind == "line":
+            found.update({n: why for n in wanted if n <= len(lines) and rx.search(lines[n - 1])})
+    return found
+
+
+def max_per_line(conf: dict):
+    value = conf_setting(conf, MAX_PER_LINE_KEY).strip()
+    if not value:
+        return None
+    if not value.isdigit() or int(value) < 1:
+        raise Stop("ERROR", "%s=%s in .plan-guard.conf: give a whole number of at least 1" % (MAX_PER_LINE_KEY, value))
+    return int(value)
+
+
+def policy_digest(conf: dict, cap) -> str:
+    """What decides which sites a run measures: a change must not reuse results measured under another policy."""
+    table = json.dumps(ARID_TABLE, sort_keys=True) + conf_setting(conf, ARID_PATTERNS_KEY)
+    return hashlib.sha256((table + "|%s" % cap).encode("utf-8")).hexdigest()
+
+
+def read_pertest_map(repo: Path, conf: dict, path: str, notes: list):
+    """The per-test coverage map of one file (MUTATION_PERTEST_MAP, {file} replaced), or None: it is never required."""
+    template = conf_setting(conf, PERTEST_MAP_KEY).strip()
+    if not template:
+        return None
+    where = Path(template.replace("{file_sha256}", hashlib.sha256(path.encode("utf-8")).hexdigest()).replace("{file}", path))
+    where = where if where.is_absolute() else repo / where
+    try:
+        doc = json.loads(where.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        notes.append("per-test map %s could not be read (%s): the per-file rule applies" % (where, exc))
+        return None
+    tests = doc.get("tests") if isinstance(doc, dict) else None
+    if not isinstance(tests, dict) or not all(isinstance(t, dict) and isinstance(t.get("lines"), list) for t in tests.values()):
+        notes.append("per-test map %s has no usable \"tests\": the per-file rule applies" % where)
+        return None
+    return tests
+
+
+def covering_tests(tmap: dict, start: int, end: int) -> list:
+    """[[test, source hash]] of the tests whose covered lines meet start..end."""
+    return sorted([name, t.get("src_sha256")] for name, t in tmap.items() if any(start <= n <= end for n in t["lines"]))
+
+
+def tiered_lines(lines: list, tmap) -> list:
+    """[(tier, lines)]: sites few tests reach first (a mutant there is the likeliest to survive and the cheapest to
+    judge), then the rest. Without a map one tier."""
+    if not tmap or not lines:
+        return [(0, lines)] if lines else []
+    count = lambda n: sum(1 for t in tmap.values() if n in t["lines"])
+    narrow = [n for n in lines if count(n) <= NARROW_TESTS]
+    rest = [n for n in lines if count(n) > NARROW_TESTS]
+    return ([(0, narrow)] if narrow else []) + ([(1, rest)] if rest else [])
+
+
+def function_key(path: str, header: str, text: str, tests: list, lines: list, **parts) -> str:
+    material = dict(parts, format=CACHE_FORMAT, leg="mutation-function", file=path, header=header, text=text, tests=tests, lines=lines)
+    return hashlib.sha256(json.dumps(material, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def killed_by_line(lines: list, only: str) -> dict:
+    out = {}
+    for line in lines:
+        hit = RESULT_RE.match(line)
+        if hit and hit.group(1) == "KILLED" and hit.group(2) == only:
+            out[int(hit.group(3))] = out.get(int(hit.group(3)), 0) + 1
+    return out
+
+
+def scan_counts(mutator: str, repo: Path, env: dict, path: str, lines: list) -> dict:
+    """{line: how many sites the tool finds there}; empty when the scan fails."""
+    try:
+        proc = subprocess.run([mutator, "--root", str(repo), "--scan", "--lines", ",".join(str(n) for n in lines), path],
+                              cwd=str(repo), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              universal_newlines=True, errors="replace", stdin=subprocess.DEVNULL, timeout=120)
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    out = {}
+    for row in proc.stdout.splitlines():
+        hit = SCAN_RE.match(row)
+        if hit and hit.group(1) == path:
+            out[int(hit.group(2))] = out.get(int(hit.group(2)), 0) + 1
+    return out
 
 
 ADAPTER_COUNT_NAMES = ("mutants_excluded", "mutants_skipped", "mutants_unfinished")
@@ -1383,7 +1546,35 @@ def mutation(args) -> int:
     test_plan = leg_plan(repo, conf, "mutation", args.test_command, targets)
     cover_plan = leg_plan(repo, conf, "coverage", args.coverage_command, targets)
     cache = open_cache(pg, repo, args, "mutation")
-    keys = mutation_keys(pg, repo, conf, args, tools, targets, groups, changed, env, cache) if cache.folder else {}
+    cap = max_per_line(conf)
+    policy = policy_digest(conf, cap)
+    keys = mutation_keys(pg, repo, conf, args, tools, targets, groups, changed, env, cache, policy) if cache.folder else {}
+    # per file: the lines no mutant is worth running on, the lines left to measure, and (Go, with a per-test map) the
+    # per-function cache: a function's result is reused while its text and the tests covering it are unchanged
+    arid, todo, tmaps, fplan = {}, {}, {}, {}
+    version = tool_version(tools, "mutator")
+    for path in targets:
+        text = (repo / path).read_text(encoding="utf-8", errors="replace")
+        arid[path] = arid_lines(path, text, set(changed[path]), arid_rows(path, conf))
+        todo[path] = [n for n in changed[path] if n not in arid[path]]
+        tmaps[path] = read_pertest_map(repo, conf, path, cache.notes)
+        if not (cache.folder and tmaps[path] and suffix_language(path) == "go"):
+            continue
+        keys.pop(path, None)  # the per-function rule replaces the per-file one for this file
+        source_lines, entries = text.split("\n"), []
+        settings = file_settings(repo, conf, args.test_command, args.coverage_command, path, adapter_fingerprints())
+        for start, end, header in go_functions(text):
+            wanted = [n for n in todo[path] if start <= n <= end]
+            if not wanted:
+                continue
+            covering = covering_tests(tmaps[path], start, end)
+            key = function_key(path, header, "\n".join(source_lines[start - 1:end]), covering,
+                               wanted, tool=version, settings=settings, policy=policy)
+            hit = cache.get(key) if covering else None  # no mapped test reaches it: only tests of unknown coverage do, and those always run
+            hit = hit if isinstance(hit, dict) and isinstance(hit.get("killed"), int) and not hit.get("survived") else None
+            entries.append({"name": header, "lines": wanted, "key": key, "covered": bool(covering), "reused": hit is not None, "killed": hit["killed"] if hit else 0})
+        fplan[path] = entries
+        todo[path] = [n for n in todo[path] if not any(e["reused"] and n in e["lines"] for e in entries)]
     # what the cache already holds: (files, their result), per file, or per adapter run (a bundle)
     reused = [([path], cache.get(key)) for path, key in keys.items()]
     reused = [(files, result) for files, result in reused if result is not None]
@@ -1393,18 +1584,33 @@ def mutation(args) -> int:
         if found is not None:
             reused.append((rest, found))
     done = {f for files, _r in reused for f in files}
+    done |= {f for f in targets if not todo[f]}  # nothing left to run: every changed line is arid or in a reused function
     fresh = []  # (files, complete result) measured by this run
 
     budget = args.budget_seconds if args.budget_seconds else pg.mutation_budget(repo)[0]
     plan = width_plan(pg, repo, args)
     workers = plan["workers"]
     env = inner_env(env, workers)
+    # the pinned tool, or the wrapper that keeps at most `cap` mutants per line (its CLI selects whole lines only)
+    prefix = [str(tools / "venv" / "bin" / "python"), str(HERE / "mutator_capped.py")] if cap else [str(mutator)]
+    run_env = dict(env, QUALITY_RUN_MAX_PER_LINE=str(cap)) if cap else env
+    line_sets.update({f: set(todo[f]) for f in targets})
     skip_dirs = registry.get("skip_dirs", [])
     before_artifacts = artifact_paths(repo, skip_dirs)
     before_snapshot = tracked_snapshot(repo)
     save_copies(state, repo, everything)
     killed, survived, uncovered, unreached = 0, [], [], []
     adapter_totals = {}
+    skipped_arid = skipped_cap = 0
+    reused_files = {f for files, _r in reused for f in files}
+    for path in targets:
+        if path in reused_files or not (arid[path] or cap):
+            continue
+        counts = scan_counts(str(mutator), repo, env, path, changed[path])
+        skipped_arid += sum(counts.get(n, 0) for n in arid[path])
+        skipped_cap += sum(max(0, counts.get(n, 0) - cap) for n in todo[path]) if cap else 0
+    for entries in fplan.values():
+        killed += sum(e["killed"] for e in entries if e["reused"])
     for _files, result in reused:
         killed += result["killed"]
         survived += result["survived"]
@@ -1413,9 +1619,13 @@ def mutation(args) -> int:
     bad_run, exhausted = None, False
     started = time.time()
     measured = [f for f in targets if f not in done]
+    # most valuable first: the sites the fewest tests reach (a stable sort keeps the unit's file order inside a tier)
+    items = sorted(({"path": f, "lines": lines, "tier": tier} for f in measured for tier, lines in tiered_lines(todo[f], tmaps[f])),
+                   key=lambda item: item["tier"])
+    acc = {f: {"pending": sum(1 for i in items if i["path"] == f), "killed": 0, "survived": [], "uncovered": [], "by_line": {}} for f in measured}
     try:
         reuse = set()
-        targets_to_run = measured
+        items_to_run = items
         # one coverage run per group of files that share a command (all targets, when the flag or the conf
         # gives the command); each per-file mutator call then reads that coverage from disk
         for group in cover_plan["groups"] if measured else []:
@@ -1425,28 +1635,29 @@ def mutation(args) -> int:
             lines, code, _elapsed = run_tool(["sh", "-c", bind_file(group["template"], group_files)], repo, env, budget)
             if code is None:
                 exhausted = True
-                unreached += unreached_sites(str(mutator), repo, env, measured, set(), line_sets)
-                targets_to_run = []
+                unreached += unreached_sites(prefix, repo, run_env, measured, set(), line_sets)
+                items_to_run = []
                 break
             if code != 0:
                 bad_run = (code, lines, "the coverage command exited %d" % code)
-                targets_to_run = []
+                items_to_run = []
                 break
             reuse.update(group_files)
-        for index, path in enumerate(targets_to_run):
+        for index, item in enumerate(items_to_run):
+            path = item["path"]
             remaining = budget - (time.time() - started)
             if remaining <= 0:
                 exhausted = True
-                for rest in measured[index:]:
-                    unreached += unreached_sites(str(mutator), repo, env, [rest], set(), line_sets)
+                for rest in items_to_run[index:]:
+                    unreached += unreached_sites(prefix, repo, run_env, [rest["path"]], set(), {rest["path"]: set(rest["lines"])})
                 break
-            command = [str(mutator), "--root", str(repo), "--mutate-all", "--max-workers", str(workers)] + timeout_factor_args(repo)
+            command = prefix + ["--root", str(repo), "--mutate-all", "--max-workers", str(workers)] + timeout_factor_args(repo)
             if template_for(test_plan, path):
                 command += ["--test-command", bind_file(template_for(test_plan, path), [path])]
             if path in reuse:
                 command += ["--reuse-coverage"]
-            command += ["--lines", ",".join(str(n) for n in changed[path]), path]
-            run_lines, code, _elapsed = run_tool(command, repo, env, remaining)
+            command += ["--lines", ",".join(str(n) for n in item["lines"]), path]
+            run_lines, code, _elapsed = run_tool(command, repo, run_env, remaining)
             k, sv, un, seen = parse_results(run_lines, only=path)
             killed += k
             survived += sv
@@ -1456,10 +1667,18 @@ def mutation(args) -> int:
                 break
             if code is None:
                 exhausted = True
-                for rest in measured[index:]:
-                    unreached += unreached_sites(str(mutator), repo, env, [rest], seen if rest == path else set(), line_sets)
+                for rest in items_to_run[index:]:
+                    unreached += unreached_sites(prefix, repo, run_env, [rest["path"]], seen if rest is item else set(), {rest["path"]: set(rest["lines"])})
                 break
-            fresh.append(([path], {"killed": k, "survived": sv, "uncovered": un}))
+            a = acc[path]
+            a["pending"] -= 1
+            a["killed"] += k
+            a["survived"] += sv
+            a["uncovered"] += un
+            for n, count in killed_by_line(run_lines, path).items():
+                a["by_line"][n] = a["by_line"].get(n, 0) + count
+            if a["pending"] == 0 and path not in fplan:
+                fresh.append(([path], {"killed": a["killed"], "survived": a["survived"], "uncovered": a["uncovered"]}))
         for adapter, group in groups.items():
             files = [f for f in group if changed[f] and f not in done]
             remaining = budget - (time.time() - started)
@@ -1507,6 +1726,17 @@ def mutation(args) -> int:
         cache.put(keys[files[0]] if len(files) == 1 else bundle_key(keys, files), files, result)
     for path, key in keys.items():
         cache.files[path] = {"cached": path in done, "key": key}
+    for path, entries in fplan.items():
+        a = acc.get(path)
+        for e in entries:
+            if not e["reused"] and e["covered"] and a and a["pending"] == 0 and cache.folder:
+                bad = [x for x in a["survived"] + a["uncovered"] if x["line"] in e["lines"]]
+                if not bad:  # a survivor is never reused: it is measured again every run
+                    cache.put(e["key"], [path], {"killed": sum(a["by_line"].get(n, 0) for n in e["lines"])})
+        cache.files[path] = {"cached": all(e["reused"] for e in entries),
+                             "key": hashlib.sha256("".join(e["key"] for e in entries).encode("utf-8")).hexdigest(),
+                             "functions": {"reused": [e["name"] for e in entries if e["reused"]],
+                                           "measured": [e["name"] for e in entries if not e["reused"]]}}
     overrun = round(max(0.0, elapsed - budget), 1) if exhausted else 0
     extra = {"files": everything, "max_workers": workers, "changed_lines": changed,
              "allowed_cores": plan["allowed_cores"], "width_source": plan["width_source"],
@@ -1520,13 +1750,16 @@ def mutation(args) -> int:
         extra["excluded"] = unsupported
     if unchanged:
         extra["unchanged"] = unchanged
-    diagnostics = {"uncovered": uncovered, "unreached": unreached, "overrun_seconds": overrun, **adapter_totals}
+    skips = {"skipped_arid": skipped_arid, "skipped_per_line_cap": skipped_cap} if (skipped_arid or skipped_cap or cap) else {}
+    if any(arid.values()):
+        extra["arid_lines"] = {f: {str(n): why for n, why in sorted(lines.items())} for f, lines in arid.items() if lines}
+    diagnostics = {"uncovered": uncovered, "unreached": unreached, "overrun_seconds": overrun, **adapter_totals, **skips}
     # a budget spent before any site is measured is a partial run, never a skip: a skip would read as nothing to test
     if killed + len(survived) == 0 and uncovered and not exhausted:
         return finish("skipped", "no coverage data: every mutation site is uncovered", diagnostics=diagnostics, **extra)
     if killed + len(survived) + len(uncovered) == 0 and not exhausted:
         return finish("skipped", "no mutation sites were reached", diagnostics=diagnostics, **extra)
-    data = {"killed": killed, "survived": survived, "uncovered": uncovered, "unreached": unreached, "overrun_seconds": overrun, **adapter_totals}
+    data = {"killed": killed, "survived": survived, "uncovered": uncovered, "unreached": unreached, "overrun_seconds": overrun, **adapter_totals, **skips}
     if exhausted:
         return finish("partial", "budget of %ds exceeded; %d site(s) not reached" % (budget, len(unreached)), data, **extra)
     return finish("ran", None, data, **extra)
