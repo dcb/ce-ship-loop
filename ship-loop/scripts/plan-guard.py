@@ -1552,7 +1552,7 @@ def snapshot_content_baseline(man, state, unit: str) -> None:
     empty mapping: no paths means nothing was recorded, which is the same
     epistemic state as a missing baseline and must not read as a pass.
     """
-    repo = Path(man["repo"])
+    repo = unit_repo(man, unit)
     declared = sorted(
         set(state.get("files_declared") or man.get("units", {}).get(unit, {}).get("files", []))
     )
@@ -1590,6 +1590,13 @@ def run_pointer_repos(man) -> list:
             seen.add(str(path))
             unique.append(path)
     return unique
+
+
+def unit_repo(man, unit: str) -> Path:
+    """The checkout a unit's files live in: its registered worktree if it is on
+    disk, else the run's main checkout. Run-level things stay on man["repo"]."""
+    wt = ((man.get("unit_state") or {}).get(unit) or {}).get("worktree")
+    return Path(wt) if wt and Path(wt).is_dir() else Path(man["repo"])
 
 
 def unit_for_worktree(man, checkout: Path):
@@ -1670,8 +1677,7 @@ def certified_blobs_hold(man, unit: str, sha: str) -> bool:
     certified = state.get("certified_blobs")
     if certified is None:
         return False
-    repo = Path(state["worktree"]) if state.get("worktree") and Path(state["worktree"]).is_dir() else Path(man["repo"])
-    return blob_set_at(repo, sha, unit_declared(man, unit)) == certified
+    return blob_set_at(unit_repo(man, unit), sha, unit_declared(man, unit)) == certified
 
 
 def worktree_dirt(worktree: Path) -> list:
@@ -2856,6 +2862,36 @@ def cmd_checkpoint(args):
     return "CHECKPOINT", {"area": args.area, "units": areas[args.area], "report_sha": sha, "approval": approval}
 
 
+def register_worktree(man, unit: str, raw: str) -> str:
+    """Validate --worktree for a unit and return its resolved path, or refuse."""
+    main = Path(man["repo"]).resolve()
+    path = Path(raw).resolve()
+
+    def refuse(why):
+        raise Operational(
+            "REFUSED",
+            "--worktree %s: %s. Create one with: git -C %s worktree add -b <branch> <path> "
+            "<run branch>, then re-run packet with --worktree <path>" % (raw, why, main),
+            {"unit": unit, "worktree": str(path)},
+        )
+
+    held = unit_state(man, unit).get("worktree")
+    if held and held != str(path):
+        refuse("%s already has the worktree %s registered" % (unit, held))
+    if not path.is_dir() or git_common_dir(path) is None:
+        refuse("not a git worktree on disk")
+    if path == main:
+        refuse("that is the run's main checkout")
+    if git_common_dir(path) != git_common_dir(main):
+        refuse("not a worktree of this run's repository")
+    if _git_discovered(path, "rev-parse", "--show-toplevel").strip() != str(path):
+        refuse("not the top of a worktree")
+    branch = _git_discovered(path, "symbolic-ref", "--short", "-q", "HEAD").strip()
+    if not branch or branch == _git_discovered(main, "symbolic-ref", "--short", "-q", "HEAD").strip():
+        refuse("it must be on a branch other than the main checkout's")
+    return str(path)
+
+
 def cmd_packet(args):
     man = load_manifest(args.run_id)
     reap_stale_runs(Path(man["repo"]), exempt_run_id=args.run_id)
@@ -2878,6 +2914,7 @@ def cmd_packet(args):
 
     unit = parsed["units"][args.unit]
     prior = man.get("unit_state", {}).get(args.unit, {})
+    worktree = register_worktree(man, args.unit, args.worktree) if args.worktree else None
 
     # Before the dependency gate: an escalated unit is a harder stop than an
     # out-of-order one, and both answers would otherwise depend on which the
@@ -2955,7 +2992,21 @@ def cmd_packet(args):
 
     attempt = args.attempt
     state = unit_state(man, args.unit)
-    open_units = units_in_flight(man, except_unit=args.unit)
+    everyone = units_in_flight(man, except_unit=args.unit)
+    # A unit in its own worktree shares no checkout with anyone: it neither
+    # waits for the others nor makes them wait. Only the width still counts it.
+    own_wt = state.get("worktree") or worktree
+    open_units = [] if own_wt else [u for u in everyone if not unit_state(man, u).get("worktree")]
+    if everyone != open_units:
+        width, width_source = max_parallel_units(Path(man["repo"]))
+        if len(everyone) + 1 > width:
+            raise Operational(
+                "REFUSED",
+                "%d unit(s) are in flight (%s) and the width is %d (%s=%d from %s); wait for "
+                "one to finish, or raise the width in %s"
+                % (len(everyone), ", ".join(everyone), width, PARALLEL_KEY, width, width_source, CONFIG_REL),
+                {"unit": args.unit, "in_flight": everyone, "width": width},
+            )
     if open_units and not args.wave:
         raise Operational(
             "IN_FLIGHT",
@@ -3008,12 +3059,15 @@ def cmd_packet(args):
             "title": unit["title"],
         }
     )
+    if worktree:
+        state["worktree"] = worktree
+        touch_active_run(Path(worktree), args.run_id, create=True)
     if unit_stage(state) == "pending":
         transition(man, args.unit, "building", "packet attempt %d" % attempt)
     # The declared files are claimed, but never refused: the plan may sequence
     # two units over one file. One already held by another open unit is
     # reported, and this unit's claim waits behind that one.
-    repo = Path(man["repo"])
+    repo = unit_repo(man, args.unit)
     open_units = open_claim_units(man)
     claims = active_claims(man)
     shared = []
@@ -3270,7 +3324,7 @@ def cmd_result(args):
             "'blocked' with what could not be verified rather than fabricating evidence",
         )
 
-    repo = Path(man["repo"])
+    repo = unit_repo(man, args.unit)
     reported = []
     for raw in doc["changed_files"]:
         path = claim_path(raw, repo)
@@ -3294,7 +3348,7 @@ def cmd_result(args):
     requested = list(expansion.get("requested_paths", []))
     auto_allowed, remaining = {}, requested
     if expanding and requested:
-        repo = Path(man["repo"])
+        repo = unit_repo(man, args.unit)
         declared = state.get("files_declared") or man.get("units", {}).get(args.unit, {}).get(
             "files", []
         )
@@ -4043,15 +4097,16 @@ def cmd_findings(args):
     # it neither blocks this unit nor sets a loop signal. U8 once escalated at round 1
     # on the driver's own CI defect marked "neighbor".
     scope = unit_declared(man, args.unit) + own_claimed(man, args.unit)
+    frepo = unit_repo(man, args.unit)
     outside = [
         item for item in doc["findings"]
-        if finding_path(item, man["repo"]) and not _covered_by_declared(finding_path(item, man["repo"]), scope)
+        if finding_path(item, frepo) and not _covered_by_declared(finding_path(item, frepo), scope)
     ]
     for item in outside:
         append_log(
             args.run_id, "note",
             "finding outside %s's files, a driver repair item: %s (%s)"
-            % (args.unit, item["title"], finding_path(item, man["repo"])),
+            % (args.unit, item["title"], finding_path(item, frepo)),
             unit=args.unit,
             because="severity %s; not counted in the unit's round" % item.get("severity"),
         )
@@ -4376,7 +4431,7 @@ def cmd_claim(args):
     """Claim files for an open unit, or release one of its claims with a reason."""
     man = load_manifest(args.run_id)
     require_briefed(man, args.unit, "claiming files for it")
-    repo = Path(man["repo"])
+    repo = unit_repo(man, args.unit)
     paths = []
     for raw in args.file:
         path = claim_path(raw, repo)
@@ -4651,6 +4706,7 @@ def status_order(man) -> dict:
                 "state": unit_work_state(state, False),
                 "waits_on": waits,
                 "since": epoch_iso(last) if last else None,
+                "worktree": state.get("worktree"),
                 "reviews": counts["review"],
                 "verifies": counts["verify"],
                 "repairs": counts["repair"],
@@ -4966,8 +5022,7 @@ def unit_content_fingerprint(man, unit: str) -> str:
     and not ignored); a path that is not there reads as absent.
     """
     state = (man.get("unit_state") or {}).get(unit) or {}
-    worktree = state.get("worktree")
-    root = Path(worktree) if state.get("assignment_id") and worktree and Path(worktree).is_dir() else Path(man["repo"])
+    root = unit_repo(man, unit)
     declared = sorted(set(unit_declared(man, unit)))
     assert_declared_paths_safe(unit, declared)
     entries = {}
@@ -7798,12 +7853,32 @@ def check_candidate_commit(
     return 0
 
 
+def check_staged_baseline(man, run_id: str, unit: str, repo: Path) -> int:
+    """A driven unit in its own worktree (no assignment): each declared file the
+    verdict saw must be staged with the same mode and content, here or, after a
+    cherry-pick, in the main checkout. Declared directories are left to audit."""
+    baseline = (man.get("unit_state") or {}).get(unit, {}).get("content_baseline") or {}
+    for path, seen in sorted(baseline.items()):
+        if seen is None:
+            continue
+        staged = staged_blob_set(repo, [path]).get(path)
+        if staged != seen:
+            sys.stderr.write(
+                "plan-guard: %s differs from what the verdict of %s saw (staged %s, reviewed "
+                "%s); the token covers the reviewed content only. Re-review, then: "
+                "plan-guard.py verdict --run-id %s --unit %s --file <json>\n"
+                % (path, unit, staged or "absent", seen, run_id, unit)
+            )
+            return 1
+    return 0
+
+
 def check_staged_blobs(man, run_id: str, unit: str, repo: Path) -> int:
     """For an assigned unit, the staged declared files must be the certified
     blob set; refuse on the first difference, naming the file (KTD20)."""
     state = (man.get("unit_state") or {}).get(unit) or {}
     if not state.get("assignment_id"):
-        return 0
+        return check_staged_baseline(man, run_id, unit, repo) if state.get("worktree") else 0
     if not unit_declared(man, unit):
         sys.stderr.write(
             "plan-guard: %s declares no files, so its token certifies nothing; declare its "
@@ -7896,6 +7971,7 @@ def build_parser():
     p.add_argument("--unit", required=True)
     p.add_argument("--attempt", type=int, default=1)
     p.add_argument("--wave", action="store_true")
+    p.add_argument("--worktree", help="a linked worktree of the run's repository, on its own branch, that holds this unit")
     p.set_defaults(func=cmd_packet)
 
     findings_help = (
