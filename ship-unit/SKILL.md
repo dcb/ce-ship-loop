@@ -280,6 +280,9 @@ run's brief template (`ship-loop/references/run-tooling.md` section 7) and holds
   stop on that file and report;
 - **where to work**: its own worktree when units run in parallel; break code to see a test
   red only through the break-to-red helper or in a copy;
+- **self-check before review**: the mutation leg scoped to the files it changed (300 s at
+  every rigor; the final quality leg runs the full box and reuses what the cache measured); kill each survivor with a test or list it as an equivalent in
+  the controller's `file:line` format with why; `breakred` for each new refusal;
 - **before reporting**: the affected tests through the project's impact-aware runner, the
   acceptance command for this unit, and the project's finish tool; their output in the
   return;
@@ -386,6 +389,18 @@ does not re-diagnose. Fix rounds resume the unit's builder (`SendMessage`), exce
 compacted, or a fix in another unit's files; those get a new builder. Record every repair
 with `spawn --role repair` first. The reviewer is never resumed.
 
+**Fix the class, not the instance, and compound the round.** A reviewer samples: the
+finding it names is one instance of a class, and the next round finds its siblings (U12: unused
+columns in round 1, more in round 2; the plan seed wrong in rounds 1, 2 and 3). For every
+blocking finding, the repair brief names its class and the sweep that finds every instance in
+the unit's diff (a grep, a query over the plans, a run of a project check), and the repair
+fixes every instance the sweep finds, listed in the result. After each round, before the next
+review starts, the orchestrator compares the round's classes with the earlier rounds' and the
+earlier units' (`<run dir>/reviews/`): a class seen before gets a guard that fails on its own
+(a test, a lint rule, a shared helper, proven both ways) or a review-checklist line, through
+the driver, and a row in the design note's failure or lifetimes table. A class that returns
+after its guard exists means the guard is wrong: fix the guard.
+
 **Verify in proportion.** Each round: build, the affected tests, and a red-before-green
 check (R8) for every test added or whose target changed. Once, before the verdict: the
 full affected suite, lint and types against the run's base, and the acceptance check.
@@ -454,10 +469,18 @@ After the last review round has no blocking finding, and before the verdict.
       its real entry points on realistic data, within the project's budgets. A failure is
       blocking at every rigor but `trivial`; a project without the command gets a blocking
       finding unless it states `ACCEPTANCE_GAP_REASON` in `.plan-guard.conf`.
-   2. **Mutation** (`cpu run --width <W> --heavy -- $Q mutation $C --rigor <level>`): under
+   2. **Mutation** (`cpu run --width <W> --heavy -- $Q mutation $C --rigor <level>`), **deferred**
+      (`QUALITY_DEFERRED_LEGS`, default `mutation`): it does not hold the verdict or the commit; run
+      it after the commit, off the critical path, and land its killing tests as follow-up commits.
+      What it still owes holds the area checkpoint and shows in `audit`. Under
       `critical`, every surviving mutant is blocking (kill it with a test or list it under
       `equivalents` with why no test can kill it); under `normal`, the kill rate is reported,
-      not blocking.
+      not blocking. A box that ends partial above `MUTATION_MAX_SECONDS_PER_MUTANT` (default 30
+      worker-seconds) refuses the next box: time one killed and one surviving mutant and make
+      the test command cheaper first; `--accept-cost "<why>"` only with a logged decision. **A box that ends `partial` is never answered by another box.** Its reason gives
+      the seconds per mutant. Above a few seconds, the project's test command is at fault: it runs
+      past the first failure, runs slow tests first, or recompiles everything. Fix that, prove it
+      on one real mutant, then run the box again. U12 lost four boxes in a row this way.
    3. **Dry** (`$Q dry $C`): duplication pairs, never blocking; reuse the helper or record why
       not. **Removal** (pytest only): for `near-duplicate:` findings, as the runner documents.
    4. **CRAP**, last (`$Q crap $C`): a breach blocks under `critical`, is reported otherwise.

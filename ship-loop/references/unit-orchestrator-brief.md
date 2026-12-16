@@ -32,6 +32,31 @@ Review set-up `review-round`; quality `quality-legs`; the commit `ship-commit`; 
 check `standalone-check`; briefs `brief-fill`; recording a result, merging findings files into
 one file, running the tools and the stand-alone check: a `scout` or `builder` helper if no tool fits.
 
+## Target every check: proportion, not repetition (owner, 2026-12-15)
+You are expected to judge what each check can still tell you. Before any step that takes more than
+a few minutes, ask "what could this find that I do not already know?"; if nothing, skip it and log
+why. Quality is held by aiming checks at what changed, never by re-running everything.
+- **The builder checks itself before review.** Its brief says: before reporting, run the mutation leg
+  scoped to the files it changed, 300 s at every rigor (the final quality leg runs the full box and reuses
+  each file the cache already measured), kill each survivor with a
+  test or list it as an equivalent with the reason, and show every new refusal red with `breakred`.
+  Review is for design and behaviour, not for test gaps a tool finds unaided.
+- **Round 1 lenses follow the diff**: correctness always; adversarial for critical; data access only
+  if a statement or store access changed; security only if authentication, a trust boundary, secrets
+  or external input changed; human factors only if a person sees it. Name the reason for each lens.
+- **Rounds 2 and later**: one lens per finding class, scoped to the fix diff (the class that found it:
+  logic to correctness, an attack to adversarial, a statement to data access). Never all lenses again.
+- **Reruns cover only what the change can affect.** After a test-only change: mutation on the source
+  files those tests cover, nothing else; reuse acceptance, dry and CRAP (mark them reused, from which
+  sha). After a production change: the legs on the changed files, and the acceptance of the units
+  whose paths include them. The mutation cache reuses unchanged files: never pass `--no-cache` unasked.
+- **Equivalents in the controller's site format** (`file:line`, as the mutation leg prints it), so a
+  recorded equivalent is never counted again as a survivor.
+- **A small fix after the last review round** (a comment, a typo) waits for the driver's FIX commit
+  after the unit commits; it never opens another round.
+- **Budget your own time**: log each step's start and end; a step running past twice its expected
+  time is stopped and reported, not waited on.
+
 ## Limits
 - Never exceed the controller's refusals; never write or submit a reviewer's file.
 - Units in flight is the top level's limit; you work on {{UNIT}} only.

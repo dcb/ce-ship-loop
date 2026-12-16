@@ -10,11 +10,34 @@ before the build.
 Every statement or store access the unit adds or changes: what it reads, the key or index
 that leads to exactly those rows, what it writes, what is derived and when (on read over a
 bounded set, or kept on write, and by which writer).
+Name the columns each caller uses: a statement selects those and no others. Say how the
+plan is checked: on realistic data (mostly finished history, then a burst of open rows,
+statistics gathered before the burst), default planner settings, asserting the index, no
+Sort where none is wanted, and the rows removed by filter.
 
 ## 2. States
 For anything with a lifecycle: the table of every state and event, with what happens, what
 is refused, and what the person is told. Include retry and refusal states: what a second
 attempt does, what a refusal leaves behind, how the person recovers.
+
+### 2a. Failure table (required for every write, job and stream; "none" is not an answer)
+One row per operation, one column per event; each cell says what is stored, what is refused,
+what the person is told, and the test that shows it (or the existing test's name):
+
+| operation | same request twice at once | crash after each commit | retry / second call | timeout or last attempt | database, queue or listener down |
+|---|---|---|---|---|---|
+
+Any check that decides a write (a role, a state, "not yet used") reads its row under the
+write's lock, in the write's transaction: name the lock in the cell. A job that can be
+given up (last attempt, timeout, crash, discarded) needs a row saying who notices and how
+the person recovers.
+
+### 2b. Lifetimes table
+Every TTL, timeout, expiry and retention the unit adds or depends on (cookies, sessions,
+codes, ceremonies, jobs, streams, snoozes), its value and source, and which must outlive
+which (for example, the anti-forgery cookie outlives the session; a handoff outlives the
+slowest flow that ends in it). Each ordering is one assertion in a test of the configured
+values.
 
 ## 3. Edges
 The cases the tests must cover (each traces to a row above, R1) and the budgets the

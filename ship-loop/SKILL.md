@@ -294,6 +294,17 @@ What stays yours:
   what it looked at: the data each statement reads, the states handled, what it would
   refuse. The verdict is refused without a read of the current content. You read a diff
   yourself only when a summary or the audit gives a reason.
+- **After each commit, compound the unit** before the next unit's design note is written.
+  Group the unit's blocking findings into defect classes and compare them with the earlier
+  units' (`reviews/` in the run dir). A class seen in an earlier unit is a repeat: the guard
+  was missing. For each repeat, add the cheapest guard that fails on its own (a test, a lint
+  rule, a shared helper or tool, proven both ways) as a driver fix, or else one line in the
+  review checklist. Add the class to every open design note (a failure-table row, a lifetime
+  in the lifetimes table) and to the next builder briefs. Log it with `log --kind decision`.
+  Step 6 still runs the full `ce-compound` at the end. Measure it: the accounting reports,
+  per unit, how many blocking findings fell in a class that already had a guard or a
+  checklist line. That share must fall from unit to unit; if it does not, the guards are
+  wrong, and fixing them comes before the next unit.
 - **After each commit** the committed branch must stand alone: in a clean worktree of
   `HEAD`, build from scratch (a fresh database from the committed migrations, if any) and
   run the acceptance command for the units committed so far. A failure is a defect of the

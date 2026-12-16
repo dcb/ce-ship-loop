@@ -390,17 +390,22 @@ expect RAN 0 -- run_mutation
 [ "$(jget '["restored"]')" = "['src/a.py']" ] || fail "the altered file should be reported restored: $LAST_OUT"
 [ "$(shasum "$R/src/a.py" | cut -d' ' -f1)" = "$BEFORE" ] || fail "the restored bytes should match the pre-run copy"
 
-# a copy left by an interrupted run is restored at the next call
+# a copy left by an interrupted run is never written back at the next call: the file may hold a later edit. The call
+# stops naming the file, keeps the copies aside and leaves the file as it is; once the folder is dealt with, it runs.
 reset_stub
 GITDIR="$(git -C "$R" rev-parse --absolute-git-dir)"
 mkdir -p "$GITDIR/quality-run/U1/copies/src"
 cp "$R/src/a.py" "$GITDIR/quality-run/U1/copies/src/a.py"
 printf '["src/a.py"]' >"$GITDIR/quality-run/U1/index.json"
 BEFORE="$(shasum "$R/src/a.py" | cut -d' ' -f1)"
-printf 'half-mutated\n' >"$R/src/a.py"
+printf 'a later edit\n' >"$R/src/a.py"
+expect ERROR 1 -- run_mutation
+case "$LAST_OUT" in *"an earlier run was interrupted"*"src/a.py"*) ;; *) fail "the stale state should stop the call, naming the file: $LAST_OUT" ;; esac
+[ "$(cat "$R/src/a.py")" = "a later edit" ] || fail "a stale copy must never overwrite the file"
+ls -d "$GITDIR"/quality-run/U1.kept-* >/dev/null 2>&1 || fail "the stale copies should be kept aside"
+cp "$GITDIR"/quality-run/U1.kept-*/copies/src/a.py "$R/src/a.py"; rm -rf "$GITDIR"/quality-run/U1.kept-*
+[ "$(shasum "$R/src/a.py" | cut -d' ' -f1)" = "$BEFORE" ] || fail "the kept copy should hold the pre-run bytes"
 expect RAN 0 -- run_mutation
-[ "$(jget '["restored"]')" = "['src/a.py']" ] || fail "the leftover copy should be restored: $LAST_OUT"
-[ "$(shasum "$R/src/a.py" | cut -d' ' -f1)" = "$BEFORE" ] || fail "the leftover copy's bytes should be back"
 [ ! -e "$GITDIR/quality-run/U1" ] || fail "the state directory should be gone after a run"
 
 # a .metrics/ the runner created is removed; one that was there stays
@@ -1290,7 +1295,8 @@ cmp "$C2/src/core.py" "$WORK/core.before" || fail "a source file the tool wrote 
 STUB_WRITE="$C2/seed.txt" expect ERROR 1 -- run_crap2
 case "$LAST_OUT" in *"tool-modified-source: seed.txt"*) ;; *) fail "a tracked file outside the copied set is still tool-modified-source: $LAST_OUT" ;; esac
 git -C "$C2" checkout -q -- seed.txt
-# a call that died mid-run left its copies behind: the next call restores them first
+# a call that died mid-run left its copies behind: the next call never writes them back (the file may hold a later
+# edit); it stops naming the file, keeps the copies, and leaves the file as it is
 "$PY" - "$C2" <<'STATEEOF'
 import json, os, subprocess, sys
 repo = sys.argv[1]
@@ -1300,8 +1306,14 @@ os.makedirs(os.path.join(state, "copies", "src"))
 open(os.path.join(state, "copies", "src", "core.py"), "w").write("def survivor():\n    return 0\n")
 open(os.path.join(state, "index.json"), "w").write(json.dumps(["src/core.py"]))
 STATEEOF
+BEFORE_CORE="$(cat "$C2/src/core.py")"
+expect ERROR 1 -- run_crap2
+case "$LAST_OUT" in *"an earlier run was interrupted"*"src/core.py"*) ;; *) fail "an interrupted call's state should stop the next call, naming the file: $LAST_OUT" ;; esac
+[ "$(cat "$C2/src/core.py")" = "$BEFORE_CORE" ] || fail "an interrupted call's copies must never overwrite the file: $LAST_OUT"
+GITDIR_C2="$(git -C "$C2" rev-parse --absolute-git-dir)"
+ls -d "$GITDIR_C2"/quality-run/U1.kept-* >/dev/null 2>&1 || fail "an interrupted call's copies should be kept aside"
+rm -rf "$GITDIR_C2"/quality-run/U1.kept-*
 expect RAN 0 -- run_crap2
-[ "$(jget '["restored"]')" = "['src/core.py']" ] && [ "$(cat "$C2/src/core.py")" = "$(printf 'def survivor():\n    return 0')" ] || fail "an interrupted call's copies should be restored on the next call: $LAST_OUT"
 
 # ---- a mutation adapter (a test-only fake) takes files mutator has no language for
 ADAPTERS="$WORK/adapters"; mkdir -p "$ADAPTERS"
@@ -1423,7 +1435,8 @@ cache_is '["measured"]' 2; cache_is '["reused"]' 0; cache_is '["files"]["src/a.p
 [ "$(jget '["data"]["killed"]')" = 2 ] || fail "two kills: $LAST_OUT"
 FIRST_KEY_A="$(jget '["cache"]["files"]["src/a.py"]["key"]')"; FIRST_KEY_C="$(jget '["cache"]["files"]["src/sub/c.py"]["key"]')"
 [ "${#FIRST_KEY_A}" = 64 ] || fail "a key is a sha256: $LAST_OUT"
-FIRST_DATA="$(jget '["data"]')"
+totals() { jget '["data"]' | "$PY" -c "import ast,sys;d=ast.literal_eval(sys.stdin.read());d.pop('timing',None);print(d)"; }  # the box's own timing is not a total
+FIRST_DATA="$(totals)"
 case "$(jget '["cache"]["dir"]')" in "$WORK/runs/cache-run/quality-cache/mutation") ;; *) fail "the cache lives in the run's state folder: $LAST_OUT" ;; esac
 # an identical rerun measures nothing, reports both files as reused, and keeps the totals
 reset_stub
@@ -1431,7 +1444,7 @@ expect RAN 0 -- cache_run
 [ ! -e "$STUB_LOG" ] || fail "an identical rerun must not start mutator: $(cat "$STUB_LOG")"
 cache_is '["reused"]' 2; cache_is '["measured"]' 0; cache_is '["files"]["src/a.py"]["cached"]' True
 [ "$(jget '["cache"]["files"]["src/a.py"]["key"]')" = "$FIRST_KEY_A" ] || fail "an unchanged file keeps its key"
-[ "$(jget '["data"]')" = "$FIRST_DATA" ] || fail "reused results give the same totals: $LAST_OUT"
+[ "$(totals)" = "$FIRST_DATA" ] || fail "reused results give the same totals: $LAST_OUT"
 # a test command that runs a repository script: changing that script (or a script beside it, which it may call)
 # invalidates every result it measured, so a fixed test runner never leaves the broken runner's survivors cached
 mkdir -p "$R/tools"; printf '#!/bin/sh\nexit 0\n' >"$R/tools/run-tests"; printf 'one\n' >"$R/tools/helper"

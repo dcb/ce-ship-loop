@@ -15,6 +15,10 @@ import sys
 import unittest
 
 from test_plan_guard_review import RUN, SCRIPT, UNIT, Harness
+import importlib.util as _ilu
+_spec = _ilu.spec_from_file_location("plan_guard_for_quality", SCRIPT)
+PG = _ilu.module_from_spec(_spec)
+_spec.loader.exec_module(PG)
 
 SHA = "0" * 40
 
@@ -255,7 +259,8 @@ class HardGateTests(QualityHarness):
         self.assertEqual(self.findings([])[0], "FINDINGS_CLEAR")
         word, _, rc, err = self.verdict()
         self.assertEqual((word, rc), ("REFUSED", 1))
-        self.assertIn("no mutation quality round", err)
+        self.assertIn("no dry quality round", err)
+        self.assertNotIn("no mutation quality round", err)  # mutation is deferred: it holds the checkpoint, not the commit
 
     def test_low_only_review_does_not_block_the_hard_gate(self):
         # The review loop records every finding's fingerprint; only blocking ones may gate.
@@ -267,7 +272,21 @@ class HardGateTests(QualityHarness):
         word, body, rc, err = self.verdict()
         self.assertEqual((word, rc), ("VERDICT_CLEAN", 0), err)
 
+    def test_a_blocking_mutation_round_does_not_hold_the_verdict_but_is_owed(self):
+        self.findings([])
+        self.rigor("critical")
+        self.quality([mutation(killed=1, survived=[(4, "a"), (5, "b")]), dry(), crap(("Fine", 2, 2.0)), acceptance()])
+        word, _, rc, err = self.verdict()
+        self.assertEqual((word, rc), ("VERDICT_CLEAN", 0), err)
+        man = json.loads(self.manifest_file().read_text())
+        self.assertEqual(man["unit_state"][UNIT]["deferred_quality"], ["mutation"])
+        self.assertEqual(len(PG.deferred_owed(man, [UNIT])), 1)
+        self.quality([mutation(killed=3), dry(), crap(("Fine", 2, 2.0)), acceptance()])  # the kills land after the commit
+        man = json.loads(self.manifest_file().read_text())
+        self.assertEqual(PG.deferred_owed(man, [UNIT]), [])
+
     def test_blocking_quality_round_blocks_the_verdict(self):
+        self.conf("QUALITY_HARD_GATE=on\nQUALITY_DEFERRED_LEGS=\n")  # nothing deferred: the old gate
         self.findings([])
         self.rigor("critical")
         self.quality([mutation(killed=1, survived=[(4, "a"), (5, "b")]), dry(), crap(("Fine", 2, 2.0)), acceptance()])

@@ -174,6 +174,9 @@ QUALITY_ROUNDS_KEY, DEFAULT_QUALITY_ROUNDS = "MAX_QUALITY_ROUNDS", 3
 CRAP_KEY, DEFAULT_CRAP_THRESHOLD = "CRAP_THRESHOLD", 30
 CRAP_FIX_KEY, DEFAULT_CRAP_FIX_COMPLEXITY = "CRAP_TEST_FIX_MAX_COMPLEXITY", 6
 HARD_GATE_KEY, DEFAULT_HARD_GATE = "QUALITY_HARD_GATE", True
+# Legs that do not hold a unit's commit: they run after it, off the critical path, and their blocking findings hold the
+# area checkpoint instead (owner, 2026-12-16: mutation boxes kept the next units waiting for hours and never change a contract).
+DEFERRED_KEY, DEFAULT_DEFERRED = "QUALITY_DEFERRED_LEGS", "mutation"
 DRY_KEY, DEFAULT_DRY_THRESHOLD = "DRY_THRESHOLD", 0.82
 RIGOR_LEVELS = ("critical", "normal", "trivial")
 # Acceptance leg: a project command that runs the unit's real entry points on
@@ -1600,8 +1603,11 @@ def unit_repo(man, unit: str) -> Path:
 
 
 def unit_for_worktree(man, checkout: Path):
-    """The unit whose registered worktree is this checkout, or None."""
+    """The open unit whose registered worktree is this checkout, or None. An
+    integrated unit no longer holds its worktree: a later unit may reuse the path."""
     for uid, state in (man.get("unit_state") or {}).items():
+        if unit_stage(state) == "integrated":
+            continue
         wt = state.get("worktree")
         if wt and Path(wt).resolve() == checkout.resolve():
             return uid
@@ -2828,6 +2834,14 @@ def cmd_checkpoint(args):
             % (args.area, ", ".join(open_units)),
             {"area": args.area, "uncommitted": open_units},
         )
+    owed = deferred_owed(man, areas[args.area])
+    if owed:
+        raise Operational(
+            "REFUSED",
+            "area %s has deferred quality legs still owed (%s); run them and record the rounds (plan-guard.py quality), "
+            "then record the checkpoint" % (args.area, "; ".join(owed)),
+            {"area": args.area, "deferred_owed": owed},
+        )
     report = Path(args.report)
     if not report.is_file():
         raise Operational("NOT_FOUND", "report file does not exist: %s" % report)
@@ -3858,6 +3872,13 @@ def cmd_submit(args):
             % (args.unit, args.run_id, args.unit),
             {"unit": args.unit},
         )
+    if entry.get("retired"):
+        raise Operational(
+            "REFUSED",
+            "%s spawn %d was retired (%s); its key submits nothing. A new review needs a new spawn"
+            % (args.unit, index, entry["retired"].get("reason")),
+            {"unit": args.unit, "spawn": index},
+        )
     kind = args.kind
     if entry.get("used_%s" % kind):
         raise Operational(
@@ -3921,7 +3942,7 @@ def check_round_submissions(man, unit: str, state, merged) -> None:
     run_id = man["run_id"]
     indexes = round_spawn_indexes(state)
     spawns = state.get("spawns") or []
-    missing = [i for i in indexes if not spawns[i].get("used_findings")]
+    missing = [i for i in indexes if not spawns[i].get("used_findings") and not spawns[i].get("retired")]
     if missing:
         raise Operational(
             "REFUSED",
@@ -3933,6 +3954,8 @@ def check_round_submissions(man, unit: str, state, merged) -> None:
         )
     dropped, downgraded = [], []
     for index in indexes:
+        if spawns[index].get("retired"):
+            continue
         submitted = read_submission(run_id, unit, index, spawns[index], "findings")
         for item in submitted["findings"]:
             same = [
@@ -5272,6 +5295,31 @@ def abandon_flight(man, unit: str):
     return "RELEASED", {"unit": unit, "in_flight": False}
 
 
+def cmd_retire_spawn(args):
+    """Retire a review or verify spawn that never submitted (its agent failed, or its provider refused the task), with
+    a logged reason, so its round can be recorded from the reviewers that did run. The audit's log shows it."""
+    reason = (args.reason or "").strip()
+    if not reason:
+        raise Operational("REFUSED", "retire-spawn needs --reason: why the reviewer never submitted, and what replaced it")
+    man = load_manifest(args.run_id)
+    state = unit_state(man, args.unit)
+    spawns = state.get("spawns") or []
+    if not 0 <= args.spawn < len(spawns) or spawns[args.spawn].get("role") not in ROUND_ROLES:
+        raise Operational("NOT_FOUND", "%s has no review or verify spawn %d" % (args.unit, args.spawn),
+                          {"unit": args.unit, "spawn": args.spawn})
+    entry = spawns[args.spawn]
+    if entry.get("used_findings") or entry.get("used_verdict"):
+        raise Operational("REFUSED", "%s spawn %d has submitted; a reviewer that ran is never retired"
+                          % (args.unit, args.spawn), {"unit": args.unit, "spawn": args.spawn})
+    if entry.get("retired"):
+        return "RETIRED", {"unit": args.unit, "spawn": args.spawn, "already": True}
+    entry["retired"] = {"reason": reason, "at": now_ts()}
+    save_manifest(man)
+    append_log(args.run_id, "decision", "%s review spawn %d retired without a submission" % (args.unit, args.spawn),
+               unit=args.unit, because=reason)
+    return "RETIRED", {"unit": args.unit, "spawn": args.spawn}
+
+
 def cmd_release_flight(args):
     return abandon_flight(load_manifest(args.run_id), args.unit)
 
@@ -5786,6 +5834,7 @@ def cmd_audit(args):
         ]
     )
     findings["worktree_dirty"] = dirty
+    findings["deferred_quality_owed"] = deferred_owed(man, sorted(man.get("unit_state", {})))
 
     drift = (
         not findings["plan_digest_matches"]
@@ -5802,6 +5851,7 @@ def cmd_audit(args):
         or missing_baseline
         or others_claimed
         or findings["plan_check_skipped"]
+        or findings["deferred_quality_owed"]
     )
     if drift:
         raise Operational(
@@ -7401,6 +7451,33 @@ def cmd_quality(args):
     return word, detail
 
 
+def deferred_legs(repo: Path) -> set:
+    raw = read_repo_config(repo).get(DEFERRED_KEY, DEFAULT_DEFERRED)
+    return {k.strip() for k in raw.split(",") if k.strip()}
+
+
+def deferred_problem(state, kind: str):
+    """Why a deferred leg is still owed: no round, or its last round (at any sha) still blocks."""
+    rounds = [r for r in state.get("quality_rounds") or [] if r["kind"] == kind]
+    if not rounds:
+        return "no %s round is recorded" % kind
+    if rounds[-1].get("fingerprints"):
+        return "the last %s round still has blocking findings" % kind
+    return None
+
+
+def deferred_owed(man, units) -> list:
+    """Units certified while a deferred leg was owed, and what each still owes."""
+    owed = []
+    for unit in units:
+        state = man.get("unit_state", {}).get(unit, {})
+        for kind in state.get("deferred_quality") or []:
+            why = deferred_problem(state, kind)
+            if why:
+                owed.append("%s: %s" % (unit, why))
+    return owed
+
+
 def quality_gate(man, state, unit: str, sha) -> None:
     """QUALITY_HARD_GATE=on (KTD9): a verdict is refused until the last review
     round and the last round of every quality kind are free of blocking findings, and each
@@ -7422,12 +7499,18 @@ def quality_gate(man, state, unit: str, sha) -> None:
         problems.append("the last review round still has blocking findings")
     rounds = [r for r in state.get("quality_rounds") or [] if not sha or r.get("sha") == sha]
     applicable = ["dry", "crap"] if rigor == "trivial" else ["mutation", "dry", "crap", "acceptance"]
+    deferred = deferred_legs(repo)
     for kind in applicable:
-        if not [r for r in rounds if r["kind"] == kind]:
+        if kind not in deferred and not [r for r in rounds if r["kind"] == kind]:
             problems.append("no %s quality round is recorded%s" % (kind, " at " + sha[:12] if sha else ""))
-    for kind in sorted({r["kind"] for r in rounds}):
+    for kind in sorted({r["kind"] for r in rounds} - deferred):
         if [r for r in rounds if r["kind"] == kind][-1].get("fingerprints"):
             problems.append("the last %s quality round still has blocking findings" % kind)
+    owed = sorted(k for k in deferred & set(applicable) if deferred_problem(state, k))
+    if owed:
+        state["deferred_quality"] = owed  # the area checkpoint waits for these
+    else:
+        state.pop("deferred_quality", None)
     if problems:
         raise Operational(
             "REFUSED",
@@ -8069,6 +8152,13 @@ def build_parser():
     p.add_argument("--measure", action="store_true",
                    help="run the mutation leg's command once and measure the cores it uses")
     p.set_defaults(func=cmd_equip_check)
+
+    p = sub.add_parser("retire-spawn", help="retire a review or verify spawn that never submitted, with a logged reason")
+    p.add_argument("--run-id", required=True)
+    p.add_argument("--unit", required=True)
+    p.add_argument("--spawn", type=int, required=True)
+    p.add_argument("--reason", required=True)
+    p.set_defaults(func=cmd_retire_spawn)
 
     p = sub.add_parser("release-flight", help="alias of recover without --assignment: abandon an in-flight unit so another may be briefed")
     p.add_argument("--run-id", required=True)

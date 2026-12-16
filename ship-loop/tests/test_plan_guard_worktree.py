@@ -144,6 +144,30 @@ class Worktree(Harness):
         self.assertEqual(body["units_committed"], [U2])
         self.assertEqual((body["uncertified_content"], body["units_uncertified"]), ([], []))
 
+    def test_a_later_unit_reuses_the_worktree_of_an_integrated_unit(self):
+        self.build_u2()
+        token = self.certify_u2()
+        self.assertEqual(self.commit_in(self.wt, token).returncode, 0)
+        sha = self.wgit("rev-parse", "HEAD").stdout.strip()
+        self.git("cherry-pick", "-n", sha)
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-q", "-m", "u2\n\nPlan-Unit: %s\nShip-Token: %s\n" % (U2, token)],
+                       env=self.env, check=True)
+        self.assertEqual(self.packet(U3, "--worktree", str(self.wt))[0], "PREPARED")
+        self.assertEqual(self.manifest()["unit_state"][U2]["stage"], "integrated")
+        (self.wt / "pkg" / "baz.go").write_text("package pkg\n")
+        self.assertEqual(self.guard("claim", "--run-id", RUN, "--unit", U3, "--file", str(self.wt / "pkg/baz.go"))[0], "CLAIMED")
+        path = self.tmp / "verdict3.json"
+        path.write_text(json.dumps({"unit": U3, "plan_digest": self.manifest()["plan_digest"],
+                                    "verdict": "conforms", "extra_work": [], "missing_work": []}))
+        self.assertEqual(self.guard("spawn", "--run-id", RUN, "--unit", U3, "--role", "review")[0], "SPAWNED")
+        self.assertEqual(self.submit("verdict", path, U3)[0], "SUBMITTED")
+        self.findings([], U3)
+        self.assertEqual(self.read(U3)[0], "READ")
+        word, body, _, err = self.guard("verdict", "--run-id", RUN, "--unit", U3, "--file", str(path))
+        self.assertEqual(word, "VERDICT_CLEAN", err)
+        proc = self.commit_in(self.wt, body["commit_token"], unit=U3, message="u3")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
     def test_the_cap_still_counts_units_in_worktrees(self):
         self.build_u2()
         self.add_worktree(self.tmp / "wt-3", "u3")

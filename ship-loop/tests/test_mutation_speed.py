@@ -125,6 +125,20 @@ class Repo(unittest.TestCase):
         return call.split("--lines ")[1].split(" ")[0]
 
 
+class Exclude(Repo):
+    def test_an_excluded_path_is_not_mutated(self):
+        self.conf(MUTATION_EXCLUDE_PATHS="pkg/*")
+        word, leg = self.run_leg(run_id=False)
+        self.assertEqual(word, "SKIPPED", leg)
+        self.assertEqual(self.calls(), [])
+        self.assertIn("MUTATION_EXCLUDE_PATHS", leg["reason"])
+
+    def test_a_path_outside_the_globs_is_still_mutated(self):
+        self.conf(MUTATION_EXCLUDE_PATHS="other/*")
+        word, _leg = self.run_leg(run_id=False)
+        self.assertEqual(word, "RAN")
+
+
 class AridLines(Repo):
     def test_log_and_error_message_lines_are_not_mutated_but_a_comparison_is(self):
         self.scan.write_text("Scan: x\n  pkg/f.go:5 delete x  [defn/Add]\n  pkg/f.go:6 a -> b  [defn/Add]\n  pkg/f.go:6 c -> d  [defn/Add]\n")
@@ -226,14 +240,41 @@ class FunctionCache(Repo):
         self.run_leg()
         self.assertEqual(self.calls(), [])
 
-    def test_a_survivor_is_never_reused(self):
+    def test_a_survivor_is_reused_and_still_reported(self):
+        # U12 lost two 20-minute boxes re-measuring functions whose only open sites were already known: their key (text
+        # and covering tests) was unchanged, so the box never reached the files it was for.
         with mock.patch.dict(os.environ, {"STUB_SURVIVE": "13"}):
             _w, first = self.run_leg()
             self.assertEqual(len(first["data"]["survived"]), 1)
             _w, second = self.run_leg()
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(second["data"]["survived"], first["data"]["survived"])
+        self.assertEqual(second["data"]["killed"], first["data"]["killed"])
+
+    def test_a_survivor_is_measured_again_once_its_function_changes(self):
+        with mock.patch.dict(os.environ, {"STUB_SURVIVE": "13"}):
+            self.run_leg()
+        path = self.repo / "pkg" / "f.go"
+        path.write_text(path.read_text().replace("a - b - 2", "a - b - 3"))
+        _w, leg = self.run_leg()
         (call,) = self.calls()
-        self.assertEqual(self.lines_of(call), "12,13,15")  # Sub measured again, Add reused
-        self.assertEqual(len(second["data"]["survived"]), 1)
+        self.assertEqual(self.lines_of(call), "12,13,15")
+        self.assertEqual(leg["data"]["survived"], [])
+
+    def test_a_map_written_during_the_run_outlives_it(self):
+        # U11, 2026-12-16: maps the test command wrote under target/ were removed with the run's other artifacts, so the
+        # next run had no map, measured every function again and rebuilt the maps inside its own mutants.
+        self.conf(MUTATION_PERTEST_MAP="target/pertest/{file}.json")
+        src = Path(self.tmp.name) / "built.json"
+        src.write_text(json.dumps(pertest_map()))
+        made, junk = self.repo / "target" / "pertest" / "pkg" / "f.go.json", self.repo / "target" / "coverage" / "junk"
+        hook = 'mkdir -p "%s" "%s"; cp "%s" "%s"; touch "%s"' % (made.parent, junk.parent, src, made, junk)
+        with mock.patch.dict(os.environ, {"STUB_HOOK": hook}):
+            self.run_leg()
+        self.assertTrue(made.is_file(), "the per-test map was removed with the run's artifacts")
+        self.assertFalse(junk.exists(), "a run's other artifacts are still removed")
+        _w, leg = self.run_leg()
+        self.assertIn("functions", leg["cache"]["files"]["pkg/f.go"])  # the next run reads the map: the per-function rule
 
     def test_without_a_map_the_per_file_rule_applies(self):
         self.conf()
@@ -249,6 +290,24 @@ class FunctionCache(Repo):
         self.assertEqual(self.lines_of(call), "8,12,13,15")
 
 
+class Prepare(Repo):
+    def test_the_prepare_command_runs_before_each_mutator_call_outside_it(self):
+        # U11, 2026-12-16: related-tests built its per-test maps inside mutator's timed baseline (163 s, not 24), so a
+        # hanging mutant waited 3 x 163 s; built in a mutant instead, it ran past the mutant's timeout and counted as a kill.
+        self.conf(MUTATION_PREPARE_COMMAND='echo "prepare {file}" >>"$STUB_LOG"')
+        word, leg = self.run_leg(run_id=False)
+        self.assertEqual(word, "RAN", leg)
+        log = [l for l in self.log.read_text().splitlines() if l.startswith("prepare") or "--mutate-all" in l]
+        self.assertEqual(len(log), 2, log)
+        self.assertEqual(log[0], "prepare pkg/f.go")
+        self.assertIn("--mutate-all", log[1])
+
+    def test_a_failing_prepare_command_is_not_fatal(self):
+        self.conf(MUTATION_PREPARE_COMMAND="false")
+        word, leg = self.run_leg(run_id=False)
+        self.assertEqual((word, leg["data"]["killed"]), ("RAN", 4))
+
+
 class TimeBox(Repo):
     def test_sites_with_the_fewest_tests_run_first_and_the_rest_are_listed_when_the_box_ends(self):
         self.conf(MUTATION_PERTEST_MAP=".pertest/{file}.json")
@@ -260,7 +319,232 @@ class TimeBox(Repo):
         self.assertEqual([self.lines_of(c) for c in self.calls()], ["12,13,15", "8"])
         self.assertEqual(leg["data"]["killed"], 3)
         self.assertEqual(leg["data"]["unreached"], ["pkg/f.go:8 + -> -"])
+        # the cost of one mutant is in the reason, so a short box is answered by a cheaper runner, not another box
+        self.assertRegex(leg["reason"], r"s per mutant over 3 measured, so about \d+ more boxes .*before running another box")
+
+    def test_the_prepare_command_runs_outside_the_box(self):
+        # U12, 2026-12-16: after a rebase the per-test maps were rebuilt inside the box, which then measured 17 mutants.
+        self.conf(MUTATION_PREPARE_COMMAND="sleep 4")
+        word, leg = self.run_leg("--budget-seconds", "3", run_id=False)
+        self.assertEqual((word, leg["data"]["killed"]), ("RAN", 4), leg)
+        self.assertGreaterEqual(leg["data"]["timing"]["prepare_seconds_outside_box"], 4)
+
+    def test_a_box_where_no_mutant_finished_says_to_time_one(self):
+        with mock.patch.dict(os.environ, {"STUB_HOOK": "sleep 8"}):
+            word, leg = self.run_leg("--budget-seconds", "3", run_id=False)
+        self.assertEqual(word, "PARTIAL", leg)
+        self.assertIn("no mutant finished inside the box: time one mutant's test command", leg["reason"])
+
+
+class AridAfter(unittest.TestCase):
+    """`return <zero>, err` right under `if err != nil {`: the error is non-nil there, so the zero beside it is a value no caller reads."""
+
+    def found(self, body, wanted):
+        text = "package p\n\nfunc F() (int, error) {\n%s}\n" % body
+        return sorted(qr.arid_lines("p.go", text, set(wanted), qr.arid_rows("p.go", {})))
+
+    def test_a_zero_value_beside_a_guarded_error_is_arid(self):
+        body = "\tx, err := g()\n\tif err != nil {\n\t\treturn 0, err\n\t}\n\treturn x, nil\n"
+        self.assertEqual(self.found(body, [6]), [6])  # line 6: the return under the guard
+
+    def test_each_zero_literal_and_several_of_them(self):
+        for ret in ("return 0, err", "return false, err", 'return "", err', "return nil, err", "return 0.0, err", "return 0, nil, err", "return nil, false, err"):
+            body = "\tif err != nil {\n\t\t%s\n\t}\n\treturn 1, nil\n" % ret
+            self.assertEqual(self.found(body, [5]), [5], ret)
+
+    def test_blank_lines_between_the_guard_and_the_return_do_not_matter(self):
+        body = "\tif err != nil {\n\n\t\treturn 0, err\n\t}\n\treturn 1, nil\n"
+        self.assertEqual(self.found(body, [6]), [6])
+
+    def test_a_final_return_where_err_may_be_nil_is_not_arid(self):
+        body = "\tx, err := g()\n\tif x > 0 {\n\t\treturn 1, nil\n\t}\n\treturn 0, err\n"
+        self.assertEqual(self.found(body, [4, 6, 7]), [])
+
+    def test_the_guard_must_test_the_same_identifier(self):
+        body = "\tif e != nil {\n\t\treturn 0, err\n\t}\n\treturn 1, nil\n"
+        self.assertEqual(self.found(body, [5]), [])
+
+    def test_the_guard_must_be_the_line_right_above(self):
+        body = "\tif err != nil {\n\t\tcleanup()\n\t\treturn 0, err\n\t}\n\treturn 1, nil\n"
+        self.assertEqual(self.found(body, [6]), [])
+
+    def test_a_non_literal_value_is_not_arid(self):
+        body = "\tif err != nil {\n\t\treturn n, err\n\t}\n\treturn 1, nil\n"
+        self.assertEqual(self.found(body, [5]), [])
+        body = "\tif err != nil {\n\t\treturn n + 0, err\n\t}\n\treturn 1, nil\n"
+        self.assertEqual(self.found(body, [5]), [])
+
+    def test_an_error_that_is_not_a_bare_identifier_is_not_arid(self):
+        body = "\tif err != nil {\n\t\treturn 0, wrap(err)\n\t}\n\treturn 1, nil\n"
+        self.assertEqual(self.found(body, [5]), [])
+
+    def test_the_existing_kinds_still_match(self):
+        rows = qr.arid_rows("p.go", {})
+        self.assertTrue({"line", "func", "after"} <= {r[0] for r in rows})
+        text = 'package p\n\nfunc F() {\n\tslog.Info("x")\n}\n'
+        self.assertEqual(sorted(qr.arid_lines("p.go", text, {4}, rows)), [4])
+
+    def test_a_change_of_the_table_changes_the_policy_digest(self):
+        self.assertIn("after", json.dumps(qr.ARID_TABLE))
+
+
+
+BASELINE_HOOK = (
+    # what the pinned mutator does first: run the --test-command once in the project root (cwd), and stop when it fails
+    'prev=; for a; do if [ "$prev" = --test-command ]; then sh -c "$a" >/dev/null 2>&1 || exit 2; fi; prev=$a; done; '
+    'case "$*" in *"--lines 8 "*) [ -z "${STUB_SLOW8:-}" ] || sleep 8 ;; esac'
+)
+
+
+class BaselineCache(Repo):
+    """mutator times the unmutated tree before every call; the box before U12's lost most of its 20 minutes to it, on a new HEAD each time."""
+
+    def setUp(self):
+        super().setUp()
+        self.conf(MUTATION_PERTEST_MAP=".pertest/{file}.json", MUTATION_TIMEOUT_FACTOR="3")
+        self.map(add_tests=3)  # two tiers: Sub (1 test) then Add (3), so a box with a short budget stops between the calls
+        self.count = Path(self.tmp.name) / "baseline-count"
+        self.count.write_text("")
+        env = {"STUB_HOOK": BASELINE_HOOK, "STUB_SLOW8": "1"}
+        patcher = mock.patch.dict(os.environ, env)
+        patcher.start(); self.addCleanup(patcher.stop)
+        self.test_command = 'echo ran >>"%s"' % self.count
+
+    def baselines(self):
+        return len(self.count.read_text().splitlines())
+
+    def box(self, *extra):
+        return self.run_leg("--test-command", self.test_command, "--budget-seconds", "3", *extra)
+
+    def commit_other_file(self, name="other.txt"):
+        (self.repo / name).write_text("x")
+        subprocess.run(["git", "-C", str(self.repo), "add", name], check=True)  # only this file: the unit's change to f.go stays uncommitted
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-qm", name], check=True)
+
+    def test_a_second_call_of_the_same_box_does_not_run_the_baseline_again(self):
+        word, leg = self.box()
+        self.assertEqual(word, "PARTIAL", leg)
+        self.assertEqual([self.lines_of(c) for c in self.calls()], ["12,13,15", "8"])
+        self.assertEqual(self.baselines(), 1)
+
+    def test_a_new_commit_that_touches_other_files_reuses_the_baseline(self):
+        self.box()
+        self.assertEqual(self.baselines(), 1)
+        self.commit_other_file()
+        word, leg = self.box()
+        self.assertEqual([self.lines_of(c) for c in self.calls()], ["12,13,15", "8"])  # the calls are made again: only their baseline is not
+        # one real baseline per box (the key holds no environment: a database that is down must fail it); the rest reused
+        self.assertEqual(self.baselines(), 2)
+        self.assertEqual(leg["baseline"]["pkg/f.go"]["ran"], 1)
+        self.assertEqual(leg["baseline"]["pkg/f.go"]["reused"], 1)
+
+    def test_a_changed_test_file_runs_the_baseline_again(self):
+        self.box()
+        (self.repo / "pkg" / "f_test.go").write_text("package pkg\n// changed\n")
+        _w, leg = self.box()
+        self.assertEqual(self.baselines(), 2)  # the box's first call timed it again, its second used that
+        self.assertEqual((leg["baseline"]["pkg/f.go"]["ran"], leg["baseline"]["pkg/f.go"]["reused"]), (1, 1))
+
+    def test_a_changed_source_file_runs_the_baseline_again(self):
+        self.box()
+        path = self.repo / "pkg" / "f.go"
+        path.write_text(path.read_text().replace("a + b + 2", "a + b + 3"))  # in Add: its function is measured again, Sub's is not
+        self.box()
+        self.assertEqual(self.baselines(), 2)
+
+    def test_a_changed_test_command_runs_the_baseline_again(self):
+        self.box()
+        self.test_command += " # other"
+        self.box()
+        self.assertEqual(self.baselines(), 2)
+
+    def test_a_failing_baseline_is_never_stored(self):
+        self.test_command = 'echo ran >>"%s"; exit 1' % self.count
+        self.assertEqual(self.box()[0], "ERROR")
+        self.assertEqual(self.box()[0], "ERROR")
+        self.assertEqual(self.baselines(), 2)
+
+    def test_no_cache_runs_the_baseline_and_stores_it(self):
+        self.box()
+        self.box("--no-cache")
+        self.assertEqual(self.baselines(), 3)  # --no-cache looks nothing up: both calls of the box time it, and store it
+        self.box()
+        self.assertEqual(self.baselines(), 4)  # the box's one real baseline; its second call reuses
+
+    def test_without_a_run_state_folder_nothing_is_kept(self):
+        self.run_leg("--test-command", self.test_command, "--budget-seconds", "3", run_id=False)
+        self.run_leg("--test-command", self.test_command, "--budget-seconds", "3", run_id=False)
+        self.assertEqual(self.baselines(), 4)  # a baseline per call, as before
+
+    def test_the_mutants_timeout_is_still_the_factor_times_the_measured_baseline(self):
+        self.box()
+        first = [c for c in self.log.read_text().splitlines() if "--mutate-all" in c]
+        self.box()
+        second = [c for c in self.log.read_text().splitlines() if "--mutate-all" in c]
+        factor = lambda call: float(call.split("--timeout-factor ")[1].split(" ")[0])
+        self.assertEqual(factor(first[0]), 3.0)  # the first call times the real baseline: the configured factor
+        self.assertGreater(factor(second[0]), 0)  # the stand-in baseline lasts about 1 s, the factor carries the cached time
+
+    def test_the_wrapper_runs_the_command_for_a_mutant_and_stands_in_for_the_baseline(self):
+        tmp = Path(self.tmp.name)
+        mark = tmp / "mark"
+        record = tmp / "record"
+        cmd = 'echo ran >>"%s"' % mark
+        hit = qr.baseline_command(cmd, 12.5, record)
+        root, worker = tmp / "root", tmp / "root" / "target" / "mutation-workers" / "run-1" / "worker-0"
+        worker.mkdir(parents=True); mark.write_text("")
+        subprocess.run(["sh", "-c", hit], cwd=str(root), check=True)
+        self.assertEqual(mark.read_text(), "")  # baseline: not run
+        subprocess.run(["sh", "-c", hit], cwd=str(worker), check=True)
+        self.assertEqual(mark.read_text(), "ran\n")  # a mutant: run
+        miss = qr.baseline_command(cmd, None, record)
+        subprocess.run(["sh", "-c", miss], cwd=str(root), check=True)
+        self.assertEqual(mark.read_text(), "ran\nran\n")
+        code, seconds = qr.read_baseline_record(record)
+        self.assertEqual(code, 0)
+        self.assertGreaterEqual(seconds, 0)
+        failing = qr.baseline_command("exit 7", None, record)
+        self.assertEqual(subprocess.run(["sh", "-c", failing], cwd=str(root)).returncode, 7)
+        self.assertEqual(qr.read_baseline_record(record)[0], 7)
+
+
+class PrepareOnce(Repo):
+    def test_the_prepare_command_runs_once_per_file_in_a_box(self):
+        self.conf(MUTATION_PERTEST_MAP=".pertest/{file}.json", MUTATION_PREPARE_COMMAND='echo "prepare {file}" >>"$STUB_LOG"')
+        self.map(add_tests=3)  # two tiers: two mutator calls for the one file
+        word, leg = self.run_leg(run_id=False)
+        self.assertEqual(word, "RAN", leg)
+        log = [l for l in self.log.read_text().splitlines() if l.startswith("prepare") or "--mutate-all" in l]
+        self.assertEqual([l.split(" ")[0] for l in log], ["prepare", "--root", "--root"], log)
+
+    def test_a_failing_prepare_is_tried_again_before_the_next_call(self):
+        self.conf(MUTATION_PERTEST_MAP=".pertest/{file}.json", MUTATION_PREPARE_COMMAND='echo "prepare {file}" >>"$STUB_LOG"; exit 1')
+        self.map(add_tests=3)
+        self.run_leg(run_id=False)
+        log = [l for l in self.log.read_text().splitlines() if l.startswith("prepare")]
+        self.assertEqual(len(log), 2)
 
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CostGate(unittest.TestCase):
+    """A box that ended partial over the per-mutant limit refuses the next box until the cost is fixed or accepted."""
+
+    def test_gate(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "cost" / "U1.json"
+            qr.cost_gate(path, 30, "")  # no box yet: runs
+            qr.record_cost(path, {"seconds": 100.0, "mutants": 4}, 4, True)  # 100 s per mutant, partial
+            with self.assertRaises(qr.Stop) as refused:
+                qr.cost_gate(path, 30, "")
+            self.assertEqual(refused.exception.word, "REFUSED")
+            qr.cost_gate(path, 30, "a reason")  # accepted on purpose: runs
+            qr.cost_gate(path, 200, "")  # a higher project limit: runs
+            qr.record_cost(path, {"seconds": 1000.0, "mutants": 0}, 4, True)  # nothing finished in the box
+            self.assertRaises(qr.Stop, qr.cost_gate, path, 30, "")
+            qr.record_cost(path, {"seconds": 20.0, "mutants": 4}, 4, False)  # a complete box clears it
+            qr.cost_gate(path, 30, "")
+            qr.record_cost(path, {"seconds": 20.0, "mutants": 4}, 1, True)  # 5 s per mutant, partial: under the limit
+            qr.cost_gate(path, 30, "")

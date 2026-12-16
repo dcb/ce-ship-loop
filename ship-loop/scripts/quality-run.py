@@ -95,6 +95,24 @@ reused and the measured files. --no-cache measures every file and stores the res
 nothing is looked up or stored. The mutator's own cache stays off (--mutate-all): it keys on a function's
 source only.
 
+Prepare. MUTATION_PREPARE_COMMAND in .plan-guard.conf ({file}: the file, shell-quoted) runs in the repo before each
+per-file mutator call, within the budget, its exit ignored. mutator times the baseline (the test command on the unmutated
+tree) and kills a mutant after MUTATION_TIMEOUT_FACTOR times that, counting the kill: a cache the test command builds on its
+first call belongs here, or the baseline's time and every timeout swell with it. The per-test map folder
+(MUTATION_PERTEST_MAP's) is never removed with the run's artifacts: the next run reads it. A file's prepare command runs
+before its first mutator call of a box, not before each tier's call (a failed one is tried again before the next call).
+
+Baseline cache. With a run state folder, a green baseline is stored under a key of the file's bytes, the bytes of the
+tests the leg selects for it, the test command and the scripts it runs, and the tool's version (the commit is not in it).
+mutator times the baseline before every call, so a box on a new HEAD that touched other files only no longer pays it
+again: --test-command is wrapped so that the baseline run (the one in the project root; a mutant runs below
+target/mutation-workers) is measured and recorded on a miss, and on a hit is a 1 s stand-in with --timeout-factor scaled
+to carry the cached time, so a mutant is stopped at the same time as after a real baseline. A red baseline is never
+stored, --no-cache looks nothing up, and without --run-id nothing is kept. The leg prints baseline: {file: {ran, reused,
+seconds}}. Limit: the key holds the leg's selection of tests (Go: the module's _test.go files), not the code a test
+imports, as every cached result of this runner; nor is the environment (a database that is down makes every later mutant fail,
+which reads as a kill: a cached baseline no longer says so, --no-cache measures it again).
+
 Test-only knobs: QUALITY_RUN_FAKE_CORES,
 QUALITY_RUN_CPU_MAX_FILE, QUALITY_RUN_MUTATION_ADAPTERS (one more adapter folder).
 
@@ -431,8 +449,12 @@ def artifact_paths(repo: Path, skip_dirs) -> set:
     return found
 
 
-def remove_new_artifacts(repo: Path, skip_dirs, before: set) -> None:
+def remove_new_artifacts(repo: Path, skip_dirs, before: set, keep=None) -> None:
+    """keep: a folder that stays, with its parents (the per-test coverage maps: the next run reads them)."""
+    held = lambda p: keep is not None and (p == keep or p.startswith(keep + os.sep) or keep.startswith(p + os.sep))
     for path in sorted(artifact_paths(repo, skip_dirs) - before):
+        if held(path):
+            continue
         if os.path.isdir(path) and not os.path.islink(path):
             shutil.rmtree(path, ignore_errors=True)
         elif os.path.lexists(path):
@@ -445,7 +467,8 @@ def state_dir(repo: Path, unit: str) -> Path:
 
 
 def restore_from(state: Path, repo: Path) -> list:
-    """Put back every file whose bytes differ from its pre-run copy."""
+    """Put back every file whose bytes differ from its pre-run copy. Only for the run that made the copies (its own end,
+    or its own failure): an earlier run's copies are stale_state's."""
     index = state / "index.json"
     if not index.exists():
         return []
@@ -459,6 +482,29 @@ def restore_from(state: Path, repo: Path) -> list:
             shutil.copy2(str(copy), str(target))
             restored.append(rel)
     return restored
+
+
+def stale_state(state: Path, repo: Path) -> None:
+    """An earlier run's state, found at the start of a new one. Its copies are never written back: a file that differs
+    may hold the earlier run's leftover change or an agent's edit made since, and a copy back would destroy the edit
+    (U11, 2026-12-16). Nothing differs: the state is dropped. Something differs: the copies are kept beside the state and
+    the run stops, naming the files, so whoever knows which bytes are right compares and decides."""
+    index = state / "index.json"
+    changed = []
+    if index.exists():
+        for rel in json.loads(index.read_text(encoding="utf-8")):
+            copy, target = state / "copies" / rel, repo / rel
+            if copy.exists() and (not target.exists() or target.read_bytes() != copy.read_bytes()):
+                changed.append(rel)
+    if not changed:
+        shutil.rmtree(str(state), ignore_errors=True)
+        return
+    kept = state.parent / ("%s.kept-%d" % (state.name, time.time_ns()))
+    shutil.move(str(state), str(kept))
+    raise Stop("ERROR", "an earlier run was interrupted and these files differ from its pre-run copies: %s. The copies are"
+               " kept in %s (and any in-place backup there). Compare each file: restore the copy if the difference is the"
+               " tool's leftover, keep the file if it is a later edit; then delete that folder and run again"
+               % ("; ".join(changed), kept))
 
 
 def save_copies(state: Path, repo: Path, files: list) -> None:
@@ -1233,6 +1279,89 @@ def command_scripts(repo: Path, templates: list) -> dict:
     return out
 
 
+BASELINE_STAND_IN_SECONDS = 1  # how long the stand-in for a cached baseline lasts (a whole number of seconds: it is `sleep`ed)
+MUTATION_WORKERS_MARK = "*/target/mutation-workers/*"  # mutator runs a mutant in an overlay below this; its baseline runs in the project root
+DEFAULT_TIMEOUT_FACTOR = 10.0  # mutator's own default
+
+
+def baseline_command(command: str, cached_seconds, record: Path) -> str:
+    """The --test-command to give mutator for one file: `command`, except that its baseline run (the one in the project
+    root, before any mutant) is either measured and recorded in `record` (nothing cached yet), or, when `cached_seconds`
+    says an earlier box measured it green on the same content, replaced by a stand-in that passes after
+    BASELINE_STAND_IN_SECONDS. mutator times the baseline and kills a mutant after factor times that, so the caller
+    passes --timeout-factor scaled to carry the cached time (see stand_in_factor). A mutant (a cwd below
+    target/mutation-workers) always runs the real command."""
+    real = "sh -c %s" % shlex.quote(command)
+    head = 'case "$(pwd -P)" in %s) exec %s ;; esac; ' % (MUTATION_WORKERS_MARK, real)
+    if cached_seconds is not None:
+        return head + "sleep %d" % BASELINE_STAND_IN_SECONDS
+    # date +%s%N: nanoseconds; the record is "<exit code> <start> <end>", written after the command, whatever its exit
+    return (head + 's=$(date +%%s%%N); %s; rc=$?; e=$(date +%%s%%N); echo "$rc $s $e" >>%s; exit $rc' % (real, shlex.quote(str(record))))
+
+
+def read_baseline_record(record: Path):
+    """(exit code, seconds) of the baseline run baseline_command recorded, or None when it recorded nothing."""
+    try:
+        code, start, end = record.read_text(encoding="utf-8").split()[-3:]
+        return int(code), (int(end) - int(start)) / 1e9
+    except (OSError, ValueError):
+        return None
+
+
+def stand_in_factor(factor: float, cached_seconds: float) -> str:
+    """--timeout-factor for a call whose baseline is the stand-in: the stand-in lasts BASELINE_STAND_IN_SECONDS, the real
+    baseline lasted `cached_seconds`, so a mutant gets the same time as when the real one was measured."""
+    return "%.6g" % max(factor * cached_seconds / BASELINE_STAND_IN_SECONDS, 1e-6)
+
+
+PREPARE_LIMIT_SECONDS = 3600  # one file's set-up (MUTATION_PREPARE_COMMAND) may not run longer than this
+
+
+def partial_reason(budget: int, unreached: int, spent: dict, workers: int) -> str:
+    """Why a box ended short, with what one mutant cost: U12 (2026-12-16) ran four boxes in a row that never reached its
+    sign-up files, because nobody read that each mutant took over a minute; the cause was the test runner, not the code."""
+    reason = "budget of %ds exceeded; %d site(s) not reached" % (budget, unreached)
+    if not spent["mutants"]:
+        return reason + "; no mutant finished inside the box: time one mutant's test command before running another box"
+    cost = spent["seconds"] * max(1, workers) / spent["mutants"]
+    return reason + ("; %.1f s per mutant over %d measured, so about %d more boxes for the rest: make the test command "
+                     "cheaper (stop at the first failure, slow tests last) before running another box"
+                     % (cost, spent["mutants"], -(-int(unreached * cost) // max(1, workers * budget))))
+
+
+COST_LIMIT_KEY = "MUTATION_MAX_SECONDS_PER_MUTANT"
+MUTATION_EXCLUDE_KEY = "MUTATION_EXCLUDE_PATHS"  # comma-separated globs, as GENERATED_PATHS
+COST_LIMIT_DEFAULT = 30.0
+
+
+def cost_file(pg, args, state: Path) -> Path:
+    """Where a partial box leaves its cost: in the run (so a box from another worktree of the unit sees it), else the state."""
+    if getattr(args, "run_id", None) and pg.RUN_ID_RE.match(args.run_id) and pg.run_dir(args.run_id).is_dir():
+        return pg.run_dir(args.run_id) / "mutation-cost" / ("%s.json" % args.unit)
+    return state / "mutation-cost.json"
+
+
+def cost_gate(path: Path, limit: float, accepted: str):
+    """Refuse a box while the unit's last box ended partial at more than `limit` worker-seconds per mutant: U12
+    (2026-12-16) ran five boxes over nine hours at 60-150 s per mutant because a printed warning was read and overridden."""
+    if accepted or not path.is_file():
+        return
+    last = json.loads(path.read_text(encoding="utf-8"))
+    if last["cost"] > limit:
+        raise Stop("REFUSED", "the last box ended partial at %.1f s per mutant (limit %.0f, %s); make the test command "
+                   "cheaper first, or pass --accept-cost \"<why another box at this cost is worth it>\" and log it"
+                   % (last["cost"], limit, COST_LIMIT_KEY))
+
+
+def record_cost(path: Path, spent: dict, workers: int, partial: bool):
+    if not partial:
+        path.unlink(missing_ok=True)
+        return
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    cost = spent["seconds"] * max(1, workers) / spent["mutants"] if spent["mutants"] else float("inf")
+    path.write_text(json.dumps({"cost": cost, "mutants": spent["mutants"]}), encoding="utf-8")
+
+
 def bundle_key(keys: dict, files: list) -> str:
     """The key of one adapter run over several files whose report has no per-file kill count."""
     return hashlib.sha256(json.dumps(sorted([f, keys[f]] for f in files)).encode("utf-8")).hexdigest()
@@ -1251,16 +1380,23 @@ def split_report(report: dict, files: list):
                 "uncovered": [s for s in report["uncovered"] if s["file"] == f]} for f in files}
 
 
-def mutation_keys(pg, repo: Path, conf: dict, args, tools: Path, targets: list, groups: dict, changed: dict, env: dict, cache, policy: str = "") -> dict:
-    """file -> key, for every file the mutation leg would measure."""
+def mutation_keys(pg, repo: Path, conf: dict, args, tools: Path, targets: list, groups: dict, changed: dict, env: dict, cache, policy: str = "",
+                  baselines: dict = None) -> dict:
+    """file -> key, for every file the mutation leg would measure. `baselines`, when given, is filled with file ->
+    the key of that file's baseline: what decides whether the unmutated tree passes its tests, and how long that
+    takes (see baseline_command)."""
     ids, adapters = content_ids(repo), adapter_fingerprints()
     list_command = project_setting(args.related_tests_command, pg, repo, "RELATED_TESTS_COMMAND")
     tests = related_tests(repo, conf, "mutation", args.test_command, list_command, targets, ids, env, cache.notes)
     keys, version = {}, tool_version(tools, "mutator")
     for path in targets:
-        keys[path] = result_key("mutation", path, ids, tests[path], lines=changed[path], tool=version,
-                                settings=file_settings(repo, conf, args.test_command, args.coverage_command, path, adapters),
+        settings = file_settings(repo, conf, args.test_command, args.coverage_command, path, adapters)
+        keys[path] = result_key("mutation", path, ids, tests[path], lines=changed[path], tool=version, settings=settings,
                                 **({"policy": policy} if policy else {}))
+        if baselines is not None:
+            # No lines, no policy: the baseline runs no mutant. The file's bytes, its tests' bytes, the test command and the
+            # scripts it runs (in `settings`) decide it; the commit does not, so a box on a new HEAD that touched other files reuses it.
+            baselines[path] = result_key("mutation-baseline", path, ids, tests[path], tool=version, settings=settings)
     for adapter, files in groups.items():
         live = [f for f in files if changed[f]]
         named = adapter_tests(adapter, repo, live, ids, cache.notes) if live else {}
@@ -1276,6 +1412,9 @@ def mutation_keys(pg, repo: Path, conf: dict, args, tools: Path, targets: list, 
 # function's header line, why). A project adds line patterns with MUTATION_ARID_PATTERNS (regexes separated by
 # ";;"). shortcut: the match is per line, so the continuation lines of a multi-line log call are not caught;
 # upgrade to a syntax-tree rule if that shows up in a unit's survivors.
+# A fourth kind, "after", has a fourth field: (kind, regex on the line, why, regex on the previous non-blank line). The
+# line's regex captures an identifier in group 1, and "<ident>" in the previous line's regex stands for it escaped: the
+# line is arid only when both match, so a rule can lean on the line above (an error known to be non-nil there).
 ARID_TABLE = {
     "go": [
         ("line", r"^\s*(?:[\w.]+\.)?(?:slog|log|logger|Logger)\.\w+\(", "log call: output only"),
@@ -1284,6 +1423,10 @@ ARID_TABLE = {
          "updates a metric"),
         ("line", r"^\s*defer\s+[\w.]+\.Close\(\)\s*$", "deferred Close: its error is not asserted"),
         ("func", r"^func\s+\([^)]*\)\s*(?:String|GoString|LogValue|Error)\(", "formatting method"),
+        # `return 0, err` right under `if err != nil {`: err is non-nil there and the caller reads only err. A final
+        # `return 0, err` is not matched: its err may be nil, so its zero is a value callers read.
+        ("after", r"^\s*return\s+(?:(?:0|0\.0|false|\"\"|``|nil)\s*,\s*)+(\w+)\s*$",
+         "zero value beside a non-nil error: callers read only the error", r"^\s*if\s+<ident>\s*!=\s*nil\s*\{\s*$"),
     ],
     "python": [
         ("line", r"^\s*(?:self\.)?(?:logging|logger|log|_log|LOG)\.\w+\(", "log call: output only"),
@@ -1305,6 +1448,7 @@ ARID_TABLE = {
     ],
 }
 MAX_PER_LINE_KEY, ARID_PATTERNS_KEY, PERTEST_MAP_KEY = "MUTATION_MAX_PER_LINE", "MUTATION_ARID_PATTERNS", "MUTATION_PERTEST_MAP"
+PREPARE_KEY = "MUTATION_PREPARE_COMMAND"
 NARROW_TESTS = 2  # a site reached by at most this many tests runs in the first tier of a time-boxed run
 
 
@@ -1313,10 +1457,11 @@ def arid_language(path: str):
 
 
 def arid_rows(path: str, conf: dict) -> list:
-    rows = [(kind, re.compile(rx), why) for kind, rx, why in ARID_TABLE.get(arid_language(path), [])]
+    """[(kind, compiled regex, why, previous-line regex template or None)]."""
+    rows = [(row[0], re.compile(row[1]), row[2], row[3] if len(row) > 3 else None) for row in ARID_TABLE.get(arid_language(path), [])]
     for rx in filter(None, (p.strip() for p in conf_setting(conf, ARID_PATTERNS_KEY).split(";;"))):
         try:
-            rows.append(("line", re.compile(rx), "%s: %s" % (ARID_PATTERNS_KEY, rx)))
+            rows.append(("line", re.compile(rx), "%s: %s" % (ARID_PATTERNS_KEY, rx), None))
         except re.error as exc:
             raise Stop("ERROR", "%s in .plan-guard.conf: %r is not a regex (%s)" % (ARID_PATTERNS_KEY, rx, exc))
     return rows
@@ -1340,13 +1485,19 @@ def go_functions(text: str) -> list:
 def arid_lines(path: str, text: str, wanted: set, rows: list) -> dict:
     """{line: reason} for the wanted lines no mutant is worth running on."""
     lines, found = text.split("\n"), {}
-    for kind, rx, why in rows:
+    for kind, rx, why, before in rows:
         if kind == "func" and path.endswith(".go"):
             for start, end, header in go_functions(text):
                 if rx.search(header):
                     found.update({n: why for n in wanted if start <= n <= end})
         elif kind == "line":
             found.update({n: why for n in wanted if n <= len(lines) and rx.search(lines[n - 1])})
+        elif kind == "after":
+            for n in wanted:
+                match = rx.search(lines[n - 1]) if n <= len(lines) else None
+                above = next((l for l in reversed(lines[:n - 1]) if l.strip()), "") if match else ""
+                if match and re.search(before.replace("<ident>", re.escape(match.group(1))), above):
+                    found[n] = why
     return found
 
 
@@ -1384,6 +1535,15 @@ def read_pertest_map(repo: Path, conf: dict, path: str, notes: list):
         notes.append("per-test map %s has no usable \"tests\": the per-file rule applies" % where)
         return None
     return tests
+
+
+def pertest_dir(repo: Path, conf: dict):
+    """The folder MUTATION_PERTEST_MAP writes to, or None: it outlives the run, so the per-function cache can use it."""
+    template = conf_setting(conf, PERTEST_MAP_KEY).strip()
+    if not template:
+        return None
+    where = Path(template.split("{", 1)[0] + "x").parent  # the folder part, before any placeholder
+    return str(where if where.is_absolute() else repo / where)
 
 
 def covering_tests(tmap: dict, start: int, end: int) -> list:
@@ -1480,8 +1640,8 @@ def mutation(args) -> int:
     conf = pg.read_repo_config(repo)
     adapter_test_command = project_setting(args.test_command, pg, repo, "MUTATION_TEST_COMMAND")
     state = state_dir(repo, args.unit)
-    restored = restore_from(state, repo)
-    shutil.rmtree(str(state), ignore_errors=True)
+    stale_state(state, repo)
+    restored = []
 
     def finish(status, reason, data=None, diagnostics=None, **extra):
         if restored:
@@ -1496,6 +1656,13 @@ def mutation(args) -> int:
     candidates = declared_changes(pg, repo, args)
     if not candidates:
         return finish("skipped", nothing_to_measure(pg, repo, args), files=[])
+    # test support that is not a test file (a rig, a fixture package): mutating it tests the tests (U13, 2026-12-16)
+    excluded = [g.strip() for g in conf_setting(conf, MUTATION_EXCLUDE_KEY).split(",") if g.strip()]
+    candidates = [p for p in candidates if not is_generated(p, excluded)]
+    if not candidates:
+        return finish("skipped", "every changed file is excluded by %s" % MUTATION_EXCLUDE_KEY, files=[])
+    costs = cost_file(pg, args, state)
+    cost_gate(costs, float(conf_setting(conf, COST_LIMIT_KEY) or COST_LIMIT_DEFAULT), args.accept_cost or "")
     tools = tools_dir(args.tools_dir)
     mutator = tools / "venv" / "bin" / "mutator"
     if not (os.access(str(mutator), os.X_OK) and os.access(str(tools / "venv" / "bin" / "python"), os.X_OK)):
@@ -1548,7 +1715,8 @@ def mutation(args) -> int:
     cache = open_cache(pg, repo, args, "mutation")
     cap = max_per_line(conf)
     policy = policy_digest(conf, cap)
-    keys = mutation_keys(pg, repo, conf, args, tools, targets, groups, changed, env, cache, policy) if cache.folder else {}
+    bkeys = {}  # file -> the key of its baseline (what mutator times before its mutants), see baseline_command
+    keys = mutation_keys(pg, repo, conf, args, tools, targets, groups, changed, env, cache, policy, bkeys) if cache.folder else {}
     # per file: the lines no mutant is worth running on, the lines left to measure, and (Go, with a per-test map) the
     # per-function cache: a function's result is reused while its text and the tests covering it are unchanged
     arid, todo, tmaps, fplan = {}, {}, {}, {}
@@ -1571,8 +1739,13 @@ def mutation(args) -> int:
             key = function_key(path, header, "\n".join(source_lines[start - 1:end]), covering,
                                wanted, tool=version, settings=settings, policy=policy)
             hit = cache.get(key) if covering else None  # no mapped test reaches it: only tests of unknown coverage do, and those always run
-            hit = hit if isinstance(hit, dict) and isinstance(hit.get("killed"), int) and not hit.get("survived") else None
-            entries.append({"name": header, "lines": wanted, "key": key, "covered": bool(covering), "reused": hit is not None, "killed": hit["killed"] if hit else 0})
+            hit = hit if isinstance(hit, dict) and isinstance(hit.get("killed"), int) else None
+            # a reused function reports its survivors and unreached sites as its run found them: the key (its text and the
+            # tests covering it) is unchanged, so measuring it again finds the same ones and only spends the time box
+            entries.append({"name": header, "lines": wanted, "key": key, "covered": bool(covering), "reused": hit is not None,
+                            "killed": hit["killed"] if hit else 0,
+                            "survived": list(hit.get("survived") or []) if hit else [],
+                            "uncovered": list(hit.get("uncovered") or []) if hit else []})
         fplan[path] = entries
         todo[path] = [n for n in todo[path] if not any(e["reused"] and n in e["lines"] for e in entries)]
     # what the cache already holds: (files, their result), per file, or per adapter run (a bundle)
@@ -1610,13 +1783,19 @@ def mutation(args) -> int:
         skipped_arid += sum(counts.get(n, 0) for n in arid[path])
         skipped_cap += sum(max(0, counts.get(n, 0) - cap) for n in todo[path]) if cap else 0
     for entries in fplan.values():
-        killed += sum(e["killed"] for e in entries if e["reused"])
+        for e in entries:
+            if e["reused"]:
+                killed += e["killed"]
+                survived += e["survived"]
+                uncovered += e["uncovered"]
     for _files, result in reused:
         killed += result["killed"]
         survived += result["survived"]
         uncovered += result["uncovered"]
         add_counts(adapter_totals, result)  # a cached result keeps the counts of its run: a cached leg shows what a fresh one does
     bad_run, exhausted = None, False
+    prepared, baseline_seen = set(), {}  # files whose prepare command succeeded in this box; file -> {ran, reused, seconds}: mutator calls that timed its baseline, calls that used the cached one
+    spent = {"seconds": 0.0, "mutants": 0, "prepare_seconds": 0.0}  # the mutator's own time (baselines included) and the mutants it measured
     started = time.time()
     measured = [f for f in targets if f not in done]
     # most valuable first: the sites the fewest tests reach (a stable sort keeps the unit's file order inside a tier)
@@ -1643,22 +1822,64 @@ def mutation(args) -> int:
                 items_to_run = []
                 break
             reuse.update(group_files)
+        prepare = conf_setting(conf, PREPARE_KEY).strip()
+        real_baseline_ran = False
         for index, item in enumerate(items_to_run):
             path = item["path"]
+            if prepare and path not in prepared:
+                # outside mutator: its baseline's time sets every mutant's timeout, so a cache the test command builds on
+                # its first call (per-test maps) must not land in it. Its exit is not checked: the tests still run without it.
+                # It is set-up, like a build, and outside the box too: U12's box after a rebase spent most of its 20 minutes
+                # rebuilding the maps (every test run alone with coverage) and measured 17 mutants.
+                _l, pcode, took = run_tool(["sh", "-c", bind_file(prepare, [path])], repo, run_env, PREPARE_LIMIT_SECONDS)
+                started += took or 0
+                spent["prepare_seconds"] += took or 0
+                if pcode == 0:
+                    prepared.add(path)  # a file's later tiers in this box find what it built; a failed one is tried again
             remaining = budget - (time.time() - started)
             if remaining <= 0:
                 exhausted = True
                 for rest in items_to_run[index:]:
                     unreached += unreached_sites(prefix, repo, run_env, [rest["path"]], set(), {rest["path"]: set(rest["lines"])})
                 break
-            command = prefix + ["--root", str(repo), "--mutate-all", "--max-workers", str(workers)] + timeout_factor_args(repo)
+            factor_args, record, cached = timeout_factor_args(repo), None, None
+            command = prefix + ["--root", str(repo), "--mutate-all", "--max-workers", str(workers)]
             if template_for(test_plan, path):
-                command += ["--test-command", bind_file(template_for(test_plan, path), [path])]
+                test_command = bind_file(template_for(test_plan, path), [path])
+                if path in bkeys:
+                    # the baseline is cached by content (bkeys[path]): a box on a new HEAD that left this file and its tests alone
+                    # does not time it again. A miss runs it, as before, and records it for the next call and box.
+                    hit = cache.get(bkeys[path])
+                    cached = hit["seconds"] if isinstance(hit, dict) and isinstance(hit.get("seconds"), (int, float)) and hit["seconds"] > 0 else None
+                    if not real_baseline_ran:  # one real baseline per box: the cache key holds no environment, so a database
+                        cached = None          # that is down must still fail a baseline instead of reading as every kill
+                    real_baseline_ran = True
+                    handle, name = tempfile.mkstemp(prefix="baseline-record-")
+                    os.close(handle)
+                    record = Path(name)
+                    test_command = baseline_command(test_command, cached, record)
+                    if cached is not None:
+                        base = float(factor_args[1]) if factor_args else DEFAULT_TIMEOUT_FACTOR
+                        factor_args = ["--timeout-factor", stand_in_factor(base, cached)]
+                command += factor_args + ["--test-command", test_command]
+            else:
+                command += factor_args
             if path in reuse:
                 command += ["--reuse-coverage"]
             command += ["--lines", ",".join(str(n) for n in item["lines"]), path]
-            run_lines, code, _elapsed = run_tool(command, repo, run_env, remaining)
+            run_lines, code, run_elapsed = run_tool(command, repo, run_env, remaining)
+            if record is not None:
+                measured_baseline = read_baseline_record(record)
+                record.unlink(missing_ok=True)
+                seen_before = baseline_seen.setdefault(path, {"ran": 0, "reused": 0, "seconds": 0})
+                if cached is not None:
+                    seen_before.update(reused=seen_before["reused"] + 1, seconds=round(cached, 1))
+                elif measured_baseline and measured_baseline[0] == 0:  # only a green baseline is kept; a red one stops the leg below
+                    cache.put(bkeys[path], [path], {"seconds": measured_baseline[1]})
+                    seen_before.update(ran=seen_before["ran"] + 1, seconds=round(measured_baseline[1], 1))
             k, sv, un, seen = parse_results(run_lines, only=path)
+            spent["seconds"] += run_elapsed or 0
+            spent["mutants"] += k + len(sv) + len(un)
             killed += k
             survived += sv
             uncovered += un
@@ -1707,16 +1928,16 @@ def mutation(args) -> int:
     except BaseException:
         restored += restore_from(state, repo)
         shutil.rmtree(str(state), ignore_errors=True)
-        remove_new_artifacts(repo, skip_dirs, before_artifacts)
+        remove_new_artifacts(repo, skip_dirs, before_artifacts, pertest_dir(repo, conf))
         raise
     elapsed = time.time() - started
     restored += restore_from(state, repo)
     shutil.rmtree(str(state), ignore_errors=True)
-    remove_new_artifacts(repo, skip_dirs, before_artifacts)
+    remove_new_artifacts(repo, skip_dirs, before_artifacts, pertest_dir(repo, conf))
     after_snapshot = tracked_snapshot(repo, before_snapshot)
     dirty = sorted(p for p in after_snapshot if after_snapshot[p] != before_snapshot.get(p))
     if dirty:
-        raise Stop("ERROR", "tool-modified-source: %s" % "; ".join(dirty))
+        raise Stop("ERROR", "tool-modified-source: %s (a tool, or an agent editing during the run: the result is void either way)" % "; ".join(dirty))
     if bad_run:
         code, lines, why = bad_run
         why = why or {2: "the baseline tests failed", 1: "mutator rejected its arguments"}.get(code, "mutator exited %d" % code)
@@ -1730,9 +1951,9 @@ def mutation(args) -> int:
         a = acc.get(path)
         for e in entries:
             if not e["reused"] and e["covered"] and a and a["pending"] == 0 and cache.folder:
-                bad = [x for x in a["survived"] + a["uncovered"] if x["line"] in e["lines"]]
-                if not bad:  # a survivor is never reused: it is measured again every run
-                    cache.put(e["key"], [path], {"killed": sum(a["by_line"].get(n, 0) for n in e["lines"])})
+                cache.put(e["key"], [path], {"killed": sum(a["by_line"].get(n, 0) for n in e["lines"]),
+                                             "survived": [x for x in a["survived"] if x["line"] in e["lines"]],
+                                             "uncovered": [x for x in a["uncovered"] if x["line"] in e["lines"]]})
         cache.files[path] = {"cached": all(e["reused"] for e in entries),
                              "key": hashlib.sha256("".join(e["key"] for e in entries).encode("utf-8")).hexdigest(),
                              "functions": {"reused": [e["name"] for e in entries if e["reused"]],
@@ -1750,6 +1971,8 @@ def mutation(args) -> int:
         extra["excluded"] = unsupported
     if unchanged:
         extra["unchanged"] = unchanged
+    if baseline_seen:
+        extra["baseline"] = baseline_seen
     skips = {"skipped_arid": skipped_arid, "skipped_per_line_cap": skipped_cap} if (skipped_arid or skipped_cap or cap) else {}
     if any(arid.values()):
         extra["arid_lines"] = {f: {str(n): why for n, why in sorted(lines.items())} for f, lines in arid.items() if lines}
@@ -1759,9 +1982,13 @@ def mutation(args) -> int:
         return finish("skipped", "no coverage data: every mutation site is uncovered", diagnostics=diagnostics, **extra)
     if killed + len(survived) + len(uncovered) == 0 and not exhausted:
         return finish("skipped", "no mutation sites were reached", diagnostics=diagnostics, **extra)
-    data = {"killed": killed, "survived": survived, "uncovered": uncovered, "unreached": unreached, "overrun_seconds": overrun, **adapter_totals, **skips}
+    data = {"killed": killed, "survived": survived, "uncovered": uncovered, "unreached": unreached, "overrun_seconds": overrun,
+            "timing": {"mutator_seconds": round(spent["seconds"], 1), "mutants_measured": spent["mutants"],
+                       "prepare_seconds_outside_box": round(spent["prepare_seconds"], 1)},
+            **adapter_totals, **skips}
+    record_cost(costs, spent, workers, exhausted)
     if exhausted:
-        return finish("partial", "budget of %ds exceeded; %d site(s) not reached" % (budget, len(unreached)), data, **extra)
+        return finish("partial", partial_reason(budget, len(unreached), spent, workers), data, **extra)
     return finish("ran", None, data, **extra)
 
 
@@ -1863,9 +2090,9 @@ def removal(args) -> int:
     if not candidates and not exempt:
         raise Stop("ERROR", "removal needs at least one --candidate or --exempt")
     state = state_dir(repo, args.unit + ".removal")
-    restored = restore_from(state, repo)
     mutate_restore(state, repo)
-    shutil.rmtree(str(state), ignore_errors=True)
+    stale_state(state, repo)
+    restored = []
     budget_used = [0]
 
     def finish(status, reason, removable=(), kept=(), flagged=(), unreached=(), **extra):
@@ -2015,7 +2242,7 @@ def removal(args) -> int:
     after_snapshot = tracked_snapshot(repo, before_snapshot)
     dirty = sorted(p for p in after_snapshot if after_snapshot[p] != before_snapshot.get(p))
     if dirty:
-        raise Stop("ERROR", "tool-modified-source: %s" % "; ".join(dirty))
+        raise Stop("ERROR", "tool-modified-source: %s (a tool, or an agent editing during the run: the result is void either way)" % "; ".join(dirty))
     extra = {"files": files, "max_workers": workers}
     if unreached:
         return finish("partial", "budget of %ds exceeded; %d candidate(s) not reached" % (budget, len(unreached)),
@@ -2304,7 +2531,7 @@ def dry(args) -> int:
     after_snapshot = tracked_snapshot(repo, before_snapshot)
     dirty = sorted(p for p in after_snapshot if after_snapshot[p] != before_snapshot.get(p))
     if dirty:
-        raise Stop("ERROR", "tool-modified-source: %s" % "; ".join(dirty))
+        raise Stop("ERROR", "tool-modified-source: %s (a tool, or an agent editing during the run: the result is void either way)" % "; ".join(dirty))
     extra = {"files": files}
     if unsupported:
         extra["excluded"] = unsupported
@@ -2450,8 +2677,8 @@ def crap(args) -> int:
     conf = pg.read_repo_config(repo)
 
     state = state_dir(repo, args.unit)
-    restored = restore_from(state, repo)
-    shutil.rmtree(str(state), ignore_errors=True)
+    stale_state(state, repo)
+    restored = []
 
     def finish(status, reason, data=None, **extra):
         if restored:
@@ -2518,7 +2745,7 @@ def crap(args) -> int:
     after_snapshot = tracked_snapshot(repo, before_snapshot)
     dirty = sorted(p for p in after_snapshot if after_snapshot[p] != before_snapshot.get(p))
     if dirty:
-        raise Stop("ERROR", "tool-modified-source: %s" % "; ".join(dirty))
+        raise Stop("ERROR", "tool-modified-source: %s (a tool, or an agent editing during the run: the result is void either way)" % "; ".join(dirty))
     if code is None:
         return finish("skipped", "crapper ran past %d seconds and was stopped" % CRAP_TIMEOUT_SECONDS, **extra)
     if code != 0:
@@ -2564,6 +2791,7 @@ def main(argv=None) -> int:
     p.add_argument("--plan", required=True)
     p.add_argument("--rigor", choices=("critical", "normal", "trivial"))
     p.add_argument("--budget-seconds", type=int)
+    p.add_argument("--accept-cost", help="run although the last box ended partial over the per-mutant cost limit: the reason")
     p.add_argument("--width", type=int, help="parallel units sharing the cores; default MAX_PARALLEL_UNITS")
     p.add_argument("--test-command", help="the tests run for the baseline and every mutant; {file} is the file being mutated")
     p.add_argument("--coverage-command", help="run once for all the files to mutate ({files}), before the per-file mutator calls, which then reuse its coverage")
