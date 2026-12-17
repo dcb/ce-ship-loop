@@ -302,12 +302,13 @@ grep -qE -- "^--root $R --mutate-all --max-workers [0-9]+ --lines 1,2,3 src/sub/
 [ "$(grep -c -- '--mutate-all' "$STUB_LOG")" = 2 ] || fail "one mutator run per changed file: $(cat "$STUB_LOG")"
 grep -q -- "--mutate-all" "$STUB_LOG" || fail "mutator should rerun every site"
 
-# one survivor yields that survivor with file, line, and mutation
+# one survivor yields that survivor with file, line, and mutation (every site on a line the call was given: a result on
+# another line is the tool's memory of an earlier call or run, not this call's, and is not read)
 reset_stub
-printf 'KILLED    src/a.py:2 0 -> 1\nKILLED    src/a.py:3 + -> -\nSURVIVED  src/a.py:6 > -> >=\nUNCOVERED src/sub/c.py:2 - -> +\n' >"$STUB_OUT"
+printf 'KILLED    src/a.py:2 0 -> 1\nKILLED    src/a.py:2 + -> -\nSURVIVED  src/a.py:2 > -> >=\nUNCOVERED src/sub/c.py:2 - -> +\n' >"$STUB_OUT"
 expect RAN 0 -- run_mutation
 [ "$(jget '["status"]')" = ran ] && [ "$(jget '["data"]["killed"]')" = 2 ] || fail "two sites were killed: $LAST_OUT"
-[ "$(jget '["data"]["survived"]')" = "[{'description': '> -> >=', 'file': 'src/a.py', 'line': 6}]" ] || fail "the survivor should carry file, line, and mutation: $LAST_OUT"
+[ "$(jget '["data"]["survived"]')" = "[{'description': '> -> >=', 'file': 'src/a.py', 'line': 2}]" ] || fail "the survivor should carry file, line, and mutation: $LAST_OUT"
 [ "$(jget '["data"]["uncovered"]')" = "[{'description': '- -> +', 'file': 'src/sub/c.py', 'line': 2}]" ] || fail "the uncovered site should be listed: $LAST_OUT"
 
 # a shell-only unit is skipped for its language (AE5); mutator is never started
@@ -328,7 +329,7 @@ set_python ok
 
 # every site uncovered is no coverage data, not a clean run (R36)
 reset_stub
-printf 'UNCOVERED src/a.py:2 0 -> 1\nUNCOVERED src/a.py:3 + -> -\n' >"$STUB_OUT"
+printf 'UNCOVERED src/a.py:2 0 -> 1\nUNCOVERED src/a.py:2 + -> -\n' >"$STUB_OUT"
 export STUB_EXIT=0
 expect SKIPPED 0 -- run_mutation
 export STUB_EXIT=3
@@ -348,11 +349,11 @@ export STUB_EXIT=3
 
 # exceeding the budget is partial, with the sites reached and the sites not
 reset_stub
-printf 'KILLED    src/a.py:2 0 -> 1\nSURVIVED  src/a.py:3 + -> -\n' >"$STUB_OUT"
+printf 'KILLED    src/a.py:2 0 -> 1\nSURVIVED  src/a.py:2 + -> -\n' >"$STUB_OUT"
 printf 'Scan: 4 mutation sites\n  src/a.py:2 0 -> 1  [defn/a]\n  src/a.py:3 + -> -  [defn/a]\n  src/a.py:5 < -> <=  [defn/a]\n  src/a.py:7 > -> >=  [defn/a]\n  src/a.py:9 - -> +  uncovered  [defn/a]\n  src/sub/c.py:1 0 -> 1  [defn/c]\n  src/sub/c.py:2 - -> +  [defn/c]\n  src/sub/c.py:9 < -> <=  [defn/c]\n' >"$STUB_SCAN"
 export STUB_SLEEP=30
 expect PARTIAL 0 -- run_mutation --budget-seconds 2
-[ "$(jget '["status"]')" = partial ] && [ "$(jget '["data"]["killed"]')" = 1 ] && [ "$(jget '["data"]["survived"][0]["line"]')" = 3 ] || fail "the sites reached should be kept: $LAST_OUT"
+[ "$(jget '["status"]')" = partial ] && [ "$(jget '["data"]["killed"]')" = 1 ] && [ "$(jget '["data"]["survived"][0]["line"]')" = 2 ] || fail "the sites reached should be kept: $LAST_OUT"
 [ "$(jget '["data"]["unreached"]')" = "['src/sub/c.py:1 0 -> 1', 'src/sub/c.py:2 - -> +']" ] || fail "the unit's changed sites not reached should be listed, and only those: $LAST_OUT"
 [ "$(grep -c -- '--mutate-all' "$STUB_LOG")" = 1 ] || fail "after the budget ran out in the first file the second must not start: $(cat "$STUB_LOG")"
 "$PY" -c "import sys; sys.exit(0 if float(sys.argv[1]) >= 0 else 1)" "$(jget '["data"]["overrun_seconds"]')" || fail "overrun should be a non-negative number"
@@ -1040,7 +1041,7 @@ UNIT=U2 expect PARTIAL 0 -- run_dry
 # the RAN output is a quality-file leg: plan-guard quality accepts it and judges it
 export SHIP_LOOP_RUNS_ROOT="$WORK/runs"
 reset_stub
-printf 'KILLED src/a.py:2 0 -> 1\nSURVIVED src/a.py:6 > -> >=\n' >"$STUB_OUT"
+printf 'KILLED src/a.py:2 0 -> 1\nSURVIVED src/a.py:2 > -> >=\n' >"$STUB_OUT"
 expect RAN 0 -- run_mutation
 printf '{"legs":[%s]}\n' "$(printf '%s\n' "$LAST_OUT" | sed -n '2p')" >"$WORK/leg.json"
 printf 'REQUIRE_EQUIP=0\n' >"$R/.plan-guard.conf"   # this case is about the leg format, not the equip gate (plan-guard-selftest covers that)

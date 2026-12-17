@@ -92,7 +92,10 @@ leg says so in cache.notes. The dry key holds every file of the language instead
 can be any of them. A partial, failed or stopped measurement is never stored. The leg prints
 cache: {used, lookup, dir, files: {file: {cached, key}}, reused, measured, notes}; its totals combine the
 reused and the measured files. --no-cache measures every file and stores the results. Without --run-id
-nothing is looked up or stored. The mutator's own cache stays off (--mutate-all): it keys on a function's
+nothing is looked up or stored. With a per-test map (MUTATION_PERTEST_MAP) a Go file's results are kept per function:
+a function's key is its text, the lines measured, the covering tests the map names, the path and content of each test
+file the leg's selection runs for the file, the settings digest and the tool's version. A mutator call's results are
+read for the lines it was given only (the tool prints the file's other sites as well: see parse_results). The mutator's own cache stays off (--mutate-all): it keys on a function's
 source only.
 
 Prepare. MUTATION_PREPARE_COMMAND in .plan-guard.conf ({file}: the file, shell-quoted) runs in the repo before each
@@ -724,7 +727,13 @@ def run_tool(command: list, repo: Path, env: dict, budget: int):
     return lines, code, elapsed
 
 
-def parse_results(lines: list, only=None):
+def parse_results(lines: list, only=None, wanted=None):
+    """(killed, survived, uncovered, seen) from one mutator call's output. `wanted`: the lines the call was given
+    (--lines); a result on another line is not this call's. mutator prints, after its mutants, the status of every site
+    of the file that has one: each uncovered site whatever --lines says, and each outcome it carries from its history
+    in .metrics/mutate (an earlier call for another tier of the same file, or an earlier run). Read whole, a file
+    measured in two calls reported its first call's sites twice (and counted their kills twice), and a call reported
+    a survivor remembered from a run before its killing test existed (Step 2's U2, 2026-12-17)."""
     killed, survived, uncovered, seen = 0, [], [], set()
     for line in lines:
         hit = RESULT_RE.match(line)
@@ -732,6 +741,8 @@ def parse_results(lines: list, only=None):
             continue
         verdict, file, lineno, desc = hit.group(1), hit.group(2), int(hit.group(3)), hit.group(4)
         if only is not None and file != only:
+            continue
+        if wanted is not None and lineno not in wanted:
             continue
         seen.add("%s:%d %s" % (file, lineno, desc))
         if verdict == "KILLED":
@@ -1247,9 +1258,13 @@ def adapter_tests(adapter, repo: Path, files: list, ids: dict, notes: list) -> d
     return {f: every for f in files}
 
 
+def test_ids(ids: dict, tests: list) -> list:
+    """[[test path, the blob id of its content now]]: what a key holds of the tests a leg runs for a file."""
+    return [[t, ids.get(t) or (path_blob(Path(t)) if os.path.isabs(t) else None)] for t in tests]
+
+
 def result_key(leg_name: str, path: str, ids: dict, tests: list, **parts) -> str:
-    material = dict(parts, format=CACHE_FORMAT, leg=leg_name, file=path, content=ids.get(path),
-                    tests=[[t, ids.get(t) or (path_blob(Path(t)) if os.path.isabs(t) else None)] for t in tests])
+    material = dict(parts, format=CACHE_FORMAT, leg=leg_name, file=path, content=ids.get(path), tests=test_ids(ids, tests))
     return hashlib.sha256(json.dumps(material, sort_keys=True).encode("utf-8")).hexdigest()
 
 
@@ -1381,10 +1396,11 @@ def split_report(report: dict, files: list):
 
 
 def mutation_keys(pg, repo: Path, conf: dict, args, tools: Path, targets: list, groups: dict, changed: dict, env: dict, cache, policy: str = "",
-                  baselines: dict = None) -> dict:
+                  baselines: dict = None, selected: dict = None) -> dict:
     """file -> key, for every file the mutation leg would measure. `baselines`, when given, is filled with file ->
     the key of that file's baseline: what decides whether the unmutated tree passes its tests, and how long that
-    takes (see baseline_command)."""
+    takes (see baseline_command). `selected`, when given, is filled with file -> the test files the leg's selection
+    runs for it, each with the id of its content now (test_ids): the per-function keys hold them too."""
     ids, adapters = content_ids(repo), adapter_fingerprints()
     list_command = project_setting(args.related_tests_command, pg, repo, "RELATED_TESTS_COMMAND")
     tests = related_tests(repo, conf, "mutation", args.test_command, list_command, targets, ids, env, cache.notes)
@@ -1393,6 +1409,8 @@ def mutation_keys(pg, repo: Path, conf: dict, args, tools: Path, targets: list, 
         settings = file_settings(repo, conf, args.test_command, args.coverage_command, path, adapters)
         keys[path] = result_key("mutation", path, ids, tests[path], lines=changed[path], tool=version, settings=settings,
                                 **({"policy": policy} if policy else {}))
+        if selected is not None:
+            selected[path] = test_ids(ids, tests[path])
         if baselines is not None:
             # No lines, no policy: the baseline runs no mutant. The file's bytes, its tests' bytes, the test command and the
             # scripts it runs (in `settings`) decide it; the commit does not, so a box on a new HEAD that touched other files reuses it.
@@ -1567,11 +1585,12 @@ def function_key(path: str, header: str, text: str, tests: list, lines: list, **
     return hashlib.sha256(json.dumps(material, sort_keys=True).encode("utf-8")).hexdigest()
 
 
-def killed_by_line(lines: list, only: str) -> dict:
+def killed_by_line(lines: list, only: str, wanted=None) -> dict:
+    """{line: kills} of one mutator call, for the lines it was given (`wanted`, as parse_results)."""
     out = {}
     for line in lines:
         hit = RESULT_RE.match(line)
-        if hit and hit.group(1) == "KILLED" and hit.group(2) == only:
+        if hit and hit.group(1) == "KILLED" and hit.group(2) == only and (wanted is None or int(hit.group(3)) in wanted):
             out[int(hit.group(3))] = out.get(int(hit.group(3)), 0) + 1
     return out
 
@@ -1716,9 +1735,10 @@ def mutation(args) -> int:
     cap = max_per_line(conf)
     policy = policy_digest(conf, cap)
     bkeys = {}  # file -> the key of its baseline (what mutator times before its mutants), see baseline_command
-    keys = mutation_keys(pg, repo, conf, args, tools, targets, groups, changed, env, cache, policy, bkeys) if cache.folder else {}
+    ftests = {}  # file -> the test files the leg runs for it, with their content ids: part of each of its functions' keys
+    keys = mutation_keys(pg, repo, conf, args, tools, targets, groups, changed, env, cache, policy, bkeys, ftests) if cache.folder else {}
     # per file: the lines no mutant is worth running on, the lines left to measure, and (Go, with a per-test map) the
-    # per-function cache: a function's result is reused while its text and the tests covering it are unchanged
+    # per-function cache: a function's result is reused while its text, the tests covering it and the file's test files are unchanged
     arid, todo, tmaps, fplan = {}, {}, {}, {}
     version = tool_version(tools, "mutator")
     for path in targets:
@@ -1736,8 +1756,11 @@ def mutation(args) -> int:
             if not wanted:
                 continue
             covering = covering_tests(tmaps[path], start, end)
+            # test_files: the map on disk is the one an earlier run left (the prepare command and the baseline rebuild it
+            # later, after the keys), so by itself it cannot say that a test was added or changed since: U2's follow-up
+            # commit added the test that kills a survivor, and the function's key, and so its cached survivor, stayed.
             key = function_key(path, header, "\n".join(source_lines[start - 1:end]), covering,
-                               wanted, tool=version, settings=settings, policy=policy)
+                               wanted, tool=version, settings=settings, policy=policy, test_files=ftests[path])
             hit = cache.get(key) if covering else None  # no mapped test reaches it: only tests of unknown coverage do, and those always run
             hit = hit if isinstance(hit, dict) and isinstance(hit.get("killed"), int) else None
             # a reused function reports its survivors and unreached sites as its run found them: the key (its text and the
@@ -1877,7 +1900,8 @@ def mutation(args) -> int:
                 elif measured_baseline and measured_baseline[0] == 0:  # only a green baseline is kept; a red one stops the leg below
                     cache.put(bkeys[path], [path], {"seconds": measured_baseline[1]})
                     seen_before.update(ran=seen_before["ran"] + 1, seconds=round(measured_baseline[1], 1))
-            k, sv, un, seen = parse_results(run_lines, only=path)
+            wanted = set(item["lines"])  # the tool prints the file's other sites too (see parse_results)
+            k, sv, un, seen = parse_results(run_lines, only=path, wanted=wanted)
             spent["seconds"] += run_elapsed or 0
             spent["mutants"] += k + len(sv) + len(un)
             killed += k
@@ -1896,7 +1920,7 @@ def mutation(args) -> int:
             a["killed"] += k
             a["survived"] += sv
             a["uncovered"] += un
-            for n, count in killed_by_line(run_lines, path).items():
+            for n, count in killed_by_line(run_lines, path, wanted).items():
                 a["by_line"][n] = a["by_line"].get(n, 0) + count
             if a["pending"] == 0 and path not in fplan:
                 fresh.append(([path], {"killed": a["killed"], "survived": a["survived"], "uncovered": a["uncovered"]}))
