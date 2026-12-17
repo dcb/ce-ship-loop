@@ -368,6 +368,12 @@ word, lets a later area's unit be **built** before the earlier areas are tested;
 then refuses its review, verdict and override until their checkpoints are recorded. Use it for
 pieces that need nothing uncommitted (`allow-dependency` records each early start).
 
+`MERGE_FREE_PATHS` (comma-separated globs; an entry ending in `/` is a folder) names files every
+unit only adds to: a table list, a data map, an enum of error codes, a shared message catalogue.
+With `GENERATED_PATHS`, these are never blocked by another unit's claim: each unit edits its own
+worktree, and the later commit merges the additions and regenerates. Give each unit its own range
+in an enum so two additions never take the same value.
+
 ## When the user corrects you
 
 A correction that names a class of defect ("queries in a loop", "it reads everything",

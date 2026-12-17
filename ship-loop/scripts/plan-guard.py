@@ -4431,11 +4431,51 @@ def add_claim(man, unit: str, path: str, kind: str) -> bool:
     return True
 
 
+MERGE_FREE_KEY = "MERGE_FREE_PATHS"
+
+
+def merge_free_globs(man, unit: str) -> list:
+    """Paths no claim ever blocks: lists every unit only adds to, and generated files, which are rebuilt at each merge.
+
+    Each unit edits its own worktree, so a claim guards against a merge conflict, not a lost write. For an
+    append-only list (a table list, a data map, an enum of error codes) or a file regenerated from its sources,
+    that conflict is resolved at the merge, and a claim held by one open unit would stall every other one until it
+    commits. MERGE_FREE_PATHS and GENERATED_PATHS in the repo config name them: comma-separated globs, an entry
+    ending in "/" covering its whole folder.
+    """
+    # The unit's worktree and the run's main checkout: a worktree cut before the setting was added still honours it.
+    repos = [unit_repo(man, unit)]
+    if man.get("repo") and Path(man["repo"]) not in repos:
+        repos.append(Path(man["repo"]))
+    out = []
+    for repo in repos:
+        try:
+            conf = read_repo_config(repo)
+        except Operational:
+            continue
+        for key in (MERGE_FREE_KEY, "GENERATED_PATHS"):
+            out.extend(g.strip() for g in (conf.get(key) or "").split(",") if g.strip() and g.strip() not in out)
+    return out
+
+
+def is_merge_free(path: str, globs) -> bool:
+    path = path.replace("\\", "/").lstrip("/")
+    for glob in globs:
+        if glob.endswith("/") and path.startswith(glob):
+            return True
+        if fnmatch.fnmatch(path, glob):
+            return True
+    return False
+
+
 def claim_conflicts(man, unit: str, paths) -> list:
     open_units = open_claim_units(man)
     claims = active_claims(man)
+    free = merge_free_globs(man, unit)
     conflicts = []
     for path in paths:
+        if is_merge_free(path, free):
+            continue
         for claim in claim_blockers(unit, path, open_units, claims):
             conflicts.append(
                 {"file": path, "unit": claim["unit"], "claimed": claim["path"], "claimed_at": claim["at"]}

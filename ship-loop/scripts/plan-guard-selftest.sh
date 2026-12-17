@@ -3908,6 +3908,16 @@ expect CLAIMED 0 -- "$PY" "$GUARD" claim --run-id clm-run --unit U2 --file ./c.t
 [ "$(jget '["files"]')" = "['c.txt']" ] || fail "claims: paths are normalized"
 expect REFUSED 1 -- "$PY" "$GUARD" claim --run-id clm-run --unit U2 --file ../x.txt
 expect NOT_FOUND 1 -- "$PY" "$GUARD" claim --run-id clm-run --unit U9 --file c.txt
+# A merge-free path (MERGE_FREE_PATHS or GENERATED_PATHS: lists every unit adds to, generated files) is claimed by both.
+cp "$CLM/.plan-guard.conf" "$WORK/clm-conf.bak" 2>/dev/null || : >"$WORK/clm-conf.bak"
+printf 'MERGE_FREE_PATHS=lists/,codes.txt\nGENERATED_PATHS=gen/*.go\n' >>"$CLM/.plan-guard.conf"
+expect CLAIMED 0 -- "$PY" "$GUARD" claim --run-id clm-run --unit U1 --file lists/tables.txt --file codes.txt --file gen/m.go --file d.txt
+expect CLAIMED 0 -- "$PY" "$GUARD" claim --run-id clm-run --unit U2 --file lists/tables.txt --file codes.txt --file gen/m.go
+expect CLAIM_CONFLICT 1 -- "$PY" "$GUARD" claim --run-id clm-run --unit U2 --file d.txt
+cp "$WORK/clm-conf.bak" "$CLM/.plan-guard.conf"; [ -s "$CLM/.plan-guard.conf" ] || rm -f "$CLM/.plan-guard.conf"
+expect CLAIM_CONFLICT 1 -- "$PY" "$GUARD" claim --run-id clm-run --unit U2 --file codes.txt
+expect CLAIM_RELEASED 0 -- "$PY" "$GUARD" claim --run-id clm-run --unit U1 --file lists/tables.txt --file codes.txt --file gen/m.go --file d.txt --release --reason "merge-free test"
+expect CLAIM_RELEASED 0 -- "$PY" "$GUARD" claim --run-id clm-run --unit U2 --file lists/tables.txt --file codes.txt --file gen/m.go --release --reason "merge-free test"
 expect CLAIMS 0 -- "$PY" "$GUARD" claims --run-id clm-run --unit U2
 [ "$(jget '["claims"].__len__()')" = "2" ] || fail "claims: U2 holds b.txt and c.txt"
 # result claims what the worker reported; a conflict refuses and records nothing.
