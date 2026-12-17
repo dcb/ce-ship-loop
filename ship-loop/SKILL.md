@@ -363,7 +363,10 @@ When the last unit of an area is committed:
 
 `CHECKPOINT` in `.plan-guard.conf`: `area` (default) is the above; `user` also stops the
 turn at each area for the user's decision (pass their words with `--approval`), for a
-user who asks for that; `none` turns the area gate off.
+user who asks for that; `none` turns the area gate off. `EARLY_BUILD=on`, only on the user's
+word, lets a later area's unit be **built** before the earlier areas are tested; the controller
+then refuses its review, verdict and override until their checkpoints are recorded. Use it for
+pieces that need nothing uncommitted (`allow-dependency` records each early start).
 
 ## When the user corrects you
 

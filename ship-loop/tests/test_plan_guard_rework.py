@@ -624,6 +624,31 @@ class PlanCheck(Harness):
         self.assertEqual(self.locked_areas(plan_with_headings())[0], "LOCKED")
         self.assertEqual(self.packet("U3")[0], "PREPARED")
 
+    def test_early_build_starts_a_later_unit_but_holds_its_review_verdict_and_override(self):
+        self.conf("EARLY_BUILD=on\n")
+        self.commit("conf")
+        self.assertEqual(self.locked_areas(plan_with_headings())[0], "LOCKED")
+        self.assertEqual(self.packet("U3")[0], "PREPARED")
+        held = (["spawn", "--role", "review"], ["spawn", "--role", "repair"],
+                ["verdict"], ["override", "--reason", "just land it"])
+        for extra in held:
+            word, body, rc, _ = self.guard(extra[0], "--run-id", "ar", "--unit", "U3", *extra[1:])
+            self.assertEqual((word, rc, (body or {}).get("area")), ("CHECKPOINT_NEEDED", 1, "Setup"), extra)
+        self.assertFalse(self.manifest_of("ar")["unit_state"]["U3"].get("commit_token"))
+        self.commit_unit("U1", "a.txt")
+        self.commit_unit("U2", "b.txt")
+        self.assertEqual(self.checkpoint("Setup")[0], "CHECKPOINT")
+        word, _, rc, err = self.guard("spawn", "--run-id", "ar", "--unit", "U3", "--role", "review")
+        self.assertEqual(rc, 0, (word, err))
+
+    def test_early_build_off_or_unset_keeps_the_gate_and_a_bad_value_is_refused(self):
+        for text, want in (("EARLY_BUILD=off\n", "CHECKPOINT_NEEDED"), ("EARLY_BUILD=maybe\n", "REFUSED")):
+            self.conf(text)
+            self.commit("conf " + want)
+            run = "r" + want[:3].lower()
+            self.assertEqual(self.locked_areas(plan_with_headings(), run)[0], "LOCKED")
+            self.assertEqual(self.packet("U3", run)[0], want)
+
     def test_a_bad_checkpoint_setting_is_refused_not_ignored(self):
         self.conf("CHECKPOINT=sometimes\n")
         self.commit("conf")

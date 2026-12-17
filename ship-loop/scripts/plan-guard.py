@@ -190,6 +190,9 @@ DEFAULT_AREA = "all"
 AREA_MAX_KEY, DEFAULT_AREA_MAX_UNITS = "AREA_MAX_UNITS", 12
 CHECKPOINT_KEY, DEFAULT_CHECKPOINT = "CHECKPOINT", "area"
 CHECKPOINT_MODES = ("area", "user", "none")
+# EARLY_BUILD=on (the user's choice): a unit of a later area may be built before the earlier
+# areas are tested. Its review, verdict and override wait for their checkpoints instead.
+EARLY_BUILD_KEY = "EARLY_BUILD"
 CHECKPOINT_REPORT_MIN_CHARS = 200
 AREA_REPORTS_DIR = "areas"
 IMPLEMENTATION_UNITS_HEADING = "implementation units"
@@ -2518,6 +2521,15 @@ def checkpoint_mode(repo: Path) -> str:
     return raw
 
 
+def early_build(repo: Path) -> bool:
+    raw = (read_repo_config(repo).get(EARLY_BUILD_KEY) or "off").strip().lower()
+    if raw not in BOOLEAN_SPELLINGS:
+        raise Operational(
+            "REFUSED", "%s in %s must be on or off, got %r" % (EARLY_BUILD_KEY, repo / CONFIG_REL, raw)
+        )
+    return BOOLEAN_SPELLINGS[raw]
+
+
 def plan_check_problems(text: str) -> list:
     """The required level-2 headings of the plan check that are missing or empty."""
     lines = text.splitlines()
@@ -2796,7 +2808,8 @@ def checkpoint_view(record):
 
 
 def require_earlier_checkpoints(man, unit: str) -> None:
-    """CHECKPOINT=area: no unit starts while an earlier area of the run has no accepted checkpoint."""
+    """CHECKPOINT=area: no unit starts while an earlier area of the run has no accepted checkpoint.
+    With EARLY_BUILD=on a unit may start, but nothing of it is reviewed, certified or overridden."""
     if checkpoint_mode(Path(man["repo"])) == "none":
         return
     areas = areas_of(man)
@@ -2979,7 +2992,8 @@ def cmd_packet(args):
             {"unmet_dependencies": blocking, "allowed_dependencies": sorted(allowed)},
         )
 
-    require_earlier_checkpoints(man, args.unit)
+    if not early_build(Path(man["repo"])):
+        require_earlier_checkpoints(man, args.unit)
     missing = [name for name in PACKET_SECTIONS if name not in parsed["sections"]]
     parts = [
         "<!-- plan-guard packet: do not edit; regenerate with plan-guard.py packet -->",
@@ -3739,6 +3753,7 @@ def cmd_spawn(args):
     """Register one review, repair, takeover or verify agent before it runs."""
     man = load_manifest(args.run_id)
     require_briefed(man, args.unit, "registering an agent for it")
+    require_earlier_checkpoints(man, args.unit)
     state = unit_state(man, args.unit)
     loop, role = loop_state(state), args.role
     recovery = loop_recovery(args.run_id, args.unit, state)
@@ -5100,6 +5115,7 @@ def cmd_read(args):
 
 def cmd_verdict(args):
     man = load_manifest(args.run_id)
+    require_earlier_checkpoints(man, args.unit)
 
     # Checked before the file is even read, and for any verdict rather than
     # only a drifting one. "verdict returns an escalation word instead of
@@ -5375,6 +5391,7 @@ def cmd_reopen(args):
 
 def cmd_override(args):
     man = load_manifest(args.run_id)
+    require_earlier_checkpoints(man, args.unit)
     state = unit_state(man, args.unit)
     token = mint_token(
         args.run_id,
