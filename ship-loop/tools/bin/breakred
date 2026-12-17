@@ -20,12 +20,16 @@
 #   untracked files that are not ignored), applies the change there, and runs
 #   CMD with that worktree (the same subfolder you are in) as working directory
 #   and BREAKRED_TREE set to its root. It removes the worktree afterwards.
-#   Dependency folders named in BREAKRED_LINK (default "node_modules vendor")
+#   Paths named in BREAKRED_LINK (default "node_modules vendor"; nested paths such as
+#   webclient/node_modules and ignored files a test needs, such as its secrets, may be added)
 #   are symlinked from the main tree when present and not in the checkout.
+#   CMD runs once in the copy BEFORE the change and must pass: a copy that lacks something the
+#   test needs would fail for that reason, and that failure proves nothing.
 # Prints the change applied and CMD's exit code, then "red as expected" when
 # CMD failed or "STILL GREEN: the test does not see this line" when it passed.
 # Exit codes: 0 red as expected, 1 still green, 2 error (no unique match, lock
-# timeout, refused restore, not a git repository, a signal), 64 usage.
+# timeout, refused restore, CMD already failing in the copy, not a git
+# repository, a signal), 64 usage.
 
 . "$(dirname "$(readlink -f "$0")")/_conf.sh"
 export LC_ALL=C
@@ -131,9 +135,15 @@ else
   git -C "$top" diff HEAD --quiet || git -C "$top" diff HEAD --binary | git -C "$wt" apply --whitespace=nowarn - || { echo "breakred: could not copy the tracked changes" >&2; exit 2; }
   git -C "$top" ls-files -z --others --exclude-standard | tar -C "$top" --null -T - -cf - | tar -C "$wt" -xf -
   for d in ${BREAKRED_LINK-node_modules vendor}; do
-    [ -e "$top/$d" ] && [ ! -e "$wt/$d" ] && ln -s "$top/$d" "$wt/$d"
+    [ -e "$top/$d" ] && [ ! -e "$wt/$d" ] && mkdir -p "$(dirname "$wt/$d")" && ln -s "$top/$d" "$wt/$d"
   done
   exec {lockfd}>&-; lockfd=
+  BREAKRED_TREE="$wt" run_cmd "$wt/$sub" "$@"; rc=$?
+  if [ "$rc" -ne 0 ]; then
+    echo "breakred: PROVES NOTHING: the command already fails in the copy without the change (exit $rc). Name what the copy lacks in BREAKRED_LINK, or run without --copy" >&2
+    exit 2
+  fi
+  echo "breakred: green in the copy before the change"
   if ! out=$("$replace_bin" "$wt/$rel" --old "$old" --new "$new" 2>&1); then
     printf '%s\n' "$out" >&2; exit 2
   fi

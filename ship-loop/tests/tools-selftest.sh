@@ -502,6 +502,16 @@ C
   ok "breakred --copy: CMD runs in the same subfolder of the copy" eq "$?" 0
   breakred src.txt --old nothere --new x --copy -- true >/dev/null 2>&1; ok "breakred --copy: no unique match exits 2" eq "$?" 2
   ok "breakred --copy: a failed run leaves no worktree" eq "$(git worktree list | wc -l)" 1
+  # a file git ignores (a secret, a local setting) is not in the copy: the failure it causes is not a red proof
+  printf 'secret/\n' >> .gitignore; mkdir -p conf/secret; printf 'k\n' > conf/secret/key
+  out=$(breakred src.txt --old value=1 --new value=2 --copy -- sh -c 'test -f conf/secret/key && ./chk.sh' 2>&1); rc=$?
+  ok "breakred --copy: a command that fails without the change exits 2" eq "$rc" 2
+  ok "breakred --copy: it says the run proves nothing, never red as expected" has "$out" "PROVES NOTHING"
+  ok "breakred --copy: no red verdict when the copy is incomplete" lacks "$out" "red as expected"
+  ok "breakred --copy: that refusal leaves no worktree" eq "$(git worktree list | wc -l)" 1
+  out=$(BREAKRED_LINK="node_modules conf/secret" breakred src.txt --old value=1 --new value=2 --copy -- sh -c 'test -f conf/secret/key && ./chk.sh' 2>&1); rc=$?
+  ok "breakred --copy: a nested path in BREAKRED_LINK is linked, and the test is red for the change" eq "$rc:$(grep -c 'red as expected' <<<"$out")" "0:1"
+  ok "breakred --copy: removing the copy leaves the linked folder alone" eq "$(cat conf/secret/key)" k
   cd "$tmp" || exit 1
 fi
 
