@@ -33,6 +33,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from collections import Counter
@@ -217,7 +218,8 @@ LOCK_POLL_SECONDS = 0.05
 # Commands that name no run. hook-check names none either, but it does write
 # (the heartbeat and reaping), so cmd_hook_check takes the locks it needs
 # itself once it knows which run it resolved.
-UNLOCKED_COMMANDS = ("check-citations", "check-workflow", "hook-check")
+# candidate-check locks only to read and publish, never across project commands.
+UNLOCKED_COMMANDS = ("check-citations", "check-workflow", "hook-check", "candidate-check")
 
 # One unit's life. The edges are the unit stage machine in the plan's
 # High-Level Technical Design, and nothing else is a legal move.
@@ -1722,11 +1724,15 @@ def read_repo_config(repo: Path) -> dict:
     path = repo / CONFIG_REL
     if not path.exists():
         return {}
-    conf = {}
     try:
         text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         raise Operational("REFUSED", "%s is not readable text (%s)" % (path, exc))
+    return parse_repo_config(path, text)
+
+
+def parse_repo_config(path: Path, text: str) -> dict:
+    conf = {}
     for lineno, raw in enumerate(text.splitlines(), 1):
         line = raw.strip()
         if not line or line.startswith("#"):
@@ -4708,8 +4714,9 @@ def cmd_claims(args):
     if args.unit:
         # What a commit of this unit may take: the same set the commit-msg hook checks.
         state = (man.get("unit_state") or {}).get(args.unit) or {}
+        detail["declared"] = unit_declared(man, args.unit)
         detail["covered"] = sorted(
-            set(unit_declared(man, args.unit) + own_claimed(man, args.unit) + list(state.get("auto_allowed") or {}))
+            set(detail["declared"] + own_claimed(man, args.unit) + list(state.get("auto_allowed") or {}))
         )
     return "CLAIMS", detail
 
@@ -5521,6 +5528,93 @@ def cmd_release_flight(args):
     return abandon_flight(load_manifest(args.run_id), args.unit)
 
 
+def candidate_spec(repo):
+    """Read the command and hash the same snapshot, including setup and project settings."""
+    path = repo / CONFIG_REL
+    try:
+        raw = path.read_bytes()
+        conf = parse_repo_config(path, raw.decode("utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeDecodeError) as exc:
+        raise Operational("REFUSED", "cannot read %s (%s)" % (path, exc))
+    command = conf.get("CANDIDATE_CHECK_COMMAND", "").strip()
+    if not command:
+        return None
+    return {"command": command, "setup": conf.get("CANDIDATE_SETUP", ""),
+            "config_sha256": sha256_bytes(raw)}
+
+
+def candidate_key(repo, spec):
+    return {"tree": git(repo, "write-tree").strip(), "parent": git(repo, "rev-parse", "HEAD").strip(),
+            "command_sha256": sha256_text(spec["command"]), "config_sha256": spec["config_sha256"]}
+
+
+def run_candidate(repo, commit, key, spec):
+    # Never let the temporary index, or the original checkout, follow git into the copy.
+    env = os.environ.copy()
+    for name in git(repo, "rev-parse", "--local-env-vars").splitlines():
+        env.pop(name, None)
+    env.update(CANDIDATE_BASE=key["parent"], CANDIDATE_TREE=key["tree"],
+               CANDIDATE_COMMIT=commit, CANDIDATE_SOURCE=str(repo))
+
+    def interrupted(signum, frame):
+        raise Operational("REFUSED", "candidate check interrupted (signal %d)" % signum)
+
+    with tempfile.TemporaryDirectory(prefix="ship-candidate-", dir=env.get("TMPDIR")) as tmp:
+        wt = Path(tmp).resolve() / "tree"
+        previous = {s: signal.signal(s, interrupted) for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+        try:
+            subprocess.run(["git", "worktree", "add", "-q", "--detach", str(wt), commit],
+                           cwd=repo, env=env, check=True)
+            for step in ("setup", "command"):
+                if not spec[step]:
+                    continue
+                proc = subprocess.Popen(["sh", "-c", spec[step]], cwd=wt, env=env,
+                                        stdout=sys.stderr, start_new_session=True)
+                try:
+                    rc = proc.wait()
+                except Operational:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    proc.wait()
+                    raise
+                if rc:
+                    raise Operational("REFUSED", "candidate %s failed (exit %d)" % (step, rc))
+        finally:
+            for s, handler in previous.items():
+                signal.signal(s, handler)
+            subprocess.run(["git", "worktree", "remove", "--force", str(wt)],
+                           cwd=repo, env=env, check=True)
+
+
+def cmd_candidate_check(args):
+    repo = repo_toplevel(Path.cwd())
+    with run_lock(args.run_id):
+        man = load_manifest(args.run_id)
+        if repo != unit_repo(man, args.unit).resolve():
+            raise Operational("REFUSED", "run ship-commit from the unit checkout")
+        spec = candidate_spec(repo)
+        if not spec:
+            raise Operational("REFUSED", "candidate command missing, retry ship-commit")
+        key = candidate_key(repo, spec)
+        if git(repo, "show", "-s", "--format=%T %P", args.commit).split() != [key["tree"], key["parent"]]:
+            raise Operational("REFUSED", "candidate tree or parent changed, retry ship-commit")
+        if unit_state(man, args.unit).get("candidate_pass") == key:
+            return "CANDIDATE_REUSED", key
+    try:
+        run_candidate(repo, args.commit, key, spec)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise Operational("REFUSED", "candidate worktree check failed (%s)" % exc)
+    with run_lock(args.run_id):
+        man = load_manifest(args.run_id)
+        if candidate_spec(repo) != spec or candidate_key(repo, spec) != key:
+            raise Operational("REFUSED", "candidate changed while checking, retry ship-commit")
+        unit_state(man, args.unit)["candidate_pass"] = key
+        save_manifest(man)
+    return "CANDIDATE_PASSED", key
+
+
 def cmd_commit_token(args):
     man = load_manifest(args.run_id)
     state = man.get("unit_state", {}).get(args.unit, {})
@@ -5533,7 +5627,10 @@ def cmd_commit_token(args):
             "land uncertified, plan-guard.py override --run-id %s --unit %s --reason "
             "\"<why>\"" % (args.unit, args.run_id, args.unit, args.run_id, args.unit),
         )
-    return "TOKEN", {"unit": args.unit, "commit_token": token, "source": state.get("token_source")}
+    detail = {"unit": args.unit, "commit_token": token, "source": state.get("token_source")}
+    if detail["source"] != "override" and candidate_spec(unit_repo(man, args.unit)):
+        detail["candidate_required"] = True
+    return "TOKEN", detail
 
 
 def cmd_reopen(args):
@@ -8078,6 +8175,20 @@ def cmd_hook_check(args):
         return 1
     if staged_claim_refusal(man, unit, repo, run_id):
         return 1
+    state = man["unit_state"][unit]
+    if state.get("token_source") != "override":
+        spec = candidate_spec(repo)
+        # A manual commit can leave an edited or deleted config out of its index.
+        # That must not switch off the check the proposed tree still requires.
+        if not spec:
+            indexed = git(repo, "show", ":" + CONFIG_REL, check=False)
+            if parse_repo_config(repo / CONFIG_REL, indexed).get("CANDIDATE_CHECK_COMMAND", "").strip():
+                sys.stderr.write("plan-guard: restore the indexed candidate command and run ship-commit\n")
+                return 1
+        if spec and state.get("candidate_pass") != candidate_key(repo, spec):
+            sys.stderr.write("plan-guard: no matching candidate pass for %s. Run ship-commit "
+                             "--run-id %s --unit %s --message-file <file>\n" % (unit, run_id, unit))
+            return 1
     return check_staged_blobs(man, run_id, unit, repo)
 
 
@@ -8477,6 +8588,12 @@ def build_parser():
     p.add_argument("--run-id", required=True)
     p.add_argument("--unit", required=True)
     p.set_defaults(func=cmd_commit_token)
+
+    p = sub.add_parser("candidate-check", help="internal: check ship-commit's temporary index")
+    p.add_argument("--run-id", required=True)
+    p.add_argument("--unit", required=True)
+    p.add_argument("--commit", required=True)
+    p.set_defaults(func=cmd_candidate_check)
 
     p = sub.add_parser(
         "strike-round",

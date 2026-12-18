@@ -3,8 +3,12 @@
 # shared tree broken.
 #
 # Usage:
-#   breakred FILE --old TEXT --new TEXT [--copy] -- CMD [ARGS...]
+#   breakred FILE --old TEXT --new TEXT [--copy] [--ran LINE --assert TEXT] -- CMD [ARGS...]
 # TEXT is literal and must match exactly once (the same rules as `replace`).
+# For evidence, name the test's exact run line and a unique literal from its
+# failed assertion. Require green before and after, and that line on every
+# run. A missing test or unrelated failure exits 2. Without both options the
+# legacy exit-code probe cannot establish which assertion failed.
 # Default mode: takes the tree lock <git common dir>/ship-tree.lock exclusively
 #   (flock; waits up to BREAKRED_LOCK_WAIT seconds, default 600), saves FILE,
 #   applies the change, runs CMD, and restores FILE on every exit (normal end,
@@ -25,8 +29,7 @@
 #   are symlinked from the main tree when present and not in the checkout.
 #   CMD runs once in the copy BEFORE the change and must pass: a copy that lacks something the
 #   test needs would fail for that reason, and that failure proves nothing.
-# Prints the change applied and CMD's exit code, then "red as expected" when
-# CMD failed or "STILL GREEN: the test does not see this line" when it passed.
+# Prints the change, CMD's output and the verdict. Exit 2 means no proof.
 # Exit codes: 0 red as expected, 1 still green, 2 error (no unique match, lock
 # timeout, refused restore, CMD already failing in the copy, not a git
 # repository, a signal), 64 usage.
@@ -36,17 +39,22 @@ export LC_ALL=C
 
 [ $# -ge 1 ] && [ "$1" != -h ] && [ "$1" != --help ] || usage_exit "$0"
 file="$1"; shift
-old=; new=; have_old=0; have_new=0; copy=0
+old=; new=; have_old=0; have_new=0; copy=0; ran=; assertion=; log=
 while [ $# -gt 0 ]; do
   case "$1" in
     --old) [ $# -ge 2 ] || usage_exit "$0"; old="$2"; have_old=1; shift 2 ;;
     --new) [ $# -ge 2 ] || usage_exit "$0"; new="$2"; have_new=1; shift 2 ;;
     --copy) copy=1; shift ;;
+    --ran) [ -n "${2:-}" ] || usage_exit "$0"; ran="$2"; shift 2 ;;
+    --assert) [ -n "${2:-}" ] || usage_exit "$0"; assertion="$2"; shift 2 ;;
     --) shift; break ;;
     *) usage_exit "$0" ;;
   esac
 done
 [ "$have_old" = 1 ] && [ "$have_new" = 1 ] && [ $# -ge 1 ] || usage_exit "$0"
+if [ -n "$ran$assertion" ]; then
+  [ -n "$ran" ] && [ -n "$assertion" ] || usage_exit "$0"
+fi
 [ -f "$file" ] || { echo "breakred: no such file: $file" >&2; exit 2; }
 command -v "$1" >/dev/null 2>&1 || { echo "breakred: command not found: $1" >&2; exit 2; }
 top=$(git rev-parse --show-toplevel 2>/dev/null) || { echo "breakred: not inside a git repository" >&2; exit 2; }
@@ -82,6 +90,7 @@ restore() {
 cleanup() {
   stop_child
   restore
+  [ -z "$log" ] || rm -f -- "$log" "$log.orig"
   if [ -n "$wt" ]; then
     git -C "$top" worktree remove --force "$wt" >/dev/null 2>&1
     rm -rf -- "$wt"
@@ -111,8 +120,32 @@ run_cmd() { # $1 = directory; runs in its own process group so a signal reaches 
   return $rc
 }
 
+observed_run() {
+  if [ -z "$ran" ]; then run_cmd "$@"; return $?; fi
+  local status
+  run_cmd "$@" >"$log" 2>&1; status=$?
+  cat "$log"
+  if ! grep -Fxq -- "$ran" "$log"; then
+    if [ "$status" = 0 ]; then
+      echo "breakred: PROVES NOTHING: target did not run ($ran)" >&2
+    else
+      echo "breakred: PROVES NOTHING: command failed before the target ran ($ran, exit $status)" >&2
+    fi
+    exit 2
+  fi
+  return "$status"
+}
+
+require_green() {
+  observed_run "$@" && ! grep -Fq -- "$assertion" "$log" && return 0
+  echo "breakred: PROVES NOTHING: unchanged target failed or already printed the assertion" >&2
+  exit 2
+}
+
+if [ -n "$ran" ]; then log=$(mktemp "${TMPDIR:-/tmp}/breakred-log.XXXXXX") || exit 2; fi
 if [ "$copy" = 0 ]; then
   take_lock -x
+  [ -z "$ran" ] || require_green "$PWD" "$@"
   target=$(readlink -f -- "$file")
   saved=$(mktemp "$(dirname "$lock")/breakred-saved.XXXXXX") || { echo "breakred: cannot save the file" >&2; exit 2; }
   cat -- "$target" > "$saved"
@@ -124,7 +157,7 @@ if [ "$copy" = 0 ]; then
   fi
   mut_hash=$(hash_of "$target")
   printf 'breakred: change applied\n%s\n' "$out"
-  run_cmd "$PWD" "$@"; rc=$?
+  observed_run "$PWD" "$@"; rc=$?
   restore
 else
   take_lock -s
@@ -138,7 +171,13 @@ else
     [ -e "$top/$d" ] && [ ! -e "$wt/$d" ] && mkdir -p "$(dirname "$wt/$d")" && ln -s "$top/$d" "$wt/$d"
   done
   exec {lockfd}>&-; lockfd=
-  BREAKRED_TREE="$wt" run_cmd "$wt/$sub" "$@"; rc=$?
+  if [ -n "$ran" ]; then
+    BREAKRED_TREE="$wt" require_green "$wt/$sub" "$@"
+    cp -- "$wt/$rel" "$log.orig" || exit 2
+    rc=0
+  else
+    BREAKRED_TREE="$wt" run_cmd "$wt/$sub" "$@"; rc=$?
+  fi
   if [ "$rc" -ne 0 ]; then
     echo "breakred: PROVES NOTHING: the command already fails in the copy without the change (exit $rc). Name what the copy lacks in BREAKRED_LINK, or run without --copy" >&2
     exit 2
@@ -148,10 +187,24 @@ else
     printf '%s\n' "$out" >&2; exit 2
   fi
   printf 'breakred: change applied in the copy %s\n%s\n' "$wt" "$out"
-  BREAKRED_TREE="$wt" run_cmd "$wt/$sub" "$@"; rc=$?
+  BREAKRED_TREE="$wt" observed_run "$wt/$sub" "$@"; rc=$?
 fi
 
 [ "$restore_failed" = 0 ] || exit 2
 echo "breakred: command exit code $rc"
-if [ "$rc" -ne 0 ]; then echo "breakred: red as expected"; exit 0; fi
+if [ "$rc" -ne 0 ]; then
+  if [ -n "$ran" ]; then
+    if ! grep -Fq -- "$assertion" "$log"; then
+      echo "breakred: PROVES NOTHING: command failed without the target assertion" >&2
+      exit 2
+    fi
+    if [ "$copy" = 1 ]; then
+      cp -- "$log.orig" "$wt/$rel" || exit 2
+      BREAKRED_TREE="$wt" require_green "$wt/$sub" "$@"
+    else
+      require_green "$PWD" "$@"
+    fi
+  fi
+  echo "breakred: red as expected"; exit 0
+fi
 echo "breakred: STILL GREEN: the test does not see this line"; exit 1

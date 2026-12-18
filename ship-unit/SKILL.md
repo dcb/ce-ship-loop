@@ -110,8 +110,8 @@ Every builder and reviewer brief quotes this section verbatim.
   state-table row, or a surviving mutant in critical code.
 - **R7.** Test support used by more than one area (rigs, factories, seed rows, database
   setup) lives in the project's shared fixtures, not in a copy per area.
-- **R8.** A test shown green proves something only if it was also shown red: without the
-  code it covers (through the project's break-to-red helper), or before the fix.
+- **R8.** Show the target assertion fail before the fix or with its guard removed, then
+  pass after restoration. Use `breakred` with `--ran` and `--assert` for a deliberate break.
 - **R9.** Tests on tiny data do not prove data access. Volume, data read and time are
   proven by the acceptance check on realistic data (Step 7), never by a unit test.
 
@@ -264,13 +264,16 @@ unit ships and which files it touches, and continue.
 # Step 4: build
 
 **Tier A**: spawn a `builder` (resolved as above) with the `Agent` tool,
-`subagent_type: "general-purpose"`, never `fork`. The brief is a file that starts from the
-run's brief template (`ship-loop/references/run-tooling.md` section 7) and holds:
+`subagent_type: "general-purpose"`, never `fork`. Fill every builder brief through
+`brief-fill` as in `ship-loop/references/role-briefs.md`. Include the run template and:
 
 - the packet path and its contents, verbatim; the design note path; never the spec in
   your own words;
 - the Scope and Test discipline sections above, verbatim;
-- the project review checklist's path, as requirements;
+- the project checklist path and matching rows as requirements. Carry the open-items list
+  from brief to brief and in each result until closed. For every held patch, missing route,
+  unallocated number or outside dependency give owner, required approval or allocation,
+  exact closing check and disposition. Write “none” if empty;
 - "Build exactly the design note. If it cannot be built as written (a column that does not
   exist, a statement that cannot use the named key, two rules that contradict), stop and
   report with the evidence. Where the brief is silent on a business rule, stop and ask.
@@ -283,10 +286,13 @@ run's brief template (`ship-loop/references/run-tooling.md` section 7) and holds
   red only through the break-to-red helper or in a copy;
 - **self-check before review**: the mutation leg scoped to the files it changed (300 s at
   every rigor; the final quality leg runs the full box and reuses what the cache measured); kill each survivor with a test or list it as an equivalent in
-  the controller's `file:line` format with why; `breakred` for each new refusal;
+  the controller's `file:line` format with why. For each new refusal use
+  `breakred FILE --old X --new Y --copy --ran LINE --assert TEXT -- CMD`. Record the guard removed, exact failed
+  assertion and restored pass. For races record the competing operation, observed wait
+  at the intended lock and committed results in both orders;
 - **before reporting**: the affected tests through the project's impact-aware runner, the
-  acceptance command for this unit, and the project's finish tool; their output in the
-  return;
+  acceptance command for this unit and the project's finish tool. Return their output and
+  the measured query inventory (design note §1) in the result's evidence;
 - the closing line: "Return at most 15 lines; the detail goes in your result/findings file."
   (every brief you write ends with it: builder, repair, review, takeover, verify, scout);
 - the return shape: `ce-work/references/implementation-result-schema.json`, enforced by
@@ -308,7 +314,9 @@ onto whatever took its files.
 Write the builder's report to the result file yourself and run
 `plan-guard.py result --run-id <id> --unit <U> --file <json>`. Then inspect the tree
 (`git status`, `git diff` against the reported paths): where the report and the tree
-disagree, the tree wins. A new test or fixture beside a declared file, and files matching
+disagree, the tree wins. Before review reconcile the inventory with every changed access
+and run the open items' closing checks on the combined change. A required gap blocks review.
+A new test or fixture beside a declared file, and files matching
 `AUTO_ALLOW_GENERATED`, are accepted and listed by the audit; an edit to an existing test
 never is. **`SCOPE_EXPANSION` halts the unit**: authorize it with a logged decision, or
 re-brief without it.
@@ -395,9 +403,9 @@ that the reviewer was not a fresh context.
 
 **Root-fix every blocking finding** with `root-fix`: the real cause at `file:line`,
 WHAT/WHY/WHERE, no band-aids (silent swallow, guard without a cause, hardcoded fallback).
-Findings in one flow go into one repair. A repair brief gives, per finding, the file and
-line, the cause you traced, and the test that shows it; the builder applies the fix, it
-does not re-diagnose. Fix rounds resume the unit's builder (`SendMessage`), except: a
+Group findings by flow. Fill each repair brief through `brief-fill --role repair` as in
+`role-briefs.md`, with the open items, location, traced cause and failing case. The builder
+flags contradictory evidence. Fix rounds resume the unit's builder (`SendMessage`), except: a
 `drift` verdict, `REPEATING` with route `new-builder`, a builder whose context was
 compacted, or a fix in another unit's files; those get a new builder. Record every repair
 with `spawn --role repair` first. The reviewer is never resumed.
@@ -406,8 +414,8 @@ with `spawn --role repair` first. The reviewer is never resumed.
 finding it names is one instance of a class, and the next round finds its siblings (U12: unused
 columns in round 1, more in round 2; the plan seed wrong in rounds 1, 2 and 3). For every
 blocking finding, the repair brief names its class and the sweep that finds every instance in
-the unit's diff (a grep, a query over the plans, a run of a project check), and the repair
-fixes every instance the sweep finds, listed in the result. After each round, before the next
+the unit's diff and adjacent paths. Return the search used, every match, the change or
+reason for leaving each, and a test catching the next variant. After each round, before the next
 review starts, the orchestrator compares the round's classes with the earlier rounds' and the
 earlier units' (`<run dir>/reviews/`): a class seen before gets a guard that fails on its own
 (a test, a lint rule, a shared helper, proven both ways) or a review-checklist line, through
@@ -415,7 +423,9 @@ the driver, and a row in the design note's failure or lifetimes table. A class t
 after its guard exists means the guard is wrong: fix the guard.
 
 **Verify in proportion.** Each round: build, the affected tests, and a red-before-green
-check (R8) for every test added or whose target changed. Once, before the verdict: the
+check (R8) for every test added or whose target changed. Report the guard removed or fault
+restored, failed assertion and restored pass as in Step 4. For races show the observed wait
+and committed result in both orders. Once, before the verdict: the
 full affected suite, lint and types against the run's base, and the acceptance check.
 
 **The loop ends by rule, and there is no fourth review.** Review is sampling: a fresh
@@ -527,7 +537,9 @@ driver).
 1. **Read the final diff yourself** (the unit orchestrator; standalone: you) and record it:
    `plan-guard.py read --run-id <id> --unit <U> --note "<what you checked>"` (at least 120
    characters, a few sentences: the data each statement reads, the states handled, what you would refuse).
-   Any later change to the unit's files needs a new read.
+   Reconcile the open-items list against the final tree. Check each owner and disposition,
+   rerun the exact closing check after a merge or patch and carry unresolved items into
+   the next brief. Required items block the verdict. Later file changes need a new read.
 2. **Verdict**: `plan-guard.py verdict --run-id <id> --unit <U>` takes the reviewer's
    submitted verdict. It refuses a stale plan digest, a `conforms` that contradicts its own
    findings, an open blocking round, an unclean or missing acceptance leg, and a missing
@@ -537,17 +549,18 @@ driver).
    (`plan-guard.py claims --run-id <id> --unit <U>`), never `git add -A`. One call does it:
    `tools/bin/ship-commit --run-id <id> --unit <U> --message-file <file> [--coauthor "Name <email>"]`
    takes the token, refuses (and lists) any changed path the unit does not cover, commits exactly
-   those paths through a temporary index, adds the trailers and the co-author line you give,
-   resets the real index for those paths and prints `<sha> <n> files`; it never pushes. By
-   hand: mirror the repo's commit style; add the two required trailers:
+   those paths through a temporary index and resets the real index for them. With
+   `CANDIDATE_CHECK_COMMAND` set it checks that tree before commit. The hook requires a
+   matching pass. Fix failures and rerun `ship-commit`. It adds the co-author you give and
+   these trailers, also required by hand:
 
    ```
    Plan-Unit: U1
    Ship-Token: <token from plan-guard.py verdict>
    ```
 
-   A refused token means no clean verdict: back to Step 6, never `--no-verify`. A commit
-   that must land without a verdict uses `plan-guard.py override --run-id <id> --unit <U> --reason "<why>"`,
+   A missing token goes back to Step 6, never `--no-verify`. A deliberate exception to
+   verdict and candidate checks uses `plan-guard.py override --run-id <id> --unit <U> --reason "<why>"`,
    which the audit reports. **Never push or create a remote** unless the user says so.
    Never touch the plan file; a scope change is `relock --acknowledge`.
 

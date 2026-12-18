@@ -512,6 +512,32 @@ C
   out=$(BREAKRED_LINK="node_modules conf/secret" breakred src.txt --old value=1 --new value=2 --copy -- sh -c 'test -f conf/secret/key && ./chk.sh' 2>&1); rc=$?
   ok "breakred --copy: a nested path in BREAKRED_LINK is linked, and the test is red for the change" eq "$rc:$(grep -c 'red as expected' <<<"$out")" "0:1"
   ok "breakred --copy: removing the copy leaves the linked folder alone" eq "$(cat conf/secret/key)" k
+  cat > proof.sh <<'PROOF'
+#!/bin/sh
+if grep -qx value=1 src.txt; then echo 'RUN TestGuard'; exit 0; fi
+case "$1" in
+  compile) echo 'build failed'; exit 1 ;;
+  absent) echo 'RUN TestOther'; exit 0 ;;
+  setup) echo 'RUN TestGuard'; echo 'fixture missing'; exit 1 ;;
+  red) echo 'RUN TestGuard'; echo 'wanted refusal' >&2; exit 1 ;;
+esac
+PROOF
+  proof() {
+    breakred src.txt --old value=1 --new value=2 --copy --ran 'RUN TestGuard' --assert 'wanted refusal' -- sh proof.sh "$1" 2>&1
+  }
+  for reason in compile absent setup; do
+    out=$(proof "$reason"); rc=$?
+    ok "breakred: $reason proves nothing" eq "$rc:$(grep -c 'PROVES NOTHING' <<<"$out")" "2:1"
+    ok "breakred: $reason cannot count as red" lacks "$out" "red as expected"
+    case "$reason" in
+      compile) ok "breakred: report failure before target" has "$out" 'failed before the target ran' ;;
+      absent) ok "breakred: report unmatched target" has "$out" 'target did not run' ;;
+      setup) ok "breakred: report missing assertion" has "$out" 'without the target assertion' ;;
+    esac
+  done
+  out=$(proof red); rc=$?
+  ok "breakred: a failed target assertion on stderr is evidence" eq "$rc:$(grep -c 'red as expected' <<<"$out")" "0:1"
+  ok "breakred: show the failed assertion" has "$out" "wanted refusal"
   cd "$tmp" || exit 1
 fi
 
@@ -752,6 +778,30 @@ if sel brieffill; then
   for f in tk vf uo; do ok "brief-fill: the $f brief ends with the closing line" eq "$(tail -n 4 bf/$f.md | grep -c 'Return at most 15 lines')" 1; done
   ok "brief-fill: the review template ends with the closing line" grep -q '^Return at most 15 lines' "$R/review-brief.md"
   ok "brief-fill: the role skeletons carry the closing line" grep -q 'Return at most 15 lines' "$R/role-briefs.md"
+  mkunit_repo "$tmp/lessons" "REVIEW_CHECKLIST=checks.md"
+  cat > lessons/checks.md <<'ROWS'
+- always check this
+- builder paths (applies: web/**, src/**)
+- claimed path (applies: shared/**/*.go)
+- only direct children (applies: *.go)
+- unrelated (applies: other/**)
+ROWS
+  printf '=== BRIEF ===\nBuild.\nReturn at most 15 lines.\n' > lessons/t.md
+  (cd lessons && python3 "$PG" claim --run-id run-lessons --unit U1 --file shared/a.go >/dev/null)
+  fill_role() { (cd lessons && brief-fill t.md --out "$1.md" --role "$1" --run-id run-lessons --unit U1); }
+  for role in builder repair; do
+    out=$(fill_role "$role" 2>&1); rc=$?
+    ok "brief-fill: fills $role" eq "$rc" 0
+    for row in 'always check this' 'builder paths' 'claimed path'; do
+      ok "brief-fill: $role includes $row" grep -qF "$row" "lessons/$role.md"
+    done
+    ok "brief-fill: $role drops unrelated rows" lacks "$(cat "lessons/$role.md" 2>/dev/null)" unrelated
+    ok "brief-fill: $role anchors single stars to a path segment" lacks "$(cat "lessons/$role.md" 2>/dev/null)" 'only direct children'
+    ok "brief-fill: $role preserves closing line" eq "$(tail -1 "lessons/$role.md" 2>/dev/null)" "Return at most 15 lines."
+  done
+  rm lessons/checks.md
+  out=$(fill_role repair 2>&1); rc=$?
+  ok "brief-fill: missing checklist refused and named" eq "$rc:$(grep -c 'checks.md' <<<"$out")" "1:1"
 fi
 
 if sel cpu && sel waitfor; then

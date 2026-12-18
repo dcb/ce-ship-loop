@@ -9,7 +9,9 @@
 # declared files and directories, its claims and its auto-allowed files
 # (plan-guard.py claims). Otherwise it commits exactly those paths through a
 # temporary index (read-tree HEAD, add by path, commit), so the real index is
-# never used for the commit and `git add -A` is never run. The message is
+# never used for the commit and `git add -A` is never run. If configured, prove
+# this tree with CANDIDATE_SETUP and CANDIDATE_CHECK_COMMAND before committing.
+# The message is
 # F, then the trailers Plan-Unit and Ship-Token, then the co-author line if
 # given (no model name is built in). The real index is then reset to HEAD for
 # those paths. Prints one line: <sha> <n> files. Never pushes.
@@ -74,7 +76,8 @@ if [ "${#outside[@]}" -gt 0 ]; then
   exit 1
 fi
 
-tmp=$(mktemp -d "${TMPDIR:-/tmp}/ship-commit.XXXXXX"); trap 'rm -rf "$tmp"' EXIT
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/ship-commit.XXXXXX") || exit 1
+trap 'rm -rf "$tmp"' EXIT
 idx="$tmp/index"
 printf '%s\0' "${paths[@]}" > "$tmp/paths"
 
@@ -85,11 +88,23 @@ tr_args=(--trailer "Plan-Unit: $unit" --trailer "Ship-Token: $token")
 git interpret-trailers --in-place "${tr_args[@]}" "$tmp/msg" || { echo "ship-commit: could not add trailers" >&2; exit 1; }
 
 export GIT_INDEX_FILE="$idx"
-git read-tree HEAD || { echo "ship-commit: read-tree failed" >&2; exit 1; }
+base=$(git rev-parse HEAD) || exit 1
+git read-tree "$base" || { echo "ship-commit: read-tree failed" >&2; exit 1; }
 # --all with a pathspec file takes only these paths (additions, edits and deletions).
 git add --all --pathspec-from-file="$tmp/paths" --pathspec-file-nul || { echo "ship-commit: add failed" >&2; exit 1; }
 if git diff --cached --quiet HEAD; then echo "ship-commit: the paths hold no change against HEAD" >&2; exit 1; fi
 n=$(git diff --cached --name-only HEAD | wc -l | tr -d ' ')
+if printf '%s\n' "$tok_out" | sed -n 2p | jq -e '.candidate_required' >/dev/null; then
+  tree=$(git write-tree) || exit 1
+  candidate=$(git commit-tree "$tree" -p "$base" -F "$tmp/msg") || exit 1
+  # Let the controller tear down its worktree before removing the temporary index.
+  python3 "$(tools_home)/scripts/plan-guard.py" candidate-check --run-id "$run" --unit "$unit" \
+    --commit "$candidate" >"$tmp/check" &
+  check_pid=$!
+  trap 'kill -TERM "$check_pid" 2>/dev/null; wait "$check_pid"; exit 1' INT TERM HUP
+  wait "$check_pid" || exit 1
+  trap - INT TERM HUP
+fi
 git commit -q -F "$tmp/msg" || { echo "ship-commit: git commit refused (see above); the real index is unchanged" >&2; exit 1; }
 sha=$(git rev-parse --short=12 HEAD)
 unset GIT_INDEX_FILE

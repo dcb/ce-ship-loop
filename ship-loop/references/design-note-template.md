@@ -7,18 +7,21 @@ the `orchestrator` model; any other note may be drafted by a `builder` and is ch
 before the build.
 
 ## 1. Data
-Every statement or store access the unit adds or changes: what it reads, the key or index
-that leads to exactly those rows, what it writes, what is derived and when (on read over a
-bounded set, or kept on write, and by which writer).
-Name the columns each caller uses: a statement selects those and no others. Say how the
-plan is checked: on realistic data (mostly finished history, then a burst of open rows,
-statistics gathered before the burst), default planner settings, asserting the index, no
-Sort where none is wanted, and the rows removed by filter.
+Inventory every added or changed query and store access, including jobs and cleanup.
+Name writes and who derives each value when. Select only columns the caller uses.
+
+| access and caller | columns used | expected rows | calls per request | limiting index | measured work on realistic data |
+|---|---|---|---|---|---|
+
+Plan the measurement here. The builder fills the last column before review and repeats it
+after rewrites. Gather statistics on mostly finished history, then add a burst of live rows.
+Check sparse and busy cases with default settings. Record actual calls, index, rows read
+and filtered, loops and sorts against budget.
 
 ## 2. States
-For anything with a lifecycle: the table of every state and event, with what happens, what
-is refused, and what the person is told. Include retry and refusal states: what a second
-attempt does, what a refusal leaves behind, how the person recovers.
+For each state and event give the outcome, retry behaviour and what remains. For every
+refusal record the server error number, web mapping, exact text, retained input and next
+action. Link each refusal in 2a to this row and its test.
 
 ### 2a. Failure table (required for every write, job and stream; "none" is not an answer)
 One row per operation, one column per event; each cell says what is stored, what is refused,
@@ -27,10 +30,10 @@ what the person is told, and the test that shows it (or the existing test's name
 | operation | same request twice at once | crash after each commit | retry / second call | timeout or last attempt | database, queue or listener down |
 |---|---|---|---|---|---|
 
-Any check that decides a write (a role, a state, "not yet used") reads its row under the
-write's lock, in the write's transaction: name the lock in the cell. A job that can be
-given up (last attempt, timeout, crash, discarded) needs a row saying who notices and how
-the person recovers.
+For every risky write name the competing event, both paths' lock and connection acquisition
+order (including indirect calls), and what an older server does during rollout. Recheck
+each decision in the write's transaction under its lock. For abandoned jobs name who notices
+and how the person recovers.
 
 ### 2b. Lifetimes table
 Every TTL, timeout, expiry and retention the unit adds or depends on (cookies, sessions,

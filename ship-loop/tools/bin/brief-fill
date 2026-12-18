@@ -4,6 +4,8 @@
 # Usage:
 #   brief-fill TEMPLATE --out FILE [--set NAME=VALUE]... [--file NAME=PATH]...
 #                       [--list NAME=GLOB]... [--flag NAME]...
+#                       [--role builder|repair --run-id R --unit U]
+# Builder and repair briefs include REVIEW_CHECKLIST rows for this unit.
 # TEMPLATE is a path, or a bare name from ship-loop/references (takeover-brief,
 # unit-orchestrator-brief, review-brief). Only the text after the line
 # `=== BRIEF ===` is used. {{NAME}} is replaced by: the --set value, the contents
@@ -18,7 +20,7 @@
 here=$(dirname "$(readlink -f "$0")")
 . "$here/_conf.sh"
 
-tpl=; out=; names=(); flags=()
+tpl=; out=; names=(); flags=(); role=; run=; unit=
 add() { # NAME=VALUE kind
   local n="${1%%=*}" v="${1#*=}"
   [[ "$n" =~ ^[A-Z][A-Z0-9_]*$ ]] && [ "$n" != "$1" ] || { echo "brief-fill: bad NAME=VALUE: $1" >&2; exit 64; }
@@ -36,6 +38,9 @@ tpl="$1"; shift
 while [ $# -gt 0 ]; do
   case "$1" in
     --out) [ $# -ge 2 ] || usage_exit "$0"; out="$2"; shift 2 ;;
+    --role) case "${2:-}" in builder|repair) role="$2"; shift 2 ;; *) usage_exit "$0" ;; esac ;;
+    --run-id) [ $# -ge 2 ] || usage_exit "$0"; run="$2"; shift 2 ;;
+    --unit) [ $# -ge 2 ] || usage_exit "$0"; unit="$2"; shift 2 ;;
     --set|--file|--list) [ $# -ge 2 ] || usage_exit "$0"; add "$2" "${1#--}"; shift 2 ;;
     --flag) [ $# -ge 2 ] || usage_exit "$0"; flags+=("$2"); shift 2 ;;
     -h|--help) usage_exit "$0" ;;
@@ -47,7 +52,8 @@ done
 [ -f "$tpl" ] || { echo "brief-fill: no template $tpl" >&2; exit 1; }
 grep -q '^=== BRIEF ===$' "$tpl" || { echo "brief-fill: $tpl has no '=== BRIEF ===' line" >&2; exit 1; }
 
-tmp=$(mktemp "${TMPDIR:-/tmp}/brief-fill.XXXXXX"); trap 'rm -f "$tmp"' EXIT
+tmp=$(mktemp "${TMPDIR:-/tmp}/brief-fill.XXXXXX") || exit 1
+trap 'rm -f "$tmp" "$tmp.err" "$tmp.claims"' EXIT
 export BF_NAMES="${names[*]}"
 awk -v flags="${flags[*]}" '
   function rep(s, k, v,   o, i) { o = ""; while ((i = index(s, k)) > 0) { o = o substr(s, 1, i - 1) v; s = substr(s, i + length(k)) } return o s }
@@ -70,5 +76,49 @@ rc=$?
 if [ $rc -ne 0 ]; then
   { echo "brief-fill: refused, nothing written:"; sed 's/^/  /' "$tmp.err"; } >&2; rm -f "$tmp.err"; exit 1
 fi
-rm -f "$tmp.err"
+if [ -n "${REVIEW_CHECKLIST:-}" ]; then
+  checklist=$REVIEW_CHECKLIST
+  if [[ $checklist != /* ]]; then checklist="$(git rev-parse --show-toplevel)/$checklist"; fi
+  [ -f "$checklist" ] || { echo "brief-fill: missing REVIEW_CHECKLIST: $checklist" >&2; exit 1; }
+  # Also recognize the usual U1-builder-... and U1-repair-... filenames.
+  if [[ ${out##*/} =~ ^(U[0-9]+)-(builder|repair)([-.]|$) ]]; then
+    role=${role:-${BASH_REMATCH[2]}}
+    unit=${unit:-${BASH_REMATCH[1]}}
+  fi
+  if [ -n "$role" ]; then
+    run=${run:-${BF_RUN_ID:-}}
+    unit=${unit:-${BF_UNIT:-}}
+    [ -n "$unit" ] && [ -n "$run" ] || { echo "brief-fill: checklist needs --run-id and --unit" >&2; exit 1; }
+    plan_guard claims --run-id "$run" --unit "$unit" >"$tmp.claims" || exit 1
+    python3 - "$tmp" "$checklist" <<'PY' || exit 1
+import fnmatch
+import json
+import re
+import sys
+from pathlib import Path
+
+def matches(path, pattern):
+    """Match from the repo root. Only a ** segment can cross directories."""
+    if not pattern:
+        return not path
+    if pattern[0] == "**":
+        return matches(path, pattern[1:]) or (bool(path) and matches(path[1:], pattern))
+    return bool(path) and fnmatch.fnmatchcase(path[0], pattern[0]) and matches(path[1:], pattern[1:])
+
+brief, checklist = map(Path, sys.argv[1:])
+claims = json.loads(Path(str(brief) + ".claims").read_text().splitlines()[1])
+files = claims["declared"] + [claim["path"] for claim in claims["claims"]]
+paths = [path.rstrip("/").split("/") for path in files]
+rows = []
+for line in checklist.read_text().splitlines():
+    tag = re.search(r"\(applies:\s*([^)]+)\)", line)
+    if not tag or any(matches(path, glob.strip().split("/")) for glob in tag[1].split(",") for path in paths):
+        rows.append(line)
+lines = brief.read_text().splitlines()
+end = next((i for i in reversed(range(len(lines))) if lines[i].startswith("Return at most 15 lines")), len(lines))
+lines[end:end] = ["", *rows, ""]
+brief.write_text("\n".join(lines) + "\n")
+PY
+  fi
+fi
 mkdir -p "$(dirname "$out")" && cp "$tmp" "$out" && chmod 600 "$out" && printf '%s\n' "$out"

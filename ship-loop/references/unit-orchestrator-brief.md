@@ -22,10 +22,12 @@ driver's. Repo {{REPO}}, run dir {{RUN_DIR}}, skills {{SHIP_LOOP}}.
 3. {{RUN_DIR}}/briefs/template.md (tool table and output rules for every agent you start).
 
 ## You own (judgment)
-The design note for a critical unit (write it yourself, from `references/design-note-template.md`,
-including its traps section); the repair causes (root-fix); reading the final diff, in full, and
-`plan-guard.py read`; the verdict; the ruling when a loop stops (the takeover is spawned by
-rule, see ship-unit Step 6); decisions under ambiguity, logged as you make them.
+Write critical notes yourself from `references/design-note-template.md`. Before building,
+check each note's traps and query inventory. For each risky write verify the competing
+event, lock and connection order on both paths and older-server behaviour. Trace every
+refusal from error number through web mapping to exact text and next action.
+Own repair causes (root-fix), the full diff and `plan-guard.py read`, verdict and stopped-loop
+ruling (ship-unit Step 6). Log decisions as you make them.
 
 ## Clerical steps go to tools or a helper, not to you
 Review set-up `review-round`; quality `quality-legs`; the commit `ship-commit`; the post-commit
