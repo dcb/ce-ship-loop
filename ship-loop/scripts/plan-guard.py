@@ -4596,7 +4596,10 @@ def staged_claim_refusal(man, unit: str, repo: Path, run_id: str, others_only: b
         return False
     open_units = open_claim_units(man)
     claims = active_claims(man)
+    free = merge_free_globs(man, unit)
     for path in staged:
+        if is_merge_free(path, free):
+            continue
         blockers = claim_blockers(unit, path, open_units, claims)
         if blockers:
             sys.stderr.write(
@@ -4646,7 +4649,10 @@ def claimed_by_other(man, repo: Path, per_unit) -> dict:
                 and (not c.get("released_at") or ts_epoch(c["released_at"]) > when)
             ]
             holders = {c["unit"] for c in live if first.get(c["unit"], float("inf")) > when}
+            free = merge_free_globs(man, unit)
             for path in commit_files(repo, rec["sha"]):
+                if is_merge_free(path, free):
+                    continue
                 for claim in claim_blockers(unit, path, holders, live):
                     found.setdefault(unit, []).append(
                         {

@@ -3957,7 +3957,13 @@ clm_commit
 [ "$CLM_RC" != "0" ] || fail "claims: a commit taking an unclaimed, undeclared file must be refused"
 grep -q "plan-guard.py claim --run-id clm-run --unit U2 --file d.txt" "$WORK/clm-commit.log" || fail "claims: the gate names the claim recovery"
 git -C "$CLM" reset -q d.txt
-git -C "$CLM" add c.txt
+# A merge-free file another open unit holds is let through by the commit gate and the audit.
+cp "$CLM/.plan-guard.conf" "$WORK/clm-conf2.bak" 2>/dev/null || : >"$WORK/clm-conf2.bak"
+printf 'MERGE_FREE_PATHS=f.txt\n' >>"$CLM/.plan-guard.conf"
+expect CLAIMED 0 -- "$PY" "$GUARD" claim --run-id clm-run --unit U4 --file f.txt
+expect CLAIMED 0 -- "$PY" "$GUARD" claim --run-id clm-run --unit U2 --file f.txt
+printf 'f\n' >"$CLM/f.txt"
+git -C "$CLM" add c.txt f.txt
 clm_commit
 [ "$CLM_RC" = "0" ] || fail "claims: declared and claimed files commit: $(cat "$WORK/clm-commit.log")"
 # Committed, U2 is no longer open: its files can be claimed again.
@@ -3971,6 +3977,8 @@ Ship-Token: $CLM_TOKEN"
 expect AUDIT_DRIFT 1 -- "$PY" "$GUARD" audit --run-id clm-run
 [ "$(jget '["claimed_by_other"]["U2"][0]["claimed_by"]')" = "U4" ] || fail "audit: claimed_by_other names the holder"
 [ "$(jget '["claimed_by_other"]["U2"][0]["file"]')" = "e.txt" ] || fail "audit: claimed_by_other names the file"
+[ "$(jget '["claimed_by_other"]["U2"].__len__()')" = "1" ] || fail "audit: a merge-free file is not claimed_by_other"
+cp "$WORK/clm-conf2.bak" "$CLM/.plan-guard.conf"; [ -s "$CLM/.plan-guard.conf" ] || rm -f "$CLM/.plan-guard.conf"
 expect RELEASED 0 -- "$PY" "$GUARD" release --all --repo "$CLM"
 
 # --------- status --order: fan-out first, waits_on, since, and idle alerts on a fixed clock
