@@ -177,6 +177,10 @@ HARD_GATE_KEY, DEFAULT_HARD_GATE = "QUALITY_HARD_GATE", True
 # Legs that do not hold a unit's commit: they run after it, off the critical path, and their blocking findings hold the
 # area checkpoint instead (owner, 2026-12-16: mutation boxes kept the next units waiting for hours and never change a contract).
 DEFERRED_KEY, DEFAULT_DEFERRED = "QUALITY_DEFERRED_LEGS", "mutation"
+# DEFERRED_HOLDS_CHECKPOINT=off (owner, 2026-12-18: "mutation never holds a commit"; a day of mutation boxes held six
+# built units at the grants checkpoint): the checkpoint records what is still owed and the audit keeps listing it, but
+# the next area's review and commits go ahead.
+DEFERRED_HOLDS_KEY = "DEFERRED_HOLDS_CHECKPOINT"
 DRY_KEY, DEFAULT_DRY_THRESHOLD = "DRY_THRESHOLD", 0.82
 RIGOR_LEVELS = ("critical", "normal", "trivial")
 # Acceptance leg: a project command that runs the unit's real entry points on
@@ -2848,7 +2852,12 @@ def cmd_checkpoint(args):
             {"area": args.area, "uncommitted": open_units},
         )
     owed = deferred_owed(man, areas[args.area])
-    if owed:
+    holds = (read_repo_config(Path(man["repo"])).get(DEFERRED_HOLDS_KEY) or "on").strip().lower()
+    if holds not in ("on", "off"):
+        raise Operational(
+            "REFUSED", "%s in %s must be on or off, got %r" % (DEFERRED_HOLDS_KEY, Path(man["repo"]) / CONFIG_REL, holds)
+        )
+    if owed and holds == "on":
         raise Operational(
             "REFUSED",
             "area %s has deferred quality legs still owed (%s); run them and record the rounds (plan-guard.py quality), "
@@ -2880,13 +2889,17 @@ def cmd_checkpoint(args):
     write_secure(run_dir(args.run_id) / AREA_REPORTS_DIR / ("%s.md" % name), data)
     sha = sha256_bytes(data)
     man.setdefault("checkpoints", []).append(
-        {"area": args.area, "report_sha": sha, "approval": approval, "at": now_ts()}
+        {"area": args.area, "report_sha": sha, "approval": approval, "deferred_owed": owed, "at": now_ts()}
     )
     save_manifest(man)
     append_log(args.run_id, "decision", "area %s tested end to end: %s" % (args.area, sha[:8]))
+    if owed:
+        append_log(args.run_id, "decision", "area %s recorded with deferred legs still owed (%s=off): %s"
+                   % (args.area, DEFERRED_HOLDS_KEY, "; ".join(owed)))
     if approval:
         append_log(args.run_id, "decision", "area %s accepted by the user: %s" % (args.area, approval))
-    return "CHECKPOINT", {"area": args.area, "units": areas[args.area], "report_sha": sha, "approval": approval}
+    return "CHECKPOINT", {"area": args.area, "units": areas[args.area], "report_sha": sha, "approval": approval,
+                          "deferred_owed": owed}
 
 
 def register_worktree(man, unit: str, raw: str) -> str:

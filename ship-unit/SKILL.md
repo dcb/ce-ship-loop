@@ -487,7 +487,8 @@ After the last review round has no blocking finding, and before the verdict.
    2. **Mutation** (`cpu run --width <W> --heavy -- $Q mutation $C --rigor <level>`), **deferred**
       (`QUALITY_DEFERRED_LEGS`, default `mutation`): it does not hold the verdict or the commit; run
       it after the commit, off the critical path, and land its killing tests as follow-up commits.
-      What it still owes holds the area checkpoint and shows in `audit`. Under
+      What it still owes holds the area checkpoint and shows in `audit`; with
+      `DEFERRED_HOLDS_CHECKPOINT=off` the checkpoint records it as owed instead and the next area goes ahead. Under
       `critical`, every surviving mutant is blocking (kill it with a test or list it under
       `equivalents` with why no test can kill it); under `normal`, the kill rate is reported,
       not blocking. A box that ends partial above `MUTATION_MAX_SECONDS_PER_MUTANT` (default 30

@@ -367,6 +367,9 @@ user who asks for that; `none` turns the area gate off. `EARLY_BUILD=on`, only o
 word, lets a later area's unit be **built** before the earlier areas are tested; the controller
 then refuses its review, verdict and override until their checkpoints are recorded. Use it for
 pieces that need nothing uncommitted (`allow-dependency` records each early start).
+`DEFERRED_HOLDS_CHECKPOINT=off` lets the checkpoint go through while a deferred leg (mutation) is
+still owed: the record and the log name what is owed, `audit` keeps listing it, and its rounds
+land later as follow-up commits. Use it when mutation runs would otherwise hold built units.
 
 `MERGE_FREE_PATHS` (comma-separated globs; an entry ending in `/` is a folder) names files every
 unit only adds to: a table list, a data map, an enum of error codes, a shared message catalogue.

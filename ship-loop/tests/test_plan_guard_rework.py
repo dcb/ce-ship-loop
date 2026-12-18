@@ -586,6 +586,29 @@ class PlanCheck(Harness):
         self.assertEqual(areas[0], {"area": "Setup", "units": 2, "committed": 2,
                                     "checkpoint": {"report": body["report_sha"][:8], "approval": None}})
 
+    def owe_mutation(self, uid, run="ar"):
+        path = self.runs / run / "manifest.json"
+        man = json.loads(path.read_text(encoding="utf-8"))
+        man.setdefault("unit_state", {}).setdefault(uid, {})["deferred_quality"] = ["mutation"]
+        path.write_text(json.dumps(man), encoding="utf-8")
+
+    def test_an_owed_deferred_leg_holds_the_checkpoint_unless_the_project_says_off(self):
+        self.assertEqual(self.locked_areas(plan_with_headings())[0], "LOCKED")
+        self.commit_unit("U1", "a.txt")
+        self.commit_unit("U2", "b.txt")
+        self.owe_mutation("U1")
+        word, body, rc, _ = self.checkpoint("Setup")
+        self.assertEqual((word, rc, body["deferred_owed"]), ("REFUSED", 1, ["U1: no mutation round is recorded"]))
+        self.conf("DEFERRED_HOLDS_CHECKPOINT=maybe\n")
+        self.assertEqual(self.checkpoint("Setup")[0], "REFUSED")
+        self.conf("DEFERRED_HOLDS_CHECKPOINT=off\n")
+        word, body, rc, err = self.checkpoint("Setup")
+        self.assertEqual((word, rc, body["deferred_owed"]), ("CHECKPOINT", 0, ["U1: no mutation round is recorded"]), err)
+        self.assertEqual(self.manifest_of("ar")["checkpoints"][0]["deferred_owed"], ["U1: no mutation round is recorded"])
+        texts = [e["text"] for e in self.entries_of("ar") if e["kind"] == "decision"]
+        self.assertTrue([t for t in texts if "deferred legs still owed" in t and "U1" in t])
+        self.assertEqual(self.packet("U3")[0], "PREPARED")
+
     def test_a_short_report_is_refused(self):
         self.assertEqual(self.locked_areas(plan_with_headings())[0], "LOCKED")
         self.commit_unit("U1", "a.txt")
