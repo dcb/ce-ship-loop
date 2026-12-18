@@ -197,6 +197,10 @@ CHECKPOINT_MODES = ("area", "user", "none")
 # EARLY_BUILD=on (the user's choice): a unit of a later area may be built before the earlier
 # areas are tested. Its review, verdict and override wait for their checkpoints instead.
 EARLY_BUILD_KEY = "EARLY_BUILD"
+# AREA_GATE=dependencies (owner, 2026-12-18: "parallelize as much as possible"): a unit waits only for the earlier
+# areas that hold one of its plan dependencies (directly or through other units), not for every earlier area.
+# `order` (default) keeps the strict order.
+AREA_GATE_KEY, AREA_GATE_MODES = "AREA_GATE", ("order", "dependencies")
 CHECKPOINT_REPORT_MIN_CHARS = 200
 AREA_REPORTS_DIR = "areas"
 IMPLEMENTATION_UNITS_HEADING = "implementation units"
@@ -2811,6 +2815,19 @@ def checkpoint_view(record):
     return {"report": (record.get("report_sha") or "")[:8], "approval": record.get("approval")}
 
 
+def plan_dependency_closure(man, unit: str) -> set:
+    """Every unit of this plan the unit depends on, directly or through other units."""
+    units = man.get("units") or {}
+    seen, todo = set(), list((units.get(unit) or {}).get("dependencies") or [])
+    while todo:
+        dep = todo.pop()
+        if dep in seen or dep not in units:
+            continue
+        seen.add(dep)
+        todo.extend(units[dep].get("dependencies") or [])
+    return seen
+
+
 def require_earlier_checkpoints(man, unit: str) -> None:
     """CHECKPOINT=area: no unit starts while an earlier area of the run has no accepted checkpoint.
     With EARLY_BUILD=on a unit may start, but nothing of it is reviewed, certified or overridden."""
@@ -2818,9 +2835,20 @@ def require_earlier_checkpoints(man, unit: str) -> None:
         return
     areas = areas_of(man)
     mine = unit_area(man, unit)
+    gate = (read_repo_config(Path(man["repo"])).get(AREA_GATE_KEY) or "order").strip().lower()
+    if gate not in AREA_GATE_MODES:
+        raise Operational(
+            "REFUSED", "%s in %s must be one of %s, got %r"
+            % (AREA_GATE_KEY, Path(man["repo"]) / CONFIG_REL, ", ".join(AREA_GATE_MODES), gate)
+        )
+    needed = None
+    if gate == "dependencies":
+        needed = {unit_area(man, dep) for dep in plan_dependency_closure(man, unit)}
     for name in areas:
         if name == mine:
             return
+        if needed is not None and name not in needed:
+            continue
         if recorded_checkpoint(man, name) is None:
             raise Operational(
                 "CHECKPOINT_NEEDED",

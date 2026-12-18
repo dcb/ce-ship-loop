@@ -609,6 +609,32 @@ class PlanCheck(Harness):
         self.assertTrue([t for t in texts if "deferred legs still owed" in t and "U1" in t])
         self.assertEqual(self.packet("U3")[0], "PREPARED")
 
+    def test_area_gate_dependencies_waits_only_for_the_areas_a_unit_depends_on(self):
+        # Setup (U1, U2), Screens (U3, depends on U1), Later (U4, depends on nothing; U5 depends on U3).
+        plan = (AREA_PLAN_HEAD + "## Implementation Units\n\n"
+                + unit_block("U1", "a.txt", "**Area:** Setup\n") + unit_block("U2", "b.txt", "**Area:** Setup\n")
+                + unit_block("U3", "c.txt", "**Area:** Screens\n").replace("**Dependencies:** none", "**Dependencies:** U1")
+                + unit_block("U4", "d.txt", "**Area:** Later\n")
+                + unit_block("U5", "e.txt", "**Area:** Later\n").replace("**Dependencies:** none", "**Dependencies:** U3")
+                + AREA_PLAN_UNITS_TAIL)
+        self.conf("AREA_GATE=dependencies\n")
+        self.commit("gate")
+        self.assertEqual(self.locked_areas(plan)[0], "LOCKED")
+        self.assertEqual(self.packet("U4")[0], "PREPARED")  # no dependency: no earlier area to wait for
+        self.guard("release-flight", "--run-id", "ar", "--unit", "U4")
+        self.commit_unit("U1", "a.txt")
+        self.commit_unit("U2", "b.txt")
+        word, body, _, err = self.packet("U3")
+        self.assertEqual((word, body.get("area")), ("CHECKPOINT_NEEDED", "Setup"), (body, err))
+        self.commit_unit("U3", "c.txt")
+        word, body, _, err = self.packet("U5")  # through U3 it depends on U1, so Setup gates it first
+        self.assertEqual((word, body.get("area")), ("CHECKPOINT_NEEDED", "Setup"), (body, err))
+        self.assertEqual(self.checkpoint("Setup")[0], "CHECKPOINT")
+        word, body, _, err = self.packet("U5")
+        self.assertEqual((word, body.get("area")), ("CHECKPOINT_NEEDED", "Screens"), (body, err))
+        self.conf("AREA_GATE=sometimes\n")
+        self.assertEqual(self.packet("U4")[0], "REFUSED")
+
     def test_a_short_report_is_refused(self):
         self.assertEqual(self.locked_areas(plan_with_headings())[0], "LOCKED")
         self.commit_unit("U1", "a.txt")

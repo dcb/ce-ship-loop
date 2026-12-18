@@ -367,6 +367,8 @@ user who asks for that; `none` turns the area gate off. `EARLY_BUILD=on`, only o
 word, lets a later area's unit be **built** before the earlier areas are tested; the controller
 then refuses its review, verdict and override until their checkpoints are recorded. Use it for
 pieces that need nothing uncommitted (`allow-dependency` records each early start).
+`AREA_GATE=dependencies` makes a unit wait only for the earlier areas that hold one of its plan
+dependencies (directly or through other units); `order` (default) waits for every earlier area.
 `DEFERRED_HOLDS_CHECKPOINT=off` lets the checkpoint go through while a deferred leg (mutation) is
 still owed: the record and the log name what is owed, `audit` keeps listing it, and its rounds
 land later as follow-up commits. Use it when mutation runs would otherwise hold built units.
