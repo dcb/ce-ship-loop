@@ -566,3 +566,8 @@ claim more than was verified.
 - **Log decisions as you make them**: `plan-guard.py log --run-id <id> --kind decision --unit <U> --text "<what>" --because "<why>"`.
   A decision that sets a business rule is a question for the user, not a log line.
 - **Role → model is `/ship-models`**; workers never `set` or `reset` it.
+- **Never `git stash` in a worktree.** The stash is one list shared by every worktree of the
+  repository, so a bare `pop` takes whichever unit's entry is on top: in one run, four units
+  stashed within seconds and one popped another's files. Save work as a ref
+  (`git update-ref refs/wip/<unit>-<what> "$(git stash create)"`) and restore it with
+  `git stash apply <that sha>`. Put this line in every builder, repair and takeover brief.
