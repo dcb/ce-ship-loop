@@ -452,6 +452,43 @@ class RoundCap(Harness):
         self.assertEqual(self.manifest()["unit_state"][UNIT]["loop_state"], "escalation-required")
         self.assertEqual(self.spawn("review")[0], "LOOP_STOPPED")
 
+    def test_a_re_recorded_round_is_struck_and_the_loop_opens_again(self):
+        self.conf("MAX_REVIEW_ROUNDS=2\n")
+        strike = ("strike-round", "--run-id", RUN, "--unit", UNIT, "--reason", "the same review recorded again after a key fix")
+        self.assertEqual(self.guard(*strike)[0], "REFUSED")  # one round: nothing to strike
+        self.assertEqual(self.spawn("review")[0], "SPAWNED")
+        self.assertEqual(self.findings([blocking("a"), blocking("b")])[0], "FINDINGS_RECORDED")
+        word, body, _, _ = self.findings([blocking("a"), blocking("b"), blocking("c")])  # no agent between: a re-record
+        self.assertEqual((word, body["route"]), ("LOOP_STOP", "escalate"))
+        self.assertIn("strike-round", body["rerecord_hint"])
+        self.assertEqual(self.guard("strike-round", "--run-id", RUN, "--unit", UNIT, "--reason", "short")[0], "REFUSED")
+        word, body, rc, _ = self.guard(*strike)
+        self.assertEqual((word, rc, body["round"], body["loop_state"]), ("STRUCK", 0, 2, "open"))
+        state = self.manifest()["unit_state"][UNIT]
+        self.assertEqual([r["round"] for r in state["review_rounds"]], [1])
+        self.assertEqual([r["round"] for r in state["struck_rounds"]], [2])
+        self.assertTrue([e for e in self.log_entries() if e["kind"] == "decision" and "struck" in e["text"]])
+        # The loop runs on: a repair, then a registered review is round 2 and meets the cap as usual.
+        self.assertEqual(self.spawn("repair")[0], "SPAWNED")
+        self.assertEqual(self.spawn("review")[0], "SPAWNED")
+        word, body, _, _ = self.findings([blocking("d")])
+        self.assertEqual((word, body["round"], body["route"]), ("LOOP_STOP", 2, "escalate"))
+
+    def test_a_round_a_registered_agent_reviewed_cannot_be_struck(self):
+        strike = ("strike-round", "--run-id", RUN, "--unit", UNIT, "--reason", "the same review recorded again after a key fix")
+        self.spawn("review")
+        self.findings([blocking("a")])
+        self.spawn("repair")
+        self.spawn("review")
+        self.findings([blocking("a")])
+        self.assertEqual(self.guard(*strike)[0], "REFUSED")
+
+    def test_a_round_that_drops_a_finding_is_not_a_re_record(self):
+        strike = ("strike-round", "--run-id", RUN, "--unit", UNIT, "--reason", "the same review recorded again after a key fix")
+        self.findings([blocking("a"), blocking("b")])
+        self.findings([blocking("a")])
+        self.assertEqual(self.guard(*strike)[0], "REFUSED")
+
     def test_nonblocking_round_never_hits_cap(self):
         for _ in range(5):
             self.assertEqual(self.findings([low("nit")])[0], "FINDINGS_NONBLOCKING")

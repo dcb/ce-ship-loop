@@ -461,6 +461,14 @@ refuses another review or repair spawn until a takeover is recorded.
 Never resume a builder, start a new one or spawn another review to get around a `LOOP_STOP`;
 the controller refuses it.
 
+One exception is bookkeeping, not a way around the loop: recording the same review again (a
+fixed key, a late lens) with no agent registered in between makes a second round that repeats
+every finding, and that can raise a false `LOOP_STOP`. `findings` then prints `rerecord_hint`.
+The driver strikes it with `plan-guard.py strike-round --run-id <id> --unit <U> --reason "<why>"`.
+That works only when no review, verify, repair or takeover agent was registered between the
+two rounds and the struck round keeps every blocking finding of the one before. The struck
+round is kept under `struck_rounds`, any loop move it made is undone, and the reason is logged.
+
 # Step 7: acceptance and quality legs
 
 After the last review round has no blocking finding, and before the verdict.

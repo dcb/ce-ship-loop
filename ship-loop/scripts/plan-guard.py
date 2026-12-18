@@ -4318,6 +4318,12 @@ def cmd_findings(args):
             "items; fix each as a driver fix (fix-commit), or claim the file for this unit and "
             "record the round again if the unit caused it" % args.unit
         )
+    if previous and previous.get("spawn_mark") == len(spawns):
+        base["rerecord_hint"] = (
+            "no agent was registered since round %d, so this may be the same review recorded "
+            "again; if so: plan-guard.py strike-round --run-id %s --unit %s --reason \"<why>\""
+            % (previous.get("round", 0), args.run_id, args.unit)
+        )
     if not registered:
         base["unregistered"] = True
         base["spawn_hint"] = (
@@ -5561,6 +5567,63 @@ def cmd_reopen(args):
         "unit": args.unit,
         "after_round": last,
         "next": "repairs and reviews may be spawned again; the round cap counts from round %d" % last,
+    }
+
+
+def cmd_strike_round(args):
+    """Strike a round that re-recorded the review before it. Two rounds with the
+    same spawn mark had no review, verify, repair or takeover agent registered
+    between them, so the second is the same review recorded again (a fixed key,
+    a late lens), not a new round; counting it would fake a repeat signal. The
+    struck round is kept under struck_rounds, a loop move it made is undone by a
+    new loop move, and the reason is logged as a decision."""
+    man = load_manifest(args.run_id)
+    state = unit_state(man, args.unit)
+    rounds = state.get("review_rounds") or []
+    if len(rounds) < 2 or rounds[-1].get("spawn_mark") != rounds[-2].get("spawn_mark"):
+        raise Operational(
+            "REFUSED",
+            "%s's last round is not a re-record: an agent was registered between it and the round "
+            "before, or there is only one round. A round a registered agent reviewed stays counted"
+            % args.unit,
+            {"unit": args.unit, "rounds": len(rounds)},
+        )
+    missing = sorted(set(round_blocking(rounds[-2])) - set(rounds[-1].get("fingerprints") or []))
+    if missing:
+        raise Operational(
+            "REFUSED",
+            "%s's last round drops %d blocking finding(s) of the round before, so it is not the same "
+            "review recorded again" % (args.unit, len(missing)),
+            {"unit": args.unit, "dropped": len(missing)},
+        )
+    if len(args.reason.strip()) < 20:
+        raise Operational("REFUSED", "--reason must say why the round is a re-record (at least 20 characters)",
+                          {"unit": args.unit})
+    struck = rounds.pop()
+    struck["struck_because"] = args.reason
+    struck["struck_at"] = now_ts()
+    state.setdefault("struck_rounds", []).append(struck)
+    sha = struck.get("reviewed_sha")
+    shas = state.get("reviewed_shas") or []
+    if sha and sha in shas:
+        del shas[len(shas) - 1 - shas[::-1].index(sha)]
+    history = state.get("loop_history") or []
+    restored = None
+    if history and history[-1].get("round") == struck.get("round"):
+        restored = (history[-2].get("state") or LOOP_OPEN) if len(history) > 1 else LOOP_OPEN
+        restored = LOOP_ESCALATE if restored == LOOP_LEGACY_DESIGN else restored
+        set_loop_state(state, restored, rounds[-1].get("round"),
+                       "round %s struck as a re-record: %s" % (struck.get("round"), args.reason))
+    touch_activity(state)
+    save_manifest(man)
+    append_log(args.run_id, "decision", "%s round %s struck as a re-record of round %s"
+               % (args.unit, struck.get("round"), rounds[-1].get("round")), unit=args.unit, because=args.reason)
+    return "STRUCK", {
+        "unit": args.unit,
+        "round": struck.get("round"),
+        "loop_state": loop_state(state),
+        "restored": restored is not None,
+        "next": "the next registered review or verify agent starts round %d" % (rounds[-1].get("round", 0) + 1),
     }
 
 
@@ -8414,6 +8477,15 @@ def build_parser():
     p.add_argument("--run-id", required=True)
     p.add_argument("--unit", required=True)
     p.set_defaults(func=cmd_commit_token)
+
+    p = sub.add_parser(
+        "strike-round",
+        help="strike the last round when it re-recorded the round before (no agent registered between them)",
+    )
+    p.add_argument("--run-id", required=True)
+    p.add_argument("--unit", required=True)
+    p.add_argument("--reason", required=True)
+    p.set_defaults(func=cmd_strike_round)
 
     p = sub.add_parser("reopen", help="reopen a stopped unit on the owner's decision, logging why")
     p.add_argument("--run-id", required=True)
