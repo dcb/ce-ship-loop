@@ -374,6 +374,22 @@ With `GENERATED_PATHS`, these are never blocked by another unit's claim: each un
 worktree, and the later commit merges the additions and regenerates. Give each unit its own range
 in an enum so two additions never take the same value.
 
+**Claims give way by area and by parking**, so no unit waits on the driver for a file:
+- A unit that stops to wait on another unit's commit runs `plan-guard.py park --run-id <id> --unit <U> --reason "<what it waits on>"`.
+  Its claims then give way to any working unit that needs the file: `claim` and `result` release them on
+  the record (`taken` in the answer, a logged decision) and the parked unit merges onto that unit's commit.
+  Its own next `claim` or `result`, or `park --undo`, resumes it.
+- A claim of a unit in a later area gives way to a unit of an earlier area the same way: the earlier
+  area commits first under area gating anyway. The commit gate lets either through.
+- A unit that still meets `CLAIM_CONFLICT` (the holder is working, in the same or an earlier area)
+  writes its change as a patch in the run dir, reports it, and goes on with what is not blocked. The
+  driver needs to act only on that report.
+
+**A database or service the units share** (one test cluster for every worktree) is set up only by the
+unit about to run its acceptance, right after the driver rebuilds it. A unit never applies its own
+uncommitted migrations to a shared one: the next unit's set-up then fails on a gap, and acceptance gets
+skipped or faked. Units test against databases they build from their own tree.
+
 ## When the user corrects you
 
 A correction that names a class of defect ("queries in a loop", "it reads everything",

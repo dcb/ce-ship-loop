@@ -276,8 +276,9 @@ run's brief template (`ship-loop/references/run-tooling.md` section 7) and holds
   report with the evidence. Where the brief is silent on a business rule, stop and ask.
   Do not spawn sub-agents; use Edit and Write yourself.";
 - **claim before you write**: `plan-guard.py claim --run-id <id> --unit <U> --file <path>`
-  before creating or changing a file; `CLAIM_CONFLICT` means another open unit owns it:
-  stop on that file and report;
+  before creating or changing a file. Claims of parked units and of later areas give way by
+  themselves (`taken` in the answer). A `CLAIM_CONFLICT` that remains means a working unit owns
+  it: write that change as a patch in the run dir, report it, and go on with what is not blocked;
 - **where to work**: its own worktree when units run in parallel; break code to see a test
   red only through the break-to-red helper or in a copy;
 - **self-check before review**: the mutation leg scoped to the files it changed (300 s at
@@ -291,6 +292,18 @@ run's brief template (`ship-loop/references/run-tooling.md` section 7) and holds
 - the return shape: `ce-work/references/implementation-result-schema.json`, enforced by
   `plan-guard.py result`. Files outside the declared ones are reported as
   `scope_expansion`, never committed quietly.
+
+**Check each slice as it lands.** When the design note builds the unit in slices, after each
+slice's builder reports, run one quick correctness reviewer (the `alternate-reviewer` model, the
+correctness lens of `references/review-brief.md` in `ship-loop`, no key: this check is advisory and
+records no verdict) on that slice's diff alone, and send its findings back to the builder before the
+next slice starts. Findings caught here cost one builder pass; the same findings at Step 5 cost a
+review round, and past `MAX_REVIEW_ROUNDS` a takeover. Step 5 still reviews the whole unit.
+
+**Park while you wait.** When the unit cannot go on until another unit commits, run
+`plan-guard.py park --run-id <id> --unit <U> --reason "<what it waits on>"` before ending your turn,
+so its claims give way to the units still working. Its next claim or result resumes it; it merges
+onto whatever took its files.
 
 Write the builder's report to the result file yourself and run
 `plan-guard.py result --run-id <id> --unit <U> --file <json>`. Then inspect the tree
@@ -466,7 +479,9 @@ After the last review round has no blocking finding, and before the verdict.
    and `C="--repo <repo> --unit <U> --plan <plan> --run-id <id>"` (each prints a status word,
    then one JSON leg line):
    1. **Acceptance** (`$Q acceptance $C`): the project's `ACCEPTANCE_COMMAND` for this unit:
-      its real entry points on realistic data, within the project's budgets. A failure is
+      its real entry points on realistic data, within the project's budgets. On a database or service
+      the units share, ask the driver to rebuild it first and run the acceptance in full, set-up
+      included; a wrapper that skips a set-up step makes the run count for nothing. A failure is
       blocking at every rigor but `trivial`; a project without the command gets a blocking
       finding unless it states `ACCEPTANCE_GAP_REASON` in `.plan-guard.conf`.
    2. **Mutation** (`cpu run --width <W> --heavy -- $Q mutation $C --rigor <level>`), **deferred**

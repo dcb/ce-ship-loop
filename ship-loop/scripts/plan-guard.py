@@ -3358,8 +3358,12 @@ def cmd_result(args):
         path = claim_path(raw, repo)
         if path not in reported:
             reported.append(path)
+    resumed = unpark(man, args.run_id, args.unit)
+    taken = take_yielding_claims(man, args.run_id, args.unit, reported)
     conflicts = claim_conflicts(man, args.unit, reported)
     if conflicts:
+        if taken or resumed:
+            save_manifest(man)
         raise_claim_conflict(args.run_id, args.unit, conflicts, "result refused")
 
     state = unit_state(man, args.unit)
@@ -4483,6 +4487,57 @@ def claim_conflicts(man, unit: str, paths) -> list:
     return conflicts
 
 
+def unit_parked(man, unit: str) -> bool:
+    return bool(((man.get("unit_state") or {}).get(unit) or {}).get("parked"))
+
+
+def area_rank(man, unit: str) -> int:
+    for rank, area in enumerate(areas_of(man, scoped=False)):
+        if area == unit_area(man, unit):
+            return rank
+    return 0
+
+
+def yield_reason(man, holder: str, claimant: str):
+    """Why holder's claim gives way to claimant's, or None.
+
+    A parked unit (waiting on another unit's commit) never holds a file against a unit that is
+    working: it merges onto that unit's commit when it resumes. A unit of a later area gives way
+    to one of an earlier area, which commits first under area gating anyway."""
+    if unit_parked(man, holder):
+        return "%s is parked (%s) and merges onto %s's commit" % (
+            holder, man["unit_state"][holder]["parked"].get("reason") or "waiting", claimant)
+    if area_rank(man, holder) > area_rank(man, claimant):
+        return "%s's area %s comes after %s's area %s; %s merges onto %s's commit" % (
+            holder, unit_area(man, holder), claimant, unit_area(man, claimant), holder, claimant)
+    return None
+
+
+def take_yielding_claims(man, run_id: str, unit: str, paths) -> list:
+    """Release, on the record, the claims of parked or later-area units that block unit on paths."""
+    free = merge_free_globs(man, unit)
+    taken = []
+    for path in paths:
+        if is_merge_free(path, free):
+            continue
+        for claim in claim_blockers(unit, path, open_claim_units(man), active_claims(man)):
+            why = yield_reason(man, claim["unit"], unit)
+            if not why:
+                continue
+            claim["released_at"] = now_ts()
+            claim["release_reason"] = "taken by %s: %s" % (unit, why)
+            taken.append({"file": path, "from": claim["unit"], "claimed": claim["path"], "because": why})
+    for t in taken:
+        append_log(
+            run_id,
+            "decision",
+            "released the claim of %s on %s for %s" % (t["from"], t["claimed"], unit),
+            unit=t["from"],
+            because=t["because"],
+        )
+    return taken
+
+
 def raise_claim_conflict(run_id: str, unit: str, conflicts, where: str) -> None:
     first = conflicts[0]
     raise Operational(
@@ -4544,8 +4599,12 @@ def cmd_claim(args):
             because=reason,
         )
         return "CLAIM_RELEASED", {"unit": args.unit, "released": released, "missing": missing}
+    resumed = unpark(man, args.run_id, args.unit)
+    taken = take_yielding_claims(man, args.run_id, args.unit, paths)
     conflicts = claim_conflicts(man, args.unit, paths)
     if conflicts:
+        if taken or resumed:
+            save_manifest(man)
         raise_claim_conflict(args.run_id, args.unit, conflicts, "claim refused")
     added = [path for path in paths if add_claim(man, args.unit, path, "explicit")]
     touch_activity(state)
@@ -4558,14 +4617,43 @@ def cmd_claim(args):
             unit=args.unit,
             because=args.reason,
         )
-    return "CLAIMED", {"unit": args.unit, "files": paths, "added": added}
+    return "CLAIMED", {"unit": args.unit, "files": paths, "added": added, "taken": taken}
+
+
+def unpark(man, run_id: str, unit: str) -> bool:
+    state = unit_state(man, unit)
+    if not state.get("parked"):
+        return False
+    state.pop("parked")
+    append_log(run_id, "note", "%s resumed" % unit, unit=unit)
+    return True
+
+
+def cmd_park(args):
+    """Mark a unit as waiting on another unit's commit: its claims give way to working units."""
+    man = load_manifest(args.run_id)
+    require_briefed(man, args.unit, "parking it")
+    state = unit_state(man, args.unit)
+    if args.undo:
+        resumed = unpark(man, args.run_id, args.unit)
+        save_manifest(man)
+        return "RESUMED", {"unit": args.unit, "was_parked": resumed}
+    reason = (args.reason or "").strip()
+    if not reason:
+        raise Operational("REFUSED", "park needs --reason (what it waits on), which is logged")
+    state["parked"] = {"at": now_ts(), "reason": reason}
+    touch_activity(state)
+    save_manifest(man)
+    append_log(args.run_id, "note", "%s parked" % args.unit, unit=args.unit, because=reason)
+    held = own_claimed(man, args.unit)
+    return "PARKED", {"unit": args.unit, "reason": reason, "claims_that_give_way": held}
 
 
 def cmd_claims(args):
     man = load_manifest(args.run_id)
     open_units = open_claim_units(man)
     rows = [
-        dict(claim, open=claim["unit"] in open_units)
+        dict(claim, open=claim["unit"] in open_units, parked=unit_parked(man, claim["unit"]))
         for claim in active_claims(man)
         if not args.unit or claim["unit"] == args.unit
     ]
@@ -4600,7 +4688,7 @@ def staged_claim_refusal(man, unit: str, repo: Path, run_id: str, others_only: b
     for path in staged:
         if is_merge_free(path, free):
             continue
-        blockers = claim_blockers(unit, path, open_units, claims)
+        blockers = [c for c in claim_blockers(unit, path, open_units, claims) if not yield_reason(man, c["unit"], unit)]
         if blockers:
             sys.stderr.write(
                 "plan-guard: %s is staged for %s but claimed by %s, which is still open "
@@ -8180,6 +8268,18 @@ def build_parser():
     p.add_argument("--release", action="store_true")
     p.add_argument("--reason", help="required with --release, and logged")
     p.set_defaults(func=cmd_claim)
+
+    park_help = (
+        "mark a unit as waiting on another unit's commit (PARKED); its claims then give way to any "
+        "working unit that needs the file, released on the record. --undo, or the unit's next claim "
+        "or result, resumes it"
+    )
+    p = sub.add_parser("park", help=park_help, description=park_help)
+    p.add_argument("--run-id", required=True)
+    p.add_argument("--unit", required=True)
+    p.add_argument("--reason", help="what it waits on; required unless --undo")
+    p.add_argument("--undo", action="store_true")
+    p.set_defaults(func=cmd_park)
 
     p = sub.add_parser("claims", help="list the claims held, and whether their unit is still open")
     p.add_argument("--run-id", required=True)

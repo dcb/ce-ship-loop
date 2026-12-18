@@ -3979,7 +3979,56 @@ expect AUDIT_DRIFT 1 -- "$PY" "$GUARD" audit --run-id clm-run
 [ "$(jget '["claimed_by_other"]["U2"][0]["file"]')" = "e.txt" ] || fail "audit: claimed_by_other names the file"
 [ "$(jget '["claimed_by_other"]["U2"].__len__()')" = "1" ] || fail "audit: a merge-free file is not claimed_by_other"
 cp "$WORK/clm-conf2.bak" "$CLM/.plan-guard.conf"; [ -s "$CLM/.plan-guard.conf" ] || rm -f "$CLM/.plan-guard.conf"
+# A parked unit's claim gives way to a working unit, on the record; its next claim resumes it.
+expect CLAIM_CONFLICT 1 -- "$PY" "$GUARD" claim --run-id clm-run --unit U3 --file b.txt
+expect REFUSED 1 -- "$PY" "$GUARD" park --run-id clm-run --unit U4
+expect PARKED 0 -- "$PY" "$GUARD" park --run-id clm-run --unit U4 --reason "waits on U3"
+expect CLAIMED 0 -- "$PY" "$GUARD" claim --run-id clm-run --unit U3 --file b.txt
+[ "$(jget '["taken"][0]["from"]')" = "U4" ] || fail "park: the parked holder's claim is taken: $LAST_OUT"
+expect LOG_RENDERED 0 -- "$PY" "$GUARD" log --run-id clm-run --render
+printf '%s\n' "$LAST_OUT" | grep -q "U4 is parked (waits on U3)" || fail "park: the taking is logged with its reason"
+expect CLAIM_CONFLICT 1 -- "$PY" "$GUARD" claim --run-id clm-run --unit U4 --file b.txt
+expect CLAIMS 0 -- "$PY" "$GUARD" claims --run-id clm-run --unit U4
+[ "$(jget '["claims"][0]["parked"]')" = "False" ] || fail "park: a claim by the parked unit resumes it: $LAST_OUT"
 expect RELEASED 0 -- "$PY" "$GUARD" release --all --repo "$CLM"
+
+# A later area's claim gives way to an earlier area's unit (built early under EARLY_BUILD=on).
+ARX="$WORK/area-yield"
+new_fixture_repo "$ARX"
+cat >"$ARX/plan.md" <<'PLAN'
+## Implementation Units
+
+## Setup
+
+### U1. First
+
+**Goal** - g
+**Dependencies** - none
+**Files** - `a.txt`
+**Approach** - straight-line
+
+## Screens
+
+### U2. Second
+
+**Goal** - g
+**Dependencies** - none
+**Files** - `b.txt`
+**Approach** - straight-line
+PLAN
+printf 'EARLY_BUILD=on\n' >>"$ARX/.plan-guard.conf"
+git -C "$ARX" add -A; git -C "$ARX" commit -qm "plan"
+expect LOCKED 0 -- "$PY" "$GUARD" lock "${PC[@]}" --run-id arx-run --plan "$ARX/plan.md" --repo "$ARX"
+expect PREPARED 0 -- "$PY" "$GUARD" packet --run-id arx-run --unit U2
+expect RELEASED 0 -- "$PY" "$GUARD" release-flight --run-id arx-run --unit U2
+expect CLAIMED 0 -- "$PY" "$GUARD" claim --run-id arx-run --unit U2 --file x.txt
+expect PREPARED 0 -- "$PY" "$GUARD" packet --run-id arx-run --unit U1
+expect RELEASED 0 -- "$PY" "$GUARD" release-flight --run-id arx-run --unit U1
+expect CLAIMED 0 -- "$PY" "$GUARD" claim --run-id arx-run --unit U1 --file x.txt
+[ "$(jget '["taken"][0]["from"]')" = "U2" ] || fail "area: the later area's claim gives way: $LAST_OUT"
+expect CLAIM_CONFLICT 1 -- "$PY" "$GUARD" claim --run-id arx-run --unit U2 --file x.txt
+[ "$(jget '["conflicts"][0]["unit"]')" = "U1" ] || fail "area: the earlier area keeps the file"
+expect RELEASED 0 -- "$PY" "$GUARD" release --all --repo "$ARX"
 
 # --------- status --order: fan-out first, waits_on, since, and idle alerts on a fixed clock
 ORD="$WORK/order"
