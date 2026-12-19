@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
-# reaccept --run-id R [--rev HEAD] [--area] [--all] [--entry E]...
-# Run owed acceptance entries in a clean tree. Entries in REACCEPT_AREA_ENTRIES
-# wait for --area, unless their last run failed. --all includes current passes.
+# reaccept --run-id R [--rev HEAD] [--area|--step-end] [--all] [--entry E]... [--reason OWNER-DECISION]
+# Run owed acceptance entries in a clean tree. With direct inputs, fit failures
+# then changed direct files per minute into the commit budget. With REACCEPT_FULL_AT=run,
+# --step-end settles all deferrals after the last unit. Otherwise use --area.
+# Repeat the sweep command to resume after a failure. --all includes current passes.
+# With a test budget, --all needs an owner reason to repeat a pass.
 # --entry restricts the selection. Each line names the result, entry and log.
 here=$(dirname "$(readlink -f "$0")")
 . "$here/_conf.sh"

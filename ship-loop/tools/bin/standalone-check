@@ -48,6 +48,12 @@ if [ -z "$units" ] && [ -n "${STANDALONE_CHECK:-}" ] && [ -z "${STANDALONE_COMMA
 fi
 git rev-parse --verify -q "$rev^{commit}" >/dev/null || { echo "standalone-check: unknown revision: $rev" >&2; exit 1; }
 
+if [ -n "${REACCEPT_BUDGET_SECONDS:-}" ]; then
+  [ -n "${REACCEPT_BUDGET_COMMAND:-}" ] || { echo "missing REACCEPT_BUDGET_COMMAND" >&2; exit 1; }
+  read -r -a checks <<< "$units ${STANDALONE_COMMANDS:-}"
+  "$REACCEPT_BUDGET_COMMAND" standalone "$rev" "${checks[@]}" || exit 1
+fi
+
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/standalone-check.XXXXXX")
 wt="$tmp/tree"; log="$tmp/log"; : > "$log"
 fails=0; made=0

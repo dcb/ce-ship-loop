@@ -2885,7 +2885,9 @@ def cmd_checkpoint(args):
             % (args.area, ", ".join(open_units)),
             {"area": args.area, "uncommitted": open_units},
         )
-    require_reaccept(man, Path(man.get("head_worktree") or man["repo"]), area=True)
+    repo = Path(man.get("head_worktree") or man["repo"])
+    final = args.area == next(reversed(areas_of(man, scoped=False)))
+    require_reaccept(man, repo, area=final or not full_at_run(repo))
     owed = deferred_owed(man, areas[args.area])
     holds = (read_repo_config(Path(man["repo"])).get(DEFERRED_HOLDS_KEY) or "on").strip().lower()
     if holds not in ("on", "off"):
@@ -5598,11 +5600,35 @@ def run_candidate(repo, commit, key, spec):
     env.update(CANDIDATE_BASE=key["parent"], CANDIDATE_TREE=key["tree"],
                CANDIDATE_COMMIT=commit, CANDIDATE_SOURCE=str(repo))
     with detached_tree(repo, commit, env, "candidate") as wt:
+        test_budget(wt, "validate", commit, key["parent"])
         for step in ("setup", "command"):
             if spec[step]:
                 rc = check_step(spec[step], wt, env)
                 if rc:
                     raise Operational("REFUSED", "candidate %s failed (exit %d)" % (step, rc))
+
+
+def test_budget(repo, action, rev="HEAD", *args, reason=None):
+    """Project adapter shares one locked ledger with direct shell and CI runs."""
+    conf = read_repo_config(repo)
+    command = conf.get("REACCEPT_BUDGET_COMMAND")
+    if not command and "REACCEPT_BUDGET_SECONDS" not in conf:
+        return None
+    if not command or not re.fullmatch(r"[1-9]\d*", conf.get("REACCEPT_BUDGET_SECONDS", "")):
+        raise Operational("REFUSED", "configure REACCEPT_BUDGET_COMMAND and REACCEPT_BUDGET_SECONDS")
+    env = clean_git_env(repo)
+    if reason is not None:
+        env["REACCEPT_OWNER_REASON"] = reason
+    proc = subprocess.run([*shlex.split(command), action, rev, *args], cwd=repo, env=env,
+                          text=True, stdout=subprocess.PIPE)
+    if proc.returncode:
+        raise Operational("REFUSED", "test budget %s refused" % action)
+    if action in ("plan", "area-plan", "validate"):
+        return True
+    try:
+        return json.loads(proc.stdout)
+    except ValueError:
+        raise Operational("REFUSED", "invalid test budget %s output" % action)
 
 
 def reaccept_config(repo):
@@ -5617,6 +5643,49 @@ def reaccept_config(repo):
     if bool(listing) != bool(command):
         raise Operational("REFUSED", "set both REACCEPT_LIST_COMMAND and REACCEPT_COMMAND")
     return listing, command, conf.get("REACCEPT_AREA_ENTRIES", "").split()
+
+
+def full_at_run(repo):
+    mode = read_repo_config(repo).get("REACCEPT_FULL_AT", "area")
+    if mode not in ("area", "run"):
+        raise Operational("REFUSED", "REACCEPT_FULL_AT must be run or area")
+    return mode == "run"
+
+
+def schedule_reaccept(owed, budget, area_entries, failures):
+    """Prioritize failed checks, then changed direct inputs per second."""
+    times = budget["expected_seconds"]
+    counts = budget["direct_counts"]
+    left = budget["remaining_seconds"]
+    cap = budget["limit_seconds"]
+    run, deferred, oversized = [], {}, []
+    def priority(e):
+        return (e not in failures, -counts[e] / times[e], times[e], e)
+    for e in sorted(owed, key=priority):
+        if e in area_entries and e not in failures:
+            why = "reserved for full sweep"
+        elif not counts[e] and e not in failures:
+            why = "indirect input or missing baseline"
+        elif times[e] > cap:
+            oversized.append(e)
+            continue
+        elif times[e] <= left:
+            run.append(e)
+            left -= times[e]
+            continue
+        else:
+            why = "remaining commit minutes exhausted"
+        deferred[e] = {"minutes": round(times[e]/60, 2), "reason": why}
+    return run, deferred, oversized
+
+
+def active_area_passes(man, repo, rev):
+    area = man.get("reaccept_area")
+    if area and (full_at_run(repo) or area["checkpoint"] == len(man.get("checkpoints", []))):
+        if subprocess.run(["git", "merge-base", "--is-ancestor", area["rev"], rev],
+                          cwd=repo, env=clean_git_env(repo)).returncode == 0:
+            return area
+    return None
 
 
 def reaccept_status(man, repo, listing, revision, area_entries=()):
@@ -5638,13 +5707,30 @@ def reaccept_status(man, repo, listing, revision, area_entries=()):
         raise Operational("REFUSED", "REACCEPT_AREA_ENTRIES names unknown entries: " + ", ".join(unknown))
     # Check each distinct base once, newest results first. Never borrow a
     # sibling branch's pass, or look past a failure for an older green run.
+    budget = test_budget(repo, "status", rev)
     affected = {rev: set()}
     last = dict.fromkeys(full)
     settled = set()
     owed = set(full)
+    recorded = set()
+    if budget is not None:
+        owed.difference_update(budget["current"])
+        # Older manifest-only passes use the project's conservative replay.
+        recorded.update(budget["recorded"])
+        for entry in budget.get("failed", []):
+            if entry in last:
+                last[entry] = {"exit": 1}
     for result in reversed(man.get("reaccept", [])):
         entry, base = result["entry"], result["rev"]
-        if entry not in owed or entry in settled:
+        if entry in settled or entry not in last:
+            continue
+        if entry in recorded and "reason" not in result:
+            # Never revive an older waiver after another attempt.
+            if last[entry] is None:
+                last[entry] = result
+            settled.add(entry)
+            continue
+        if entry not in owed:
             continue
         if base not in affected:
             rc = subprocess.run(["git", "merge-base", "--is-ancestor", base, rev],
@@ -5660,10 +5746,32 @@ def reaccept_status(man, repo, listing, revision, area_entries=()):
             settled.add(entry)
         elif entry not in affected[base]:
             owed.remove(entry)
-    # An area entry may wait for the checkpoint, but never after a known failure.
-    waits = {e for e in area_entries if not (last[e] or {}).get("exit", 0)}
-    return {"rev": rev, "entries": full, "owed": [e for e in full if e in owed],
-            "owed_at_commit": [e for e in full if e in owed and e not in waits], "last": last}
+    failures = {e for e in owed if (last[e] or {}).get("exit", 0)}
+    status = {"rev": rev, "entries": full, "last": last}
+    if budget is not None:
+        status["tests"] = budget
+    if budget and "direct_counts" in budget:
+        # The full sweep settles indirect changes until this checkpoint. A
+        # repair reopens a pass only when its own direct fingerprint changed.
+        area = active_area_passes(man, repo, rev)
+        if area:
+            owed -= {e for e in owed - failures if area["passes"].get(e) == budget["direct_keys"][e]}
+        # A quick pass must not promote extra work at the next token check.
+        saved = man.get("reaccept_schedule", {})
+        held = {e: note for e, note in saved.get("deferred", {}).items()
+                if saved["rev"] == rev and e in owed and e not in failures}
+        run, deferred, oversized = schedule_reaccept(owed - held.keys(), budget, area_entries, failures)
+        deferred.update(held)
+        costs = budget["expected_seconds"]
+        status.update(deferred=deferred, oversized=oversized, scheduled=run,
+                      full_at="step end" if full_at_run(repo) else "area end",
+                      deferred_minutes=round(sum(costs[e] for e in deferred)/60, 2),
+                      scheduled_minutes=round(sum(costs[e] for e in run)/60, 2))
+        status["owed_at_commit"] = run + oversized + sorted(failures - set(run) - set(oversized))
+    else:
+        status["owed_at_commit"] = [e for e in full if e in owed and (e not in area_entries or e in failures)]
+    status["owed"] = [e for e in full if e in owed]
+    return status
 
 
 def require_reaccept(man, repo, area=False):
@@ -5673,8 +5781,9 @@ def require_reaccept(man, repo, area=False):
     status = reaccept_status(man, repo, listing, "HEAD", area_entries)
     owed = status["owed" if area else "owed_at_commit"]
     if owed:
+        sweep = " --step-end" if full_at_run(repo) else " --area"
         raise Operational("BLOCKED", "acceptance owed: %s. Run reaccept --run-id %s --rev %s%s"
-                          % (", ".join(owed), man["run_id"], status["rev"], " --area" if area else ""), status)
+                          % (", ".join(owed), man["run_id"], status["rev"], sweep if area else ""), status)
 
 
 def record_reaccept(man, rev, entry, **detail):
@@ -5713,29 +5822,94 @@ def cmd_reaccept(args):
                 raise Operational("REFUSED", "--waive needs --reason")
             return "WAIVED", record_reaccept(man, rev, args.waive, reason=args.reason)
         if args.record:
+            if "tests" in status:
+                raise Operational("REFUSED", "use the budgeted runner so time and input hashes are recorded")
             if len(selected) != 1 or args.exit is None or not args.log:
                 raise Operational("REFUSED", "--record needs one --entry, --exit and --log")
             return "RECORDED", record_reaccept(man, rev, selected[0], exit=args.exit, log=args.log)
+        if full_at_run(repo):
+            # Legacy per-area driver calls must not start a full step sweep.
+            args.area = args.step_end
+            if args.step_end and set(man["units"]) - set(committed_units(man)):
+                raise Operational("REFUSED", "finish all plan units before --step-end")
+        elif args.step_end:
+            raise Operational("REFUSED", "--step-end needs REACCEPT_FULL_AT=run")
+        automatic = "scheduled" in status and not (args.area or args.all or selected)
+        if automatic:
+            man["reaccept_schedule"] = {"rev": rev, "deferred": status["deferred"]}
+            save_manifest(man)
+        if args.area and "scheduled" in status and not selected:
+            area = active_area_passes(man, repo, rev)
+            if not area:
+                area = {"rev": rev, "checkpoint": len(man.get("checkpoints", [])), "passes": {}}
+                man["reaccept_area"] = area
+            for entry in set(status["entries"]) - set(status["owed"]):
+                area["passes"][entry] = status["tests"]["direct_keys"][entry]
+            save_manifest(man)
     # No run lock during setup or testing. Save each result against the
     # pinned revision, reloading the manifest under lock between entries.
     pending = status["entries" if args.all else "owed" if args.area or selected else "owed_at_commit"]
+    if "tests" in status:
+        print("tests " + json.dumps({k: status["tests"][k] for k in
+                                    ("commit_minutes", "today_minutes", "slowest")}), file=sys.stderr)
+    if automatic:
+        pending = status["scheduled"]
+        print("scheduled %.2f min, deferred %.2f min to %s" %
+              (status["scheduled_minutes"], status["deferred_minutes"], status["full_at"]), file=sys.stderr)
+        for e, detail in status["deferred"].items():
+            print("DEFERRED %s %.2f min (%s)" % (e, detail["minutes"], detail["reason"]), file=sys.stderr)
+        blocked = set(status["owed_at_commit"]) & status["deferred"].keys()
+        if blocked:
+            raise Operational("BLOCKED", "previous failure still owed, retry at the full sweep: " + ", ".join(sorted(blocked)))
+        if status["oversized"] and not args.reason:
+            details = ", ".join("%s %.2f min" % (e, status["tests"]["expected_seconds"][e]/60)
+                                for e in status["oversized"])
+            raise Operational("REFUSED", "split the oversized check or retry a failed full check at the sweep: " + details)
+        pending = pending + status["oversized"]
     todo = [e for e in pending if not selected or e in selected]
+    if "tests" in status:
+        if not args.area and any(e in area_entries and not (status["last"][e] or {}).get("exit") for e in todo):
+            raise Operational("REFUSED", "reserve full checks for the final sweep")
+        if args.reason is not None and not args.reason.strip():
+            raise Operational("REFUSED", "owner override needs a nonempty --reason")
+        if todo:
+            test_budget(repo, "area-plan" if args.area and "scheduled" in status else "plan", rev, *todo, reason=args.reason)
     if not todo:
         return 0
     env = clean_git_env(repo)
+    env.pop("REACCEPT_AREA_REV", None)
+    if args.area and "scheduled" in status:
+        env["REACCEPT_AREA_REV"] = rev
+        env["REACCEPT_SWEEP_ENTRIES"] = json.dumps(todo)
+    if args.reason is not None:
+        env["REACCEPT_OWNER_REASON"] = args.reason
     failed = False
     try:
         logs = Path(tempfile.mkdtemp(prefix="reaccept-", dir=run_dir(args.run_id))).resolve()
+        env["REACCEPT_BATCH_DIR"] = str(logs)
         with detached_tree(repo, rev, env, "reaccept") as wt:
             try:
                 if check_step(env.get("STANDALONE_SETUP", ""), wt, env):
                     raise Operational("REFUSED", "reaccept setup failed")
                 for i, entry in enumerate(todo):
+                    if automatic and i and not args.reason:
+                        seconds = status["tests"]["expected_seconds"][entry]
+                        if seconds > test_budget(repo, "summary", rev)["remaining_seconds"]:
+                            print("DEFERRED %s %.2f min (previous check ran longer)" %
+                                  (entry, seconds/60), file=sys.stderr)
+                            continue
                     path = logs / ("%03d.log" % i)
+                    started = time.monotonic()
                     with path.open("w") as log:
                         rc = check_step(command.replace("{entry}", shlex.quote(entry)), wt, env, log)
                     with run_lock(args.run_id):
-                        record_reaccept(load_manifest(args.run_id), rev, entry, exit=rc, log=str(path))
+                        latest = load_manifest(args.run_id)
+                        if not rc and "scheduled" in status:
+                            area = active_area_passes(latest, repo, rev)
+                            if area:
+                                area["passes"][entry] = status["tests"]["direct_keys"][entry]
+                        record_reaccept(latest, rev, entry, exit=rc, log=str(path),
+                                        seconds=round(time.monotonic() - started, 3))
                     print("%s %s %s" % ("FAIL" if rc else "ok", entry, path), flush=True)
                     failed |= rc != 0
             finally:
@@ -5744,6 +5918,8 @@ def cmd_reaccept(args):
                     failed = True
     except (OSError, subprocess.CalledProcessError) as exc:
         raise Operational("REFUSED", "reaccept failed (%s)" % exc)
+    if "tests" in status:
+        print("tests " + json.dumps(test_budget(repo, "summary", rev)), file=sys.stderr)
     return int(failed)
 
 
@@ -6200,6 +6376,9 @@ def cmd_audit(args):
             # than a commit with no trailer at all.
             unattributed.append({"sha": rec["sha"][:12], "subject": rec["subject"]})
     driver_fixes = driver_fix_findings(man, repo, per_fix)
+    overrides = test_budget(repo, "audit")
+    if overrides:
+        findings["test_budget_overrides"] = overrides
     waivers = [row for row in man.get("reaccept", []) if "reason" in row]
     if waivers:
         findings["reaccept_waivers"] = waivers
@@ -6587,11 +6766,20 @@ def cmd_check_workflow(args):
 
 def cmd_status(args):
     man = load_manifest(args.run_id)
+    repo = Path(man.get("head_worktree") or man["repo"])
+    summary = test_budget(repo, "summary")
+    tests = {"tests": summary} if summary is not None else {}
+    if summary is not None:
+        listing, _, fixed = reaccept_config(repo)
+        if listing:
+            debt = reaccept_status(man, repo, listing, "HEAD", fixed)
+            tests.update({k: debt[k] for k in ("deferred", "deferred_minutes", "full_at") if k in debt})
     if args.order:
         if sync_committed_stages(man):
             save_manifest(man)
-        return "STATUS", status_order(man)
+        return "STATUS", dict(status_order(man), **tests)
     body = {
+        **tests,
         "run_id": man["run_id"],
         "repo": man["repo"],
         "plan_rel": man["plan_rel"],
@@ -8874,7 +9062,8 @@ def build_parser():
     p.add_argument("--rev")
     p.add_argument("--entry", action="append", default=[])
     p.add_argument("--all", action="store_true")
-    p.add_argument("--area", action="store_true", help="also run the owed REACCEPT_AREA_ENTRIES")
+    p.add_argument("--area", action="store_true", help="area checkpoint checks per REACCEPT_FULL_AT")
+    p.add_argument("--step-end", action="store_true", help="settle outstanding checks at the last checkpoint")
     p.add_argument("--exit", type=int)
     p.add_argument("--log")
     p.add_argument("--reason")

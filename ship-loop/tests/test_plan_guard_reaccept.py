@@ -239,3 +239,143 @@ test "$1" != "${FAIL-}"
         self.guard("override", "--run-id", RUN, "--unit", UNIT, "--reason", "urgent")
         token = self.guard("commit-token", "--run-id", RUN, "--unit", UNIT)[1]["commit_token"]
         self.commit("urgent\n\nPlan-Unit: U1\nShip-Token: " + token)
+
+    def test_budget(self):
+        adapter = self.tmp / "budget"
+        adapter.write_text("""#!/bin/sh
+case "$1" in
+  summary) echo '{"commit_minutes":4,"today_minutes":17,"slowest":["foo",4]}' ;;
+  status) echo '{"recorded":["foo"],"current":["foo"],"commit_minutes":4,"today_minutes":17,"slowest":["foo",4]}' ;;
+  plan) test "$REACCEPT_OWNER_REASON" = "approved final check" || { echo "over budget" >&2; exit 1; } ;;
+  audit) echo '[{"reason":"approved final check"}]' ;;
+  *) exit 2 ;;
+esac
+""")
+        adapter.chmod(0o755)
+        self.conf(self.base_conf + f"REACCEPT_BUDGET_SECONDS=600\nREACCEPT_BUDGET_COMMAND={adapter}\n")
+        self.assertEqual(self.status()["owed"], ["bar two"])
+        self.assertEqual(self.status()["tests"]["today_minutes"], 17)
+        for args in ([], ["--unit", UNIT], ["--order"]):
+            result = self.guard("status", "--run-id", RUN, *args)
+            self.assertEqual(result[1]["tests"]["slowest"], ["foo", 4], result)
+        self.assertIn("over budget", self.runner().stderr)
+        self.assertFalse(self.steps.exists(), "setup ran before refusal")
+        self.assertNotEqual(self.runner("--reason", " ").returncode, 0)
+        run = self.runner("--reason", "approved final check")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("today_minutes", run.stderr)
+        self.assertGreater(self.manifest()["reaccept"][-1]["seconds"], 0)
+        self.assertEqual(self.guard("audit", "--run-id", RUN)[1]["test_budget_overrides"][0]["reason"],
+                         "approved final check")
+        self.assertNotEqual(self.pg("--record", "--rev", self.base, "--entry", "foo",
+                                   "--exit", "0", "--log", "fake")[2], 0)
+
+    def with_scheduler(self, foo=360, bar=300, count=0):
+        self.listing.write_text("printf '%s\n' foo 'bar two'\n")
+        adapter = self.tmp / "budget"
+        adapter.write_text("""#!/bin/sh
+case "$1" in
+  summary) echo '{"remaining_seconds":600}' ;;
+  status)
+    key=$(git rev-parse "$2:pkg/foo.go") || exit 1
+    echo '{"recorded":[],"current":[],"commit_minutes":0,"today_minutes":0,"slowest":null,
+      "remaining_seconds":600,"limit_seconds":600,"expected_seconds":{"foo":%d,"bar two":%d},
+      "direct_counts":{"foo":2,"bar two":%d},"direct_keys":{"foo":"'"$key"'","bar two":"unchanged"}}' ;;
+  plan|area-plan) exit 0 ;;
+  *) exit 2 ;;
+esac
+""" % (foo, bar, count))
+        adapter.chmod(0o755)
+        self.conf(self.base_conf + f"REACCEPT_BUDGET_SECONDS=600\nREACCEPT_BUDGET_COMMAND={adapter}\n")
+
+    def test_rank_and_hold_deferred(self):
+        self.with_scheduler(count=1)
+        self.assertEqual(self.status()["scheduled"], ["foo"], "ignored direct changes per minute")
+        result = self.runner()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("DEFERRED bar two 5.00 min (remaining", result.stderr)
+        self.assertIn("scheduled 6.00 min, deferred 5.00 min", result.stderr)
+        self.assertIn("ok foo ", result.stdout)
+        self.assertEqual(self.status()["owed_at_commit"], [], "fast pass promoted deferred work")
+        self.assertEqual(self.status()["owed"], ["bar two"])
+        self.assertEqual(self.runner().stdout, "")
+        self.assertIn("ok bar two ", self.runner("--area").stdout)
+        self.assertEqual(self.status()["owed"], [])
+
+    def test_area_repair_only_reopens_direct_inputs(self):
+        self.with_scheduler()
+        self.assertIn("indirect input", self.runner().stderr)
+        self.env["FAIL"] = "bar two"
+        self.assertEqual(self.runner("--area").returncode, 1)
+        self.assertEqual(self.status()["owed_at_commit"], ["bar two"])
+        self.env.pop("FAIL")
+        self.assertIn("ok bar two ", self.runner("--area").stdout)
+        self.assertEqual(self.runner("--area").stdout, "")
+        self.write("pkg/foo.go", "repair")
+        self.commit("repair")
+        self.assertEqual(self.status()["owed"], ["foo"])
+        self.assertIn("ok foo ", self.runner().stdout)
+        self.assertEqual(self.status()["owed"], [])
+        self.assertEqual(self.runner("--area").stdout, "")
+
+    def test_oversize_direct_only(self):
+        self.with_scheduler(foo=601, bar=900)
+        self.assertEqual(self.status()["oversized"], ["foo"])
+        result = self.runner()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("foo 10.02 min", result.stderr)
+        self.assertIn("DEFERRED bar two 15.00 min", result.stderr)
+        self.assertFalse(self.steps.exists())
+
+    def test_deferred_gate_at_checkpoint(self):
+        self.with_scheduler()
+        self.assertEqual(self.runner().returncode, 0)
+        self.guard("install-hook", "--run-id", RUN)
+        self.write("pkg/foo.go", "changed")
+        self.findings([])
+        token = self.verdict()[1]["commit_token"]
+        self.git("add", "pkg/foo.go")
+        self.git("commit", "-q", "-m", "unit\n\nPlan-Unit: U1\nShip-Token: " + token)
+        self.assertEqual(self.runner().returncode, 0)
+        report = self.tmp / "report"
+        report.write_text("verified " * 200)
+        checkpoint = ("checkpoint", "--run-id", RUN, "--area", "all", "--report", str(report))
+        self.assertEqual(self.guard(*checkpoint)[0], "BLOCKED")
+        self.assertIn("ok bar two ", self.runner("--area").stdout)
+        self.assertEqual(self.guard(*checkpoint)[2], 0)
+
+    def test_run_sweep_only_at_exit_and_retry(self):
+        self.with_scheduler()
+        self.conf((self.repo / ".plan-guard.conf").read_text() + "REACCEPT_FULL_AT=run\n")
+        self.assertIn("step end", self.runner("--area").stderr)
+        self.assertEqual(self.status()["owed"], ["bar two"])
+        self.assertNotEqual(self.runner("--step-end").returncode, 0)
+        self.guard("install-hook", "--run-id", RUN)
+        self.write("pkg/foo.go", "changed")
+        self.findings([])
+        token = self.verdict()[1]["commit_token"]
+        self.git("add", "pkg/foo.go")
+        self.git("commit", "-q", "-m", "unit\n\nPlan-Unit: U1\nShip-Token: " + token)
+        self.assertEqual(self.runner().returncode, 0)
+        self.edit_manifest(lambda m: m["units"].update(U2=dict(m["units"][UNIT], order=2, area="exit")))
+        report = self.tmp / "report"
+        report.write_text("verified " * 200)
+        checkpoint = ("checkpoint", "--run-id", RUN, "--report", str(report), "--area")
+        self.assertEqual(self.guard(*checkpoint, "all")[2], 0)
+        self.assertEqual(self.guard("status", "--run-id", RUN)[1]["deferred"]["bar two"]["minutes"], 5)
+        self.assertNotEqual(self.runner("--step-end").returncode, 0)
+        # Move the completed fixture unit to the last area.
+        def finish(m):
+            del m["units"]["U2"]
+            m["units"][UNIT]["area"] = "exit"
+        self.edit_manifest(finish)
+        self.assertEqual(self.guard(*checkpoint, "exit")[0], "BLOCKED")
+        self.env["FAIL"] = "bar two"
+        self.assertEqual(self.runner("--step-end").returncode, 1)
+        self.assertEqual(self.status()["owed_at_commit"], ["bar two"])
+        self.env.pop("FAIL")
+        retry = self.runner("--step-end")
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertEqual(len(retry.stdout.splitlines()), 1)
+        self.assertEqual(self.guard(*checkpoint, "exit")[2], 0)
+        self.assertEqual(self.runner("--step-end").stdout, "")

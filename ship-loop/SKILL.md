@@ -307,8 +307,13 @@ What stays yours:
   wrong, and fixing them comes before the next unit.
 - **After every commit**, fixes included, the driver runs `tools/bin/reaccept --run-id R`
   when the shared test stack is free. Run it once at the start to establish the baseline.
-  It builds a clean copy and runs missing, failed and affected entries. Clear them before
-  the next unit commit. The slow entries named in `REACCEPT_AREA_ENTRIES` wait for the area's end. Record a driver fix with `fix-commit`, then use `ship-commit --unit FIX-<n>`
+  With direct inputs configured, the runner retries failures first, then fits checks
+  by changed direct files per minute into the remaining commit budget. It prints each
+  deferral with its cost and reason. Only the scheduled checks and failures hold the
+  next unit commit. Split any single oversized direct check. Unknown times and repeated
+  passes are refused. Pass an explicit owner decision as `--reason` for the audit.
+  Without direct inputs, clear all owed checks except `REACCEPT_AREA_ENTRIES` before
+  the next unit commit. Record a driver fix with `fix-commit`, then use `ship-commit --unit FIX-<n>`
   with the run and message file. The same candidate check applies.
   Without the two `REACCEPT_*` keys, keep using
   `tools/bin/standalone-check --units "<units committed so far>"` after each commit.
@@ -338,13 +343,19 @@ What stays yours:
 When the last unit of an area is committed:
 
 1. **Test the area yourself.** In a clean worktree of `HEAD`, run the acceptance command
-   for every unit of the area. With `reaccept --run-id R --area`, the checkpoint requires the full
-   list and unaffected passes still count. Omit `--units` below so they run only once.
+   for the scheduled checks. With `REACCEPT_FULL_AT=run`, intermediate checkpoints
+   require the same direct checks and failures as commits. Keep all deferred work
+   visible in status. Once all units have landed, run `reaccept --run-id R --step-end`
+   before the last plan checkpoint. Otherwise run `reaccept --run-id R --area` per
+   area. Repeat the same sweep command after repairs. With direct inputs configured,
+   only failed checks and checks whose direct files changed reopen. Omit `--units`
+   below so the same checks run only once.
    Drive the area's paths end to end as a person would
    use them (the screens through a browser tool, the commands, the calls), on realistic
    data, in every form factor the project targets. Keep the evidence: screenshots, the
    numbers, the outputs.
-   **Time the CI in the same worktree.** `tools/bin/standalone-check --units "<the area's
+   When the budget adapter already timed these targets, use the recorded minutes.
+   Otherwise **time the CI in the same worktree.** `tools/bin/standalone-check --units "<the area's
    units>" --times <root>/plans/<plan-slug>-ci-<area>.tsv --prev <the previous area's .tsv>`
    runs every CI target (`STANDALONE_COMMANDS` is the list) and prints each one's seconds.
    Put the times in the area report. A target 20% slower than at the previous area

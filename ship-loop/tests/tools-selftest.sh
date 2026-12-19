@@ -598,6 +598,9 @@ if sel standalone; then
   mkdir sk && git -C sk init -q && git -C sk config user.email t@example.com && git -C sk config user.name t && git -C sk config commit.gpgsign false
   printf 'good:\n\ttrue\nbad:\n\tfalse\nslow:\n\tsleep 2\n' > sk/Makefile; git -C sk add -A && git -C sk commit -qm mk
   conf() { printf '%s\n' "$@" > sk/.plan-guard.conf; }
+  conf "STANDALONE_SETUP=touch $tmp/early" "STANDALONE_CHECK=true" "REACCEPT_BUDGET_SECONDS=600" "REACCEPT_BUDGET_COMMAND=false"
+  (cd sk && standalone-check --units U1 >/dev/null 2>&1); rc=$?
+  ok "standalone-check: a budget refusal stops setup" eq "$rc$(test -e "$tmp/early" && echo ran)" 1
   conf "STANDALONE_SETUP=touch built" "STANDALONE_CHECK=test {unit} = U1" "STANDALONE_COMMANDS=good bad" "STANDALONE_RESTORE=touch $tmp/restored"
   out=$(cd sk && standalone-check --units "U1 U2" 2>&1); rc=$?
   ok "standalone-check: a failing command fails the run (red)" eq "$rc" 1
