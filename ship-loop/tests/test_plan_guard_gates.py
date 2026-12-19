@@ -42,6 +42,13 @@ class GatesHarness(Harness):
         else:
             self.env["PLAN_GUARD_GATES"] = self.gates
 
+    def lock(self, text, run="r2"):
+        """Lock another plan as a new run."""
+        self.write("docs/plan2.md", text)
+        self.commit("another plan")
+        return self.guard("lock", "--run-id", run, "--plan", "docs/plan2.md", "--repo", str(self.repo),
+                          *self.plan_check_args())
+
     def unit_commit(self, unit, rel, text="package pkg\n// more\n"):
         """A commit that carries a unit, as the record sees it (no hook is installed here)."""
         self.write(rel, text)
@@ -55,7 +62,7 @@ class Lock(GatesHarness):
     plan = SIZED
 
     def test_a_new_run_gets_every_gate_and_says_so(self):
-        every = ["ci", "design", "candidate", "size", "checklist", "freeze"]
+        every = ["ci", "design", "candidate", "size", "checklist", "freeze", "lint"]
         self.assertEqual(self.manifest()["gates"], every)
         self.assertEqual(self.guard("status", "--run-id", RUN)[1]["gates"], every)
 
@@ -319,12 +326,6 @@ class SizeGate(GatesHarness):
     plan = plan_of((UNIT, "foo", "**Size:** 300 lines\n**Kind:** contract\n"),
                    (U2, "bar", "**Size:** ~1,200 lines\n"), (U3, "baz", "**Size:** 80\n"))
 
-    def lock(self, text, run="r2"):
-        self.write("docs/plan2.md", text)
-        self.commit("another plan")
-        return self.guard("lock", "--run-id", run, "--plan", "docs/plan2.md", "--repo", str(self.repo),
-                          *self.plan_check_args())
-
     def test_a_plan_sizes_every_unit(self):
         self.assertEqual([self.manifest()["units"][u]["size"] for u in (UNIT, U2, U3)], [300, 1200, 80])
         word, body, rc, err = self.lock(plan_of((UNIT, "foo", "**Size:** 300 lines\n"), (U2, "bar", "")))
@@ -385,6 +386,44 @@ class SizeGate(GatesHarness):
         word, _, _, err = self.guard("packet", "--run-id", "r2", "--unit", U2, "--worktree", str(path))
         self.assertEqual(word, "CONTRACT_FIRST", err)
         self.assertIn("has no contract unit", err)
+
+
+class PlanLint(GatesHarness):
+    gates = "lint"
+
+    @staticmethod
+    def depends(text, unit, on):
+        """The plan with `unit` depending on `on` (the words of its Dependencies field)."""
+        head, rest = text.split("### %s. " % unit)
+        return head + "### %s. " % unit + rest.replace("**Dependencies:** none", "**Dependencies:** " + on, 1)
+
+    def test_a_heading_that_looks_like_a_unit_and_is_not_one_is_refused(self):
+        text = plan_of((UNIT, "foo", ""), (U2, "bar", "")).replace("### U2. ", "### U2a. ")
+        word, body, rc, err = self.lock(text)
+        self.assertEqual((word, rc, body["unread_headings"]), ("REFUSED", 1, ["### U2a. Unit U2"]))
+        self.assertIn("would never be built", err)
+        deeper = plan_of((UNIT, "foo", ""), (U2, "bar", "")).replace("### U2. ", "#### U2. ")
+        self.assertEqual(self.lock(deeper, "r3")[1]["unread_headings"], ["#### U2. Unit U2"])
+
+    def test_a_dependency_on_a_unit_the_plan_does_not_have_is_refused(self):
+        text = self.depends(plan_of((UNIT, "foo", ""), (U2, "bar", "")), U2, "U1; Step 2 U7, U9 (grants)")
+        word, body, rc, err = self.lock(text)
+        self.assertEqual((word, rc, body["unknown_dependencies"]), ("REFUSED", 1, {U2: ["U7", "U9"]}))
+        self.assertIn("S2U4", err)
+
+    def test_dependencies_that_go_round_are_refused(self):
+        three = plan_of((UNIT, "foo", ""), (U2, "bar", ""), (U3, "baz", ""))
+        loop = self.depends(self.depends(self.depends(three, UNIT, "Step 2 U3"), U2, "U1"), U3, "U2")
+        word, body, rc, err = self.lock(loop)
+        self.assertEqual((word, rc, body["cycle"]), ("REFUSED", 1, [UNIT, U3, U2, UNIT]))
+        self.assertIn("none of them could ever start", err)
+        itself = self.depends(three, U3, "U2, and Step 2 U3")
+        self.assertEqual(self.lock(itself, "r3")[1]["cycle"], [U3, U3])
+
+    def test_a_plan_in_order_is_locked(self):
+        three = plan_of((UNIT, "foo", ""), (U2, "bar", ""), (U3, "baz", ""))
+        chain = self.depends(self.depends(three, U2, "U1"), U3, "U1, U2")
+        self.assertEqual(self.lock(chain)[0], "LOCKED")
 
 
 class ChecklistGate(GatesHarness):

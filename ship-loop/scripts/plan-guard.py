@@ -204,7 +204,7 @@ EARLY_BUILD_KEY = "EARLY_BUILD"
 AREA_GATE_KEY, AREA_GATE_MODES = "AREA_GATE", ("order", "dependencies")
 # The gates a run gets when it is locked. A run locked before a gate existed keeps running
 # without it: a gate that appears under a run in flight halts it in the middle of a unit.
-RUN_GATES = ("ci", "design", "candidate", "size", "checklist", "freeze")
+RUN_GATES = ("ci", "design", "candidate", "size", "checklist", "freeze", "lint")
 # The self-tests lock runs without the gates they are not about (a comma list, or `none`); the lock
 # reply and `status` name the gates a run has, so a run locked without one is visible.
 GATES_ENV = "PLAN_GUARD_GATES"
@@ -225,6 +225,9 @@ CANDIDATE_GAP_KEY = "CANDIDATE_GAP_REASON"
 # one only when its area's contract unit (**Kind:** contract) is committed.
 UNIT_MAX_KEY, DEFAULT_UNIT_MAX_LINES, UNIT_GROWTH = "UNIT_MAX_LINES", 1500, 1.5
 SIZE_RE = re.compile(r"(\d[\d,. ]*)")
+# Lint: a plan the controller would misread is refused at lock, not built wrong. A heading that
+# looks like a unit and is not read as one would be dropped without a word.
+UNIT_LIKE_HEAD_RE = re.compile(r"^#{2,6}\s+(U\d+\w*)\s*[.:)\-]")
 # Checklist: a rule nothing checks is not kept. The review checklist holds at most
 # REVIEW_CHECKLIST_MAX rows (top-level list items); a row a test or lint can enforce becomes that
 # check, and a new row replaces an old one.
@@ -2576,6 +2579,61 @@ def assert_areas_small(parsed, repo: Path) -> None:
             )
 
 
+def assert_plan_reads_whole(parsed, plan_text: str) -> None:
+    """Refuse a plan whose units or order the controller would read differently from its author."""
+    units = parsed["units"]
+    stray = []
+    for line in plan_text.splitlines():
+        m = UNIT_LIKE_HEAD_RE.match(line)
+        if m and not UNIT_HEAD_RE.match(line):
+            stray.append(line.strip())
+    if stray:
+        raise Operational(
+            "REFUSED",
+            "these headings look like units and are not read as units, so they would never be built: "
+            "%s. A unit heading is `### U<number>. <Title>` (U8, never U8a or a deeper heading): "
+            "renumber them" % "; ".join(stray[:6]),
+            {"unread_headings": stray},
+        )
+    other_plan = (
+        "A unit of another plan is never written as a bare U-number in **Dependencies:** "
+        "(write it with its plan's prefix, S2U4, or in words, \"Step 2 unit 4\"): the controller "
+        "reads every U<number> there as a unit of this plan"
+    )
+    unknown = {u: sorted(d for d in info["dependencies"] if d not in units) for u, info in units.items()}
+    unknown = {u: deps for u, deps in unknown.items() if deps}
+    if unknown:
+        raise Operational(
+            "REFUSED",
+            "dependencies on units this plan does not have: %s. %s"
+            % ("; ".join("%s on %s" % (u, ", ".join(d)) for u, d in sorted(unknown.items())), other_plan),
+            {"unknown_dependencies": unknown},
+        )
+    state, cycle = {}, []
+
+    def walk(unit, trail):
+        state[unit] = "open"
+        for dep in units[unit]["dependencies"]:
+            if cycle:
+                return
+            if state.get(dep) == "open":
+                cycle.extend(trail[trail.index(dep):] + [dep] if dep in trail else [unit, dep])
+            elif dep not in state:
+                walk(dep, trail + [dep])
+        state[unit] = "done"
+
+    for unit in sorted(units, key=lambda u: units[u]["order"]):
+        if unit not in state and not cycle:
+            walk(unit, [unit])
+    if cycle:
+        raise Operational(
+            "REFUSED",
+            "the units' dependencies go round in a circle (%s), so none of them could ever start. %s"
+            % (" -> ".join(cycle), other_plan),
+            {"cycle": cycle},
+        )
+
+
 def unit_max_lines(repo: Path) -> int:
     return positive_int_conf(repo, UNIT_MAX_KEY, DEFAULT_UNIT_MAX_LINES)[0]
 
@@ -2806,6 +2864,8 @@ def cmd_lock(args):
     if new_run:
         plan_check_data, approval = read_plan_check(args)
         assert_areas_small(parsed, repo)
+        if "lint" in lock_gates():
+            assert_plan_reads_whole(parsed, plan_text)
         if "size" in lock_gates():
             assert_units_small(parsed, repo)
         require_checklist(repo, lock_gates(), "lock the run")
@@ -3669,6 +3729,8 @@ def cmd_relock(args):
     for uid, info in parsed["units"].items():
         assert_declared_paths_safe(uid, info["files"])
     assert_areas_small(parsed, Path(man["repo"]))
+    if "lint" in (man.get("gates") or ()):
+        assert_plan_reads_whole(parsed, plan_text)
     if "size" in (man.get("gates") or ()):
         assert_units_small(parsed, Path(man["repo"]))
     previous_units = man.get("units") or {}

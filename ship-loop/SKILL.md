@@ -230,9 +230,11 @@ wrote themselves or a one-unit change; it is logged and shown in the audit.
    `**Area:**` field per unit, or `## ` headings under `## Implementation Units`) so each
    area is small enough to finish and test end to end before the next one builds on it.
    A large plan is many areas, not large areas. The lock also refuses a unit with no
-   `**Size:**` or one over `UNIT_MAX_LINES`, and a review checklist over its limit (Step 6).
+   `**Size:**` or one over `UNIT_MAX_LINES`, a review checklist over its limit (Step 6),
+   and a plan it would misread: a unit-like heading it does not parse (`U8a`), a dependency
+   on a unit the plan lacks (another plan's unit is `S2U4`, never a bare `U4`), a cycle.
    The reply lists the run's **gates** (`ci`, `design`, `candidate`, `size`, `checklist`,
-   `freeze`) and `skill_changed`: skill files that differ from the project's last run. If
+   `freeze`, `lint`) and `skill_changed`: skill files that differ from the project's last run. If
    that list is not empty, register the change as a trial before the first unit ("Between
    rounds"). A run locked before a gate existed runs without it.
 3. **What is shipped** comes from git (`Plan-Unit:` trailers, `plan-guard.py audit`),
