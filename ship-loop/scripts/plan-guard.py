@@ -204,7 +204,7 @@ EARLY_BUILD_KEY = "EARLY_BUILD"
 AREA_GATE_KEY, AREA_GATE_MODES = "AREA_GATE", ("order", "dependencies")
 # The gates a run gets when it is locked. A run locked before a gate existed keeps running
 # without it: a gate that appears under a run in flight halts it in the middle of a unit.
-RUN_GATES = ("ci", "design", "candidate")
+RUN_GATES = ("ci", "design", "candidate", "size", "checklist", "freeze")
 # The self-tests lock runs without the gates they are not about (a comma list, or `none`); the lock
 # reply and `status` name the gates a run has, so a run locked without one is visible.
 GATES_ENV = "PLAN_GUARD_GATES"
@@ -219,6 +219,22 @@ CI_TIMEOUT_SECONDS = 120
 # Candidate: every commit of the run is checked as the exact tree it will be (CANDIDATE_CHECK_COMMAND,
 # run by ship-commit on a clean checkout). CANDIDATE_GAP_REASON says why a project has no such command.
 CANDIDATE_GAP_KEY = "CANDIDATE_GAP_REASON"
+# Size: a unit is one operation end to end. The plan estimates each unit's written lines
+# (**Size:**); lock refuses a unit with no estimate or one over UNIT_MAX_LINES, and the first code
+# review refuses a unit that grew past UNIT_GROWTH times the limit. A unit starts beside another
+# one only when its area's contract unit (**Kind:** contract) is committed.
+UNIT_MAX_KEY, DEFAULT_UNIT_MAX_LINES, UNIT_GROWTH = "UNIT_MAX_LINES", 1500, 1.5
+SIZE_RE = re.compile(r"(\d[\d,. ]*)")
+# Checklist: a rule nothing checks is not kept. The review checklist holds at most
+# REVIEW_CHECKLIST_MAX rows (top-level list items); a row a test or lint can enforce becomes that
+# check, and a new row replaces an old one.
+CHECKLIST_KEY, DEFAULT_CHECKLIST = "REVIEW_CHECKLIST", "docs/review-checklist.md"
+CHECKLIST_MAX_KEY, DEFAULT_CHECKLIST_MAX = "REVIEW_CHECKLIST_MAX", 12
+CHECKLIST_ROW_RE = re.compile(r"^(?:[-*+]|\d+[.)])\s+\S")
+# Freeze: the skill a run was locked with is the skill it finishes with. A change to the skill's
+# files, during a run or since the project's last one, starts no unit until it is on trial.
+SKILL_PARTS = ("ship-loop", "ship-unit")
+SKILL_ROOT_ENV = "PLAN_GUARD_SKILL_ROOT"   # the self-tests point this at a stand-in skill
 # Design: reviewers read a unit's design note before any builder writes a file.
 DESIGN_REVIEW_KEY = "DESIGN_REVIEW"
 DESIGN_REVIEWERS_KEY, DEFAULT_DESIGN_REVIEWERS = "DESIGN_REVIEWERS", 2
@@ -920,8 +936,17 @@ def parse_plan(text: str):
             "body": "\n".join(lines[start:end]).rstrip(),
             "dependencies": extract_unit_refs(fields.get("Dependencies", "")),
             "files": extract_files(fields.get("Files", "")),
+            "size": parse_size(fields.get("Size", "")),
+            "contract": (fields.get("Kind") or "").strip().strip("`").lower().startswith("contract"),
         }
     return {"sections": sections, "units": units, "duplicates": sorted(duplicates)}
+
+
+def parse_size(text: str):
+    """The unit's estimated written lines ("900 lines", "~1,200"), or None."""
+    m = SIZE_RE.search(text or "")
+    digits = re.sub(r"\D", "", m.group(1)) if m else ""
+    return int(digits) if digits else None
 
 
 # ----------------------------------------------------------------- run state
@@ -1464,6 +1489,8 @@ def unit_record(info):
         "order": info["order"],
         "dependencies": info["dependencies"],
         "files": info["files"],
+        "size": info.get("size"),
+        "contract": bool(info.get("contract")),
         "body_digest": sha256_text(info["body"]),
         # The body itself, not only its digest: telling a Files widening apart
         # from a specification change needs to know WHICH lines moved, and a
@@ -2549,6 +2576,119 @@ def assert_areas_small(parsed, repo: Path) -> None:
             )
 
 
+def unit_max_lines(repo: Path) -> int:
+    return positive_int_conf(repo, UNIT_MAX_KEY, DEFAULT_UNIT_MAX_LINES)[0]
+
+
+def assert_units_small(parsed, repo: Path) -> None:
+    """Refuse a unit the plan does not size, or sizes beyond what one review can hold."""
+    limit = unit_max_lines(repo)
+    how = (
+        "A unit is one operation end to end (its statement, its handler, its tests). Give each unit "
+        "`**Size:** <n> lines`: the hand-written lines it adds, tests included, generated files left "
+        "out. The limit is %d (%s in %s)" % (limit, UNIT_MAX_KEY, CONFIG_REL)
+    )
+    unsized = [uid for uid, info in parsed["units"].items() if info.get("size") is None]
+    if unsized:
+        raise Operational("REFUSED", "no size is planned for %s. %s" % (", ".join(unsized), how),
+                          {"unsized": unsized, "limit": limit})
+    big = {uid: info["size"] for uid, info in parsed["units"].items() if info["size"] > limit}
+    if big:
+        raise Operational(
+            "REFUSED",
+            "%s planned beyond the limit: split each into units that stand alone. %s"
+            % (", ".join("%s (%d lines)" % kv for kv in sorted(big.items())), how),
+            {"oversized": big, "limit": limit},
+        )
+
+
+def generated_globs(repo: Path) -> list:
+    """Paths nobody writes by hand: AUTO_ALLOW_GENERATED and GENERATED_PATHS."""
+    return auto_allow_globs(repo) + [
+        g.strip() for g in (read_repo_config(repo).get("GENERATED_PATHS") or "").split(",") if g.strip()
+    ]
+
+
+def unit_written_lines(man, unit: str) -> int:
+    """Lines the unit has added to its declared and claimed files, uncommitted, generated left out."""
+    repo = unit_repo(man, unit)
+    paths = sorted(set(unit_declared(man, unit) + own_claimed(man, unit)))
+    if not paths:
+        return 0
+    generated, total = generated_globs(repo), 0
+    for line in git(repo, "diff", "--numstat", "--no-renames", "HEAD", "--", *paths, check=False).splitlines():
+        parts = line.split("\t")
+        if len(parts) == 3 and parts[0].isdigit() and not is_merge_free(parts[2], generated):
+            total += int(parts[0])
+    new = git(repo, "ls-files", "--others", "--exclude-standard", "-z", "--", *paths, check=False)
+    for rel in (p for p in new.split("\0") if p and not is_merge_free(p, generated)):
+        try:
+            total += (repo / rel).read_bytes().count(b"\n")
+        except OSError:
+            continue
+    return total
+
+
+def require_unit_size(man, unit: str, state) -> None:
+    """Before the first code review: a unit that outgrew its plan is split, not reviewed whole.
+    Reviewers find a few defects per thousand lines; the size decides how many come back."""
+    if "size" not in (man.get("gates") or ()) or state.get("review_rounds") or state.get("size_accepted"):
+        return
+    limit = int(unit_max_lines(Path(man["repo"])) * UNIT_GROWTH)
+    lines = unit_written_lines(man, unit)
+    if lines <= limit:
+        return
+    raise Operational(
+        "UNIT_TOO_LARGE",
+        "%s is %d written lines and is not reviewed whole above %d (%s x %s). Split it: keep the "
+        "part that stands alone as %s, move the rest to a new unit in the plan and relock "
+        "(plan-guard.py relock --run-id %s --acknowledge \"split %s\"). If it cannot be split, say "
+        "why, on the record: plan-guard.py size-accept --run-id %s --unit %s --reason \"<why>\""
+        % (unit, lines, limit, UNIT_MAX_KEY, UNIT_GROWTH, unit, man["run_id"], unit, man["run_id"], unit),
+        {"unit": unit, "lines": lines, "limit": limit},
+    )
+
+
+def cmd_size_accept(args):
+    """Let one unit be reviewed above the size limit, with the reason on the record."""
+    man = load_manifest(args.run_id)
+    require_briefed(man, args.unit, "accepting its size")
+    reason = (args.reason or "").strip()
+    if len(reason) < 40:
+        raise Operational("REFUSED", "--reason must say why %s cannot be split (at least 40 characters)" % args.unit)
+    state = unit_state(man, args.unit)
+    lines = unit_written_lines(man, args.unit)
+    state["size_accepted"] = {"reason": reason, "lines": lines, "at": now_ts()}
+    save_manifest(man)
+    append_log(args.run_id, "decision", "%s is reviewed whole at %d written lines" % (args.unit, lines),
+               unit=args.unit, because=reason)
+    return "SIZE_ACCEPTED", {"unit": args.unit, "lines": lines}
+
+
+def require_contract(man, parsed, unit: str, beside) -> None:
+    """Units are built side by side only against interfaces that are already committed."""
+    if "size" not in (man.get("gates") or ()) or not beside or parsed["units"][unit].get("contract"):
+        return
+    area = parsed["units"][unit].get("area") or DEFAULT_AREA
+    contracts = [u for u, info in parsed["units"].items()
+                 if info.get("contract") and (info.get("area") or DEFAULT_AREA) == area]
+    done = committed_units(man)
+    if contracts and all(u in done for u in contracts):
+        return
+    raise Operational(
+        "CONTRACT_FIRST",
+        "%s cannot start beside %s: %s. Units built at the same time agree on their interfaces first, "
+        "in a commit: the API definitions, tables, error codes and signatures they share, with no "
+        "behaviour. Give the area a unit with `**Kind:** contract` that the others depend on and "
+        "relock, or build %s after %s"
+        % (unit, ", ".join(beside),
+           "the contract of area %s (%s) is not committed" % (area, ", ".join(contracts)) if contracts
+           else "area %s has no contract unit" % area,
+           unit, ", ".join(beside)),
+        {"unit": unit, "area": area, "contracts": contracts, "in_flight": list(beside)},
+    )
+
+
 def checkpoint_mode(repo: Path) -> str:
     raw = (read_repo_config(repo).get(CHECKPOINT_KEY) or DEFAULT_CHECKPOINT).strip().lower()
     if raw not in CHECKPOINT_MODES:
@@ -2666,6 +2806,9 @@ def cmd_lock(args):
     if new_run:
         plan_check_data, approval = read_plan_check(args)
         assert_areas_small(parsed, repo)
+        if "size" in lock_gates():
+            assert_units_small(parsed, repo)
+        require_checklist(repo, lock_gates(), "lock the run")
 
     only = getattr(args, "only", None)
     if only and not args.teams:
@@ -2724,6 +2867,8 @@ def cmd_lock(args):
             "delegation": getattr(args, "delegation", None) or "native",
             "gates": lock_gates(),
         }
+        if "freeze" in man["gates"]:
+            hold_skill(man)
         if plan_check_data is None:
             man["plan_check"] = {"skipped": args.no_plan_check.strip()}
         else:
@@ -2766,6 +2911,7 @@ def cmd_lock(args):
         "plan_rel": plan_rel,
         "plan_digest": digest,
         "gates": man.get("gates") or [],
+        "skill_changed": skill_changes(man),
         "base_head": man["base_head"],
         "units": [
             {
@@ -3007,6 +3153,104 @@ def register_worktree(man, unit: str, raw: str) -> str:
     return str(path)
 
 
+def checklist_rows(repo: Path) -> tuple:
+    path = repo / ((read_repo_config(repo).get(CHECKLIST_KEY) or "").strip() or DEFAULT_CHECKLIST)
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return path, []
+    return path, [line for line in text.splitlines() if CHECKLIST_ROW_RE.match(line)]
+
+
+def require_checklist(repo: Path, gates, what: str) -> None:
+    """A list that only grows stops being read: past the limit, something leaves before anything starts."""
+    if "checklist" not in (gates or ()):
+        return
+    path, rows = checklist_rows(repo)
+    limit = positive_int_conf(repo, CHECKLIST_MAX_KEY, DEFAULT_CHECKLIST_MAX)[0]
+    if len(rows) <= limit:
+        return
+    raise Operational(
+        "CHECKLIST_FULL",
+        "cannot %s: %s has %d rows and the limit is %d (%s). For each row, in this order: if a test, "
+        "a lint rule or a script can catch it, add that check to the project's own checks, prove it "
+        "fails on a planted fault, and delete the row; if a design reviewer can answer it from a "
+        "design note, keep it as one question; otherwise delete it. A new row replaces an old one"
+        % (what, path, len(rows), limit, CHECKLIST_MAX_KEY),
+        {"rows": len(rows), "limit": limit, "file": str(path)},
+    )
+
+
+def skill_files() -> dict:
+    """{path: hash} of the files that decide how a run behaves; tests and caches left out."""
+    root = Path(os.environ.get(SKILL_ROOT_ENV) or Path(__file__).resolve().parents[2])
+    out = {}
+    for part in SKILL_PARTS:
+        base = root / part
+        for path in sorted(base.rglob("*")) if base.is_dir() else []:
+            parts = path.relative_to(root).parts
+            rel = "/".join(parts)
+            # Caches and tool droppings (.pytest_cache, __pycache__) change by themselves.
+            if (not path.is_file() or any(p.startswith(".") or p in ("__pycache__", "tests") for p in parts)
+                    or "selftest" in path.name or path.suffix == ".pyc"):
+                continue
+            out[rel] = sha256_bytes(path.read_bytes())[:16]
+    return out
+
+
+def skill_changes(man) -> list:
+    """Skill files that differ from the ones this run is held to; empty when it is not held."""
+    held = (man.get("skill") or {}).get("files")
+    if "freeze" not in (man.get("gates") or ()) or held is None:
+        return []
+    now = skill_files()
+    return sorted(rel for rel in set(held) | set(now) if held.get(rel) != now.get(rel))
+
+
+def last_skill_record(man):
+    """(run id, {path: hash}) of the skill the project's last measured run ended with, or None."""
+    try:
+        folder = metrics_dir(man)
+        docs = []
+        for path in folder.glob("*.json") if folder.is_dir() else []:
+            if path.name == TRIALS_FILE or path.stem == man["run_id"]:
+                continue
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(doc.get("skill"), dict):
+                docs.append(doc)
+    except (OSError, ValueError, Operational):
+        return None
+    last = max(docs, key=lambda d: d.get("recorded_at") or "", default=None)
+    return (last.get("run_id"), last["skill"]) if last else None
+
+
+def hold_skill(man) -> None:
+    """At lock: hold the run to the skill as it is, or to the last run's when it changed since."""
+    now, last = skill_files(), last_skill_record(man)
+    if last and last[1] != now:
+        man["skill"] = {"files": last[1], "since": last[0]}
+    else:
+        man["skill"] = {"files": now, "since": None}
+
+
+def require_frozen(man, what: str) -> None:
+    changed = skill_changes(man)
+    if not changed:
+        return
+    since = (man.get("skill") or {}).get("since")
+    raise Operational(
+        "SKILL_CHANGED",
+        "cannot %s: the skill is not the one %s (%s). A change to the loop is a trial, never an "
+        "edit in passing: undo it, or say what was changed and the number it should move: "
+        "plan-guard.py trial --run-id %s --name \"<short>\" --change \"<what, where>\" --metric "
+        "<%s>. At most three run at once"
+        % (what, "the project's last run (%s) ended with" % since if since else "this run was locked with",
+           ", ".join(changed[:6]) + (" and %d more" % (len(changed) - 6) if len(changed) > 6 else ""),
+           man["run_id"], "|".join(TRIAL_METRICS)),
+        {"changed": changed, "since": since},
+    )
+
+
 def require_candidate(man, what: str) -> None:
     """A commit nobody ran the project's checks on is found out by CI, a unit later."""
     if "candidate" not in (man.get("gates") or ()):
@@ -3197,6 +3441,8 @@ def cmd_packet(args):
     if not early_build(Path(man["repo"])):
         require_earlier_checkpoints(man, args.unit)
     if unit_stage(prior) == "pending":
+        require_frozen(man, "start %s" % args.unit)
+        require_checklist(Path(man["repo"]), man.get("gates"), "start %s" % args.unit)
         require_candidate(man, "start %s" % args.unit)
         require_ci(man, "start %s" % args.unit)
     missing = [name for name in PACKET_SECTIONS if name not in parsed["sections"]]
@@ -3226,6 +3472,8 @@ def cmd_packet(args):
     attempt = args.attempt
     state = unit_state(man, args.unit)
     everyone = units_in_flight(man, except_unit=args.unit)
+    if unit_stage(prior) == "pending":
+        require_contract(man, parsed, args.unit, everyone)
     # A unit in its own worktree shares no checkout with anyone: it neither
     # waits for the others nor makes them wait. Only the width still counts it.
     own_wt = state.get("worktree") or worktree
@@ -3421,6 +3669,8 @@ def cmd_relock(args):
     for uid, info in parsed["units"].items():
         assert_declared_paths_safe(uid, info["files"])
     assert_areas_small(parsed, Path(man["repo"]))
+    if "size" in (man.get("gates") or ()):
+        assert_units_small(parsed, Path(man["repo"]))
     previous_units = man.get("units") or {}
 
     def expire(uid, reason, bucket):
@@ -3971,6 +4221,7 @@ def cmd_spawn(args):
     loop, role = loop_state(state), args.role
     if role == "review":
         require_design(man, args.unit, state, "be reviewed as code")
+        require_unit_size(man, args.unit, state)
     recovery = loop_recovery(args.run_id, args.unit, state)
     if role in ("review", "repair") and loop in LOOP_HALTED:
         raise Operational(
@@ -7128,9 +7379,7 @@ def run_metrics(man) -> dict:
     and the test time the controller recorded. Read from the record, never from memory."""
     repo = Path(man["repo"])
     # Written lines only: a regenerated file says nothing about how much a reviewer had to read.
-    generated = auto_allow_globs(repo) + [
-        g.strip() for g in (read_repo_config(repo).get("GENERATED_PATHS") or "").split(",") if g.strip()
-    ]
+    generated = generated_globs(repo)
     shas = {}
     for rec in commit_records(repo, man.get("base_head"), history_ref(man)):
         if rec["unit"]:
@@ -7166,6 +7415,7 @@ def run_metrics(man) -> dict:
             "first_review_blocking": first,
             "review_rounds": len(rounds),
             "lines": lines,
+            "planned_lines": (man["units"][unit] or {}).get("size"),
             "first_review_per_kloc": round(first * 1000.0 / lines, 1) if first is not None and lines else None,
             "hours_to_clean": round((ts_epoch(done) - ts_epoch(started[unit])) / 3600.0, 1) if done else None,
             "test_minutes": round(sum(seconds) / 60.0, 1) if seconds else None,
@@ -7186,6 +7436,8 @@ def record_metrics(man, rows=None) -> str:
         folder.mkdir(parents=True, exist_ok=True)
         path = folder / ("%s.json" % man["run_id"])
         doc = {"run_id": man["run_id"], "repo": man["repo"], "recorded_at": now_ts(), "units": rows}
+        if (man.get("skill") or {}).get("files") is not None:
+            doc["skill"] = man["skill"]["files"]
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(doc, indent=1, sort_keys=True) + "\n", encoding="utf-8")
         os.replace(str(tmp), str(path))
@@ -7288,6 +7540,12 @@ def cmd_trial(args):
         )
     trial = {"name": name, "change": change, "metric": args.metric, "units": args.units,
              "started_at": now_ts(), "run_id": args.run_id}
+    changed = skill_changes(man)
+    if changed:
+        # The trial is what lets a changed skill go on: from here the run is held to the new one.
+        trial["skill_files"] = changed
+        man["skill"] = {"files": skill_files(), "since": None}
+        save_manifest(man)
     folder = metrics_dir(man)
     folder.mkdir(parents=True, exist_ok=True)
     record_metrics(man, rows)
@@ -7365,6 +7623,7 @@ def cmd_status(args):
     body["equip"] = equip_view(man)
     body["driver_fixes"] = fix_summaries(man)
     body["gates"] = man.get("gates") or []
+    body["skill_changed"] = skill_changes(man)
     return "STATUS", body
 
 
@@ -9397,6 +9656,13 @@ def build_parser():
     p.add_argument("--unit", required=True)
     p.add_argument("--note", required=True, help="the design note the reviewers read")
     p.set_defaults(func=cmd_design_check)
+
+    size_help = "let one unit be reviewed above UNIT_MAX_LINES x 1.5, with the reason logged as a decision"
+    p = sub.add_parser("size-accept", help=size_help, description=size_help)
+    p.add_argument("--run-id", required=True)
+    p.add_argument("--unit", required=True)
+    p.add_argument("--reason", required=True, help="why the unit cannot be split")
+    p.set_defaults(func=cmd_size_accept)
 
     p = sub.add_parser("design-review", help=design_help, description=design_help)
     p.add_argument("--run-id", required=True)

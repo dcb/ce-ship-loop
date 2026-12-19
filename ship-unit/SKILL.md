@@ -124,7 +124,7 @@ First action of the unit. Probe, then state the tier in one line and log it as a
 
 | tier | spawn | exec | how the unit runs |
 |---|---|---|---|
-| **A** | yes | yes | in Claude Code, one non-fork `Agent` spawn per role (`subagent_type: "general-purpose"`), never `fork` |
+| **A** | yes | yes | in Claude Code, one non-fork `Agent` spawn per role, never `fork`: `subagent_type` `"ship-builder"`, `"ship-reviewer"` or `"ship-scout"` (the skill's own agents, with only the tools the role needs) where the session lists them, else `"general-purpose"` |
 | **B** | no | yes | build and review **inline**; the review is a re-read of packet + diff **from disk** |
 | **C** | no | no | prose discipline only; **not certified**, and say so |
 
@@ -180,8 +180,10 @@ mapping, do not set `SHIP_MODELS_PATH`. A resolve refusal is fail-closed.
 
 **Driven**: `/ship-loop` started you as the unit's orchestrator with a `--run-id` and the
 unit (`ship-loop/references/unit-orchestrator-brief.md`). Inherit the run id. Do not `lock`,
-`install-hook` or `release`; the top-level driver owns the run. Start at Step 3, and in the
-steps below read "the driver" as you. Your return is at most 15 lines (Step 9).
+`install-hook` or `release`; the top-level driver owns the run. Your brief names your phase:
+`design` is Step 3, `build` is Steps 4 to 6, `finish` is Steps 7 to 9; with none named, run
+Steps 3 to 9. Start from `status` and the log, not from memory, and return when the phase
+ends. In the steps below read "the driver" as you. Your return is at most 15 lines (Step 9).
 
 **Standalone**: a person invoked you on one feature.
 
@@ -215,6 +217,7 @@ execution: code
 ### U1. <Title>
 
 **Goal:** <one sentence: the observable outcome>
+**Size:** <n> lines
 **Dependencies:** none
 **Files:** `<path/one>`, `<path/two>`
 **Approach:**
@@ -238,7 +241,8 @@ Non-goals: <what this deliberately does not touch>
 <Adjacent work that came up and is NOT in this unit.>
 ```
 
-An empty `Files:` list gets one concrete question to the user (name the two or three
+`Size` is the hand-written lines the unit adds, tests included: over `UNIT_MAX_LINES`
+(1,500) it is more than one unit, and `ship-loop` builds it. An empty `Files:` list gets one concrete question to the user (name the two or three
 candidate paths). A non-empty `missing_sections` from `packet` is a hard blocker: fix the
 plan, never invent the missing section.
 
@@ -273,8 +277,8 @@ files it touches, and continue.
 
 # Step 4: build
 
-**Tier A**: spawn a `builder` (resolved as above) with the `Agent` tool,
-`subagent_type: "general-purpose"`, never `fork`. Fill every builder brief through
+**Tier A**: spawn a `builder` (resolved as above) with the `Agent` tool
+(`subagent_type` as in Step 0), never `fork`. Fill every builder brief through
 `brief-fill` as in `ship-loop/references/role-briefs.md`. Include the run template and:
 
 - the packet path and its contents, verbatim; the design note path; never the spec in
@@ -340,7 +344,8 @@ step (the bounded packet, a fresh worker per unit, the orchestrator inspects the
 # Step 5: review in clean contexts; reviewers submit their own results
 
 **Register each reviewer first**: `plan-guard.py spawn --run-id <id> --unit <U> --role review`
-returns a **key**. Put the key in that reviewer's brief and nowhere else. One call does the
+returns a **key**, or `UNIT_TOO_LARGE` when the unit grew past one and a half times
+`UNIT_MAX_LINES` (`ship-loop` Step 4: split it and `relock`, or `size-accept`). Put the key in that reviewer's brief and nowhere else. One call does the
 whole round's set-up: `tools/bin/review-round --run-id <id> --unit <U> --round <N> --lens <L> [--lens <L>...] [--model-note TEXT]`
 writes `reviews/<U>-r<N>.diff` (the unit's diff against `HEAD`, untracked files included,
 `GENERATED_PATHS` left out) and, from round 2, the interdiff against the last round; it

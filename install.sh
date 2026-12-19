@@ -296,6 +296,16 @@ for harness in "${targets[@]}"; do
   stage=""
   for k in ${kept[@]+"${kept[@]}"}; do say "kept your existing $(basename "${k%-"$stamp"}") as $k"; done
   say "installed ${SKILLS[*]} into $dir"
+  # The builder, reviewer and scout agents carry only the tools their role needs, so every
+  # turn of theirs is smaller. Claude Code reads them from the agents folder beside the skills.
+  if [ "$harness" = claude ] && [ -d "$dir/ship-loop/agents" ]; then
+    agents="${CLAUDE_AGENTS_DIR:-$(dirname "$dir")/agents}"
+    if mkdir -p "$agents" && cp "$dir"/ship-loop/agents/ship-*.md "$agents"/; then
+      say "installed the ship agents into $agents"
+    else
+      warn "the ship agents were not installed into $agents"
+    fi
+  fi
 
   # ------------------------------------------------------------ 4. the quality tools
   if [ "$tools" = 1 ]; then

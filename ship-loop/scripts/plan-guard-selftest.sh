@@ -4103,7 +4103,7 @@ PLAN_GUARD_NOW=yesterday expect REFUSED 1 -- "$PY" "$GUARD" status --run-id ord-
 expect RELEASED 0 -- "$PY" "$GUARD" release --all --repo "$ORD"
 
 # --help of the new commands
-for c in spawn design-review design-check metrics trial claim claims; do
+for c in spawn design-review design-check size-accept metrics trial claim claims; do
   "$PY" "$GUARD" "$c" --help >"$WORK/help-$c.txt" 2>&1 || fail "help: $c --help failed"
 done
 grep -q -- "--role {review,repair,takeover,verify,design}" "$WORK/help-spawn.txt" || fail "help: spawn lists its roles"

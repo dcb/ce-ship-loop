@@ -9,8 +9,31 @@ from test_plan_guard_review import RUN, UNIT, Harness, blocking, low
 from test_plan_guard_worktree import PLAN3, U2, U3
 
 
+def plan_of(*units):
+    """The harness plan with these units: (id, file stem, extra field lines)."""
+    head, tail = base.PLAN.split("### U1.")[0], base.PLAN.split("## Verification Contract")[1]
+    body = "".join(
+        "### %s. Unit %s\n\n**Goal:** %s does the thing\n%s**Dependencies:** none\n**Files:** `pkg/%s.go`\n"
+        "**Approach:**\n1. change %s\n**Test scenarios:** %s does the thing\n\n" % (u, u, u, extra, f, f, u)
+        for u, f, extra in units
+    )
+    return head + body + "## Verification Contract" + tail
+
+
+SIZED = plan_of((UNIT, "foo", "**Size:** 300 lines\n"))
+
+
 class GatesHarness(Harness):
     gates = None   # None: whatever a new run gets by default
+    plan = None    # None: the harness plan
+
+    def setUp(self):
+        saved = base.PLAN
+        base.PLAN = self.plan or saved
+        try:
+            super().setUp()
+        finally:
+            base.PLAN = saved
 
     def before_lock(self):
         self.env.pop("PLAN_GUARD_CI_CMD", None)
@@ -29,10 +52,12 @@ class GatesHarness(Harness):
 
 class Lock(GatesHarness):
     base_conf = "QUALITY_HARD_GATE=off\nCANDIDATE_CHECK_COMMAND=true\n"
+    plan = SIZED
 
     def test_a_new_run_gets_every_gate_and_says_so(self):
-        self.assertEqual(self.manifest()["gates"], ["ci", "design", "candidate"])
-        self.assertEqual(self.guard("status", "--run-id", RUN)[1]["gates"], ["ci", "design", "candidate"])
+        every = ["ci", "design", "candidate", "size", "checklist", "freeze"]
+        self.assertEqual(self.manifest()["gates"], every)
+        self.assertEqual(self.guard("status", "--run-id", RUN)[1]["gates"], every)
 
     def test_an_unknown_gate_is_refused(self):
         self.env["PLAN_GUARD_GATES"] = "ci,desing"
@@ -44,15 +69,11 @@ class Lock(GatesHarness):
 
 class CandidateGate(GatesHarness):
     gates = "candidate"
+    plan = PLAN3
     base_conf = "QUALITY_HARD_GATE=off\nCANDIDATE_CHECK_COMMAND=true\n"
 
     def setUp(self):
-        saved = base.PLAN
-        base.PLAN = PLAN3
-        try:
-            super().setUp()
-        finally:
-            base.PLAN = saved
+        super().setUp()
         self.assertEqual(self.guard("release-flight", "--run-id", RUN, "--unit", UNIT)[0], "RELEASED")
 
     def start(self):
@@ -79,14 +100,10 @@ class CandidateGate(GatesHarness):
 
 class CiGate(GatesHarness):
     gates = "ci"
+    plan = PLAN3
 
     def setUp(self):
-        saved = base.PLAN
-        base.PLAN = PLAN3
-        try:
-            super().setUp()
-        finally:
-            base.PLAN = saved
+        super().setUp()
         # U1 was started by the harness; the tests below start U2.
         self.assertEqual(self.guard("release-flight", "--run-id", RUN, "--unit", UNIT)[0], "RELEASED")
 
@@ -295,6 +312,186 @@ class DesignGate(GatesHarness):
     def test_a_run_locked_before_the_gate_is_not_gated(self):
         self.edit_manifest(lambda man: man.pop("gates"))
         self.assertEqual(self.claim()[0], "CLAIMED")
+
+
+class SizeGate(GatesHarness):
+    gates = "size"
+    plan = plan_of((UNIT, "foo", "**Size:** 300 lines\n**Kind:** contract\n"),
+                   (U2, "bar", "**Size:** ~1,200 lines\n"), (U3, "baz", "**Size:** 80\n"))
+
+    def lock(self, text, run="r2"):
+        self.write("docs/plan2.md", text)
+        self.commit("another plan")
+        return self.guard("lock", "--run-id", run, "--plan", "docs/plan2.md", "--repo", str(self.repo),
+                          *self.plan_check_args())
+
+    def test_a_plan_sizes_every_unit(self):
+        self.assertEqual([self.manifest()["units"][u]["size"] for u in (UNIT, U2, U3)], [300, 1200, 80])
+        word, body, rc, err = self.lock(plan_of((UNIT, "foo", "**Size:** 300 lines\n"), (U2, "bar", "")))
+        self.assertEqual((word, rc, body["unsized"]), ("REFUSED", 1, [U2]))
+        self.assertIn("**Size:**", err)
+
+    def test_a_unit_planned_beyond_the_limit_is_split_in_the_plan(self):
+        word, body, rc, err = self.lock(plan_of((UNIT, "foo", "**Size:** 1,501 lines\n")))
+        self.assertEqual((word, rc, body["oversized"]), ("REFUSED", 1, {UNIT: 1501}))
+        self.assertIn("one operation end to end", err)
+        self.conf(self.base_conf + "UNIT_MAX_LINES=2000\n")
+        self.assertEqual(self.lock(plan_of((UNIT, "foo", "**Size:** 1,501 lines\n")), "r3")[0], "LOCKED")
+
+    def review(self):
+        return self.guard("spawn", "--run-id", RUN, "--unit", UNIT, "--role", "review")
+
+    def test_a_unit_that_outgrew_its_plan_is_not_reviewed_whole(self):
+        self.conf(self.base_conf + "UNIT_MAX_LINES=100\nGENERATED_PATHS=pkg/gen/\n")
+        self.write("pkg/foo.go", "package pkg\n" + "// line\n" * 100)        # a declared file, changed
+        self.write("pkg/gen/api.go", "// generated\n" * 900)
+        self.write("pkg/extra.go", "// line\n" * 49)                          # a new file, claimed
+        for rel in ("pkg/gen/api.go", "pkg/extra.go"):
+            self.assertEqual(self.guard("claim", "--run-id", RUN, "--unit", UNIT, "--file", rel)[0], "CLAIMED")
+        self.assertEqual(self.review()[0], "SPAWNED")                           # 149 written lines of 150
+        self.write("pkg/extra.go", "// line\n" * 60)
+        word, body, rc, err = self.review()
+        self.assertEqual((word, rc, body["lines"], body["limit"]), ("UNIT_TOO_LARGE", 1, 160, 150))
+        self.assertIn("relock", err)
+        self.assertEqual(self.guard("size-accept", "--run-id", RUN, "--unit", UNIT, "--reason", "no")[0], "REFUSED")
+        word, body, _, _ = self.guard("size-accept", "--run-id", RUN, "--unit", UNIT, "--reason",
+                                      "one migration that must land with its backfill in one commit")
+        self.assertEqual((word, body["lines"]), ("SIZE_ACCEPTED", 160))
+        self.assertEqual(self.review()[0], "SPAWNED")
+
+    def test_later_rounds_are_not_measured_again(self):
+        self.findings([blocking("a defect")])
+        self.conf(self.base_conf + "UNIT_MAX_LINES=10\n")
+        self.write("pkg/foo.go", "// line\n" * 500)
+        self.assertEqual(self.review()[0], "SPAWNED")
+
+    def beside(self, unit, name):
+        path = self.tmp / name
+        self.git("worktree", "add", "-q", "-b", name, str(path), "HEAD")
+        return self.guard("packet", "--run-id", RUN, "--unit", unit, "--worktree", str(path))
+
+    def test_units_are_built_side_by_side_only_on_a_committed_contract(self):
+        word, body, rc, err = self.beside(U2, "wt-u2")       # U1, the contract, is still being built
+        self.assertEqual((word, rc, body["contracts"]), ("CONTRACT_FIRST", 1, [UNIT]))
+        self.assertIn("is not committed", err)
+        self.unit_commit(UNIT, "pkg/foo.go")
+        self.assertEqual(self.beside(U2, "wt-u2b")[0], "PREPARED")
+
+    def test_an_area_without_a_contract_is_built_one_unit_at_a_time(self):
+        self.assertEqual(self.lock(plan_of((UNIT, "foo", "**Size:** 30\n"), (U2, "bar", "**Size:** 30\n")))[0], "LOCKED")
+        self.assertEqual(self.guard("packet", "--run-id", "r2", "--unit", UNIT)[0], "PREPARED")
+        path = self.tmp / "wt-r2"
+        self.git("worktree", "add", "-q", "-b", "wt-r2", str(path), "HEAD")
+        word, _, _, err = self.guard("packet", "--run-id", "r2", "--unit", U2, "--worktree", str(path))
+        self.assertEqual(word, "CONTRACT_FIRST", err)
+        self.assertIn("has no contract unit", err)
+
+
+class ChecklistGate(GatesHarness):
+    gates = "checklist"
+    plan = PLAN3
+
+    def setUp(self):
+        super().setUp()
+        self.assertEqual(self.guard("release-flight", "--run-id", RUN, "--unit", UNIT)[0], "RELEASED")
+
+    def checklist(self, rows, rel="docs/review-checklist.md"):
+        self.write(rel, "# Review checklist\n\nUse these with the plan.\n\n"
+                   + "".join("- question %d\n  - an example under it\n" % i for i in range(rows)))
+
+    def start(self):
+        return self.guard("packet", "--run-id", RUN, "--unit", U2)
+
+    def test_a_full_checklist_starts_no_unit_until_a_row_leaves(self):
+        self.checklist(13)
+        word, body, rc, err = self.start()
+        self.assertEqual((word, rc, body["rows"], body["limit"]), ("CHECKLIST_FULL", 1, 13, 12))
+        self.assertIn("A new row replaces an old one", err)
+        self.checklist(12)
+        self.assertEqual(self.start()[0], "PREPARED")
+
+    def test_the_limit_and_the_file_are_the_projects(self):
+        self.checklist(13, "docs/checks.md")
+        self.conf(self.base_conf + "REVIEW_CHECKLIST=docs/checks.md\n")
+        word, body, _, _ = self.start()
+        self.assertEqual(word, "CHECKLIST_FULL")
+        self.assertTrue(body["file"].endswith("docs/checks.md"))
+        self.conf(self.base_conf + "REVIEW_CHECKLIST=docs/checks.md\nREVIEW_CHECKLIST_MAX=13\n")
+        self.assertEqual(self.start()[0], "PREPARED")
+
+    def test_a_new_run_is_not_locked_on_a_full_checklist(self):
+        self.checklist(13)
+        self.commit("a long checklist")
+        word, _, rc, _ = self.guard("lock", "--run-id", "r2", "--plan", "docs/plan.md", "--repo", str(self.repo),
+                                    *self.plan_check_args())
+        self.assertEqual((word, rc), ("CHECKLIST_FULL", 1))
+
+
+class Freeze(GatesHarness):
+    gates = "freeze"
+    plan = PLAN3
+
+    def before_lock(self):
+        super().before_lock()
+        self.skill = self.tmp / "skills"
+        for rel in ("ship-loop/SKILL.md", "ship-loop/scripts/plan-guard.py", "ship-unit/SKILL.md", "ship-loop/tests/t.py"):
+            (self.skill / rel).parent.mkdir(parents=True, exist_ok=True)
+            (self.skill / rel).write_text("as locked\n")
+        self.env["PLAN_GUARD_SKILL_ROOT"] = str(self.skill)
+        self.at("2026-03-01T10:00:00Z")
+
+    def setUp(self):
+        super().setUp()
+        self.assertEqual(self.guard("release-flight", "--run-id", RUN, "--unit", UNIT)[0], "RELEASED")
+
+    def start(self, run=RUN, unit=U2):
+        return self.guard("packet", "--run-id", run, "--unit", unit)
+
+    def trial(self, run=RUN, name="shorter brief"):
+        return self.guard("trial", "--run-id", run, "--name", name, "--change", "the builder brief lost its tool table",
+                          "--metric", "hours_to_clean")
+
+    def test_a_skill_changed_under_a_run_starts_no_unit_until_it_is_on_trial(self):
+        (self.skill / "ship-loop/tests/t.py").write_text("a test changed\n")      # not behaviour
+        (self.skill / "ship-loop/.pytest_cache").mkdir()
+        (self.skill / "ship-loop/.pytest_cache/README.md").write_text("a cache\n")
+        self.assertEqual(self.guard("status", "--run-id", RUN)[1]["skill_changed"], [])
+        (self.skill / "ship-loop/SKILL.md").write_text("one more rule\n")
+        (self.skill / "ship-unit/new.md").write_text("a new file\n")
+        word, body, rc, err = self.start()
+        self.assertEqual((word, rc), ("SKILL_CHANGED", 1))
+        self.assertEqual(body["changed"], ["ship-loop/SKILL.md", "ship-unit/new.md"])
+        self.assertIn("this run was locked with", err)
+        self.assertEqual(self.guard("status", "--run-id", RUN)[1]["skill_changed"], body["changed"])
+        word, body, _, err = self.trial()
+        self.assertEqual((word, body["skill_files"]), ("TRIAL_STARTED", ["ship-loop/SKILL.md", "ship-unit/new.md"]), err)
+        self.assertEqual(self.start()[0], "PREPARED")
+
+    def test_undoing_the_change_is_the_other_way_on(self):
+        (self.skill / "ship-loop/SKILL.md").write_text("one more rule\n")
+        self.assertEqual(self.start()[0], "SKILL_CHANGED")
+        (self.skill / "ship-loop/SKILL.md").write_text("as locked\n")
+        self.assertEqual(self.start()[0], "PREPARED")
+
+    def test_a_fourth_change_waits_for_a_verdict(self):
+        for name in ("a", "b", "c"):
+            self.assertEqual(self.trial(name=name)[0], "TRIAL_STARTED")
+        (self.skill / "ship-loop/SKILL.md").write_text("one more rule\n")
+        self.assertEqual(self.trial(name="d")[0], "TRIAL_LIMIT")
+        self.assertEqual(self.start()[0], "SKILL_CHANGED")
+
+    def test_a_change_between_runs_is_a_trial_in_the_next_run(self):
+        self.assertEqual(self.start()[0], "PREPARED")          # records what r1 ran with
+        (self.skill / "ship-unit/SKILL.md").write_text("changed between the runs\n")
+        self.at("2026-03-02T10:00:00Z")
+        word, body, _, err = self.guard("lock", "--run-id", "r2", "--plan", "docs/plan.md", "--repo", str(self.repo),
+                                        *self.plan_check_args())
+        self.assertEqual((word, body["skill_changed"]), ("LOCKED", ["ship-unit/SKILL.md"]), err)
+        word, _, _, err = self.start("r2", U3)
+        self.assertEqual(word, "SKILL_CHANGED")
+        self.assertIn("the project's last run (r1) ended with", err)
+        self.assertEqual(self.trial("r2")[0], "TRIAL_STARTED")
+        self.assertEqual(self.start("r2", U3)[0], "PREPARED")
 
 
 class Metrics(GatesHarness):

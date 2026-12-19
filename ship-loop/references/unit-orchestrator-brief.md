@@ -1,6 +1,7 @@
 # Unit orchestrator brief template (read by `tools/bin/brief-fill`)
 
-The top-level driver starts one unit orchestrator per unit, in a fresh context (T3: a
+The top-level driver starts one unit orchestrator per phase of a unit (`--flag design`,
+`--flag build` or `--flag finish`; no flag: the whole unit), each in a fresh context (T3: a
 delegate on the `orchestrator` role; Claude Code: an `Agent`, never `fork`; register it first
 with `plan-guard.py log --kind note --unit <U> --text "unit orchestrator started"`). Fill with
 `brief-fill unit-orchestrator-brief --out <run dir>/briefs/<UNIT>-orchestrator.md --set RUN_ID=... --set UNIT=... --set SHIP_UNIT=<path to ship-unit/SKILL.md> --set SHIP_LOOP=<path to ship-loop dir> --set REPO=... --set RUN_DIR=...`
@@ -15,7 +16,21 @@ id, never `lock`, `relock`, `install-hook`, `release` or `checkpoint`; those are
 driver's. Repo {{REPO}}, run dir {{RUN_DIR}}, skills {{SHIP_LOOP}}.
 
 ## Read, from disk
-1. {{SHIP_UNIT}}: your procedure. Run its Steps 3 to 9 for {{UNIT}} in driven mode.
+1. {{SHIP_UNIT}}: your procedure, in driven mode, for {{UNIT}}.
+@@if design
+   **Your phase is `design`: Step 3 only.** Return when `design-check` answers `DESIGN_CLEAR`.
+@@end
+@@if build
+   **Your phase is `build`: Steps 4 to 6.** The design note is reviewed; build from it as it
+   is. Return when a review round is clean, or the loop stops.
+@@end
+@@if finish
+   **Your phase is `finish`: Steps 7 to 9.** Read the final diff as someone who did not
+   watch it being written.
+@@end
+@@if !design,!build,!finish
+   Run its Steps 3 to 9.
+@@end
 2. `python3 {{SHIP_LOOP}}/scripts/plan-guard.py status --run-id {{RUN_ID}} --order` and
    `... log --run-id {{RUN_ID}} --render | grep -B1 -A3 {{UNIT}}`: where the unit is now (a
    resumed unit continues from its state, it does not start again).

@@ -131,6 +131,7 @@ Write every brief to a file, and spawn the agent with one line that names the fi
 2. **The output rules:**
    - cut long output (`| tail -n 40`, `| head -n 40`);
    - never print files that hold secrets;
+   - **wait by notification**: where the harness calls you again when a background command exits (Claude Code: `run_in_background`), start any job of more than a minute that way and end your message;
    - **never sleep-poll**: no `sleep` and `cat` loops (in a measured run, 11 builders lost 77 minutes to them): start the job in the background and block with `waitfor`;
    - **never `pkill`, `killall` or kill by name**: stop only a process you started, by the pid you were given;
    - **never run a test over the whole module** (`go test ./...`, a bare `pytest`, `npm test` at the root): name the packages or files, or use the project's make targets; a project hook may refuse the whole-module call;
@@ -190,6 +191,8 @@ wins except for candidate and reaccept commands, which the controller reads dire
 |---|---|
 | `GENERATED_PATHS` | comma-separated globs of generated files (fnmatch: `*` crosses `/`; a glob ending in `/` is a directory). `review-round` leaves them out of the diff; `quality-run.py` leaves them out of mutation, dry and crap, so a language whose only changed files are generated is not "missing coverage tooling". When unset, `AUTO_ALLOW_GENERATED` is used. |
 | `REVIEW_CHECKLIST` | Repo-relative file, one row per line. Include untagged rows and rows whose `(applies: src/**, web/*.ts)` globs match a declared or claimed path from the repo root. Only `**` crosses directories. A missing configured file blocks brief generation. |
+| `UNIT_MAX_LINES` | The most hand-written lines a unit may plan in `**Size:**` (default 1500); the first code review refuses a unit past one and a half times it. |
+| `REVIEW_CHECKLIST_MAX` | The most rows the review checklist may hold (default 12). Over it, no run is locked and no unit starts. |
 | `CANDIDATE_GAP_REASON` | Why this project has no `CANDIDATE_CHECK_COMMAND`. Without the command or this reason, a run locked with the `candidate` gate starts no unit. |
 | `CI_STATUS_COMMAND` | Prints one JSON line, `{"state": "green"\|"red"\|"pending"\|"none", "sha", "failed": [job names], "url"}`, for the newest commit of the branch whose CI runs have all finished. Unset, `tools/bin/ci-status` asks GitHub when the repo has `.github/workflows`. Any other answer, a failure or 120 s of silence is `CI_UNKNOWN`, never green. |
 | `CI_GAP_REASON` | Why this run has no CI to ask (no service, or the user said no pushes). Turns the `ci` gate off. |

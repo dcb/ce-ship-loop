@@ -138,6 +138,10 @@ notifications. Do not poll and do not use `TaskOutput`. Until every running agen
 reported, end each message with one line saying what is running. Log each wait:
 `plan-guard.py log --run-id <id> --kind note --unit <U> --text "waited 4m on the U3 builder" --because "completion notification"`.
 If waits reach 15% of the run's wall clock, the run is polling: fix the wait.
+The same holds inside every agent: a test run, a build or a CI wait of more than a minute is
+started as a background command (Claude Code: `run_in_background`) and the message ends; the
+harness calls the agent again when the command exits. `waitfor` is for a harness without
+that notification: one call per job, never a loop of them.
 
 ## Inputs
 
@@ -184,6 +188,11 @@ judge of its size.
   schemas, frameworks, infrastructure, rewrites of things that work, machinery (rule
   engines, trigger layers, values kept current by triggers, generic platforms). Compare it
   with the request in one sentence.
+  Also here: every unit is **one operation end to end** (its statement, its handler, its
+  tests) with a `**Size:**` estimate of at most `UNIT_MAX_LINES` (1,500) hand-written
+  lines; a larger one is split in the plan. An area whose units are built side by side
+  starts with a `**Kind:** contract` unit the others depend on: the API definitions,
+  tables, error codes and signatures they share, and no behaviour.
 - `## Design risks`: where the design itself will produce defects. Read the plan's data
   access as a reviewer would: per-item logic called from lists or jobs, work lists that
   read all history, rules enforced per row inside the database, two rules that contradict
@@ -220,9 +229,12 @@ wrote themselves or a one-unit change; it is logged and shown in the audit.
    area of more than `AREA_MAX_UNITS` units (default 12): split it in the plan (an
    `**Area:**` field per unit, or `## ` headings under `## Implementation Units`) so each
    area is small enough to finish and test end to end before the next one builds on it.
-   A large plan is many areas, not large areas. The reply lists the run's **gates**
-   (`ci`, `design`, `candidate`): item 5 sets up what the first and the last need, Step 3
-   is the second. A run locked before a gate existed runs without it.
+   A large plan is many areas, not large areas. The lock also refuses a unit with no
+   `**Size:**` or one over `UNIT_MAX_LINES`, and a review checklist over its limit (Step 6).
+   The reply lists the run's **gates** (`ci`, `design`, `candidate`, `size`, `checklist`,
+   `freeze`) and `skill_changed`: skill files that differ from the project's last run. If
+   that list is not empty, register the change as a trial before the first unit ("Between
+   rounds"). A run locked before a gate existed runs without it.
 3. **What is shipped** comes from git (`Plan-Unit:` trailers, `plan-guard.py audit`),
    never from the plan body. Skip shipped units. The plan file is read-only during the
    run: progress lives in commits; a scope change goes through `relock`.
@@ -264,21 +276,11 @@ wrote themselves or a one-unit change; it is logged and shown in the audit.
 Builders build; they do not design. Before a unit's builder starts, its unit orchestrator
 writes the **design note** (a file its brief names, from
 [`references/design-note-template.md`](references/design-note-template.md)) unless the unit is
-trivial:
+trivial.
 
-- **data**: every statement or store access the unit adds or changes: what it reads, the
-  key or index that leads to exactly those rows, what it writes, and what is derived and
-  when (computed on read over a bounded set, or kept on write, and by which writer);
-- **states**: for anything with a lifecycle, the state and event table: every state, every
-  event, what happens, what is refused and what the person is told;
-- **edges**: the cases the tests must cover, and the budgets the acceptance check holds the
-  unit to;
-- **business rules**: only those the plan or the user stated. A rule the unit needs and
-  nobody stated is a question for the user, never an invention;
-- **traps**: the template's checklist, answered for this unit (concurrent writes to one
-  catalog object, pooler memory per login, checks that can pass while checking nothing,
-  privilege and trust boundaries, retry and refusal states, tests that touch shared logins or
-  state).
+The template's sections are the note: data, states, edges and the traps answered for this
+unit. **Business rules** are only those the plan or the user stated: a rule the unit needs
+and nobody stated is a question for the user, never an invention.
 
 Correctness- and security-critical units (money, authentication, data isolation, schema
 migrations, anything that deletes) get rigor `critical`; the unit orchestrator writes their note itself on
@@ -305,18 +307,27 @@ paragraph; the same finding in code costs a review round, a repair and a re-test
 
 ## Step 4: ship each unit through `ship-unit`
 
-Start one **unit orchestrator** per unit: a fresh context (T3: a delegate on the
-`orchestrator` role; Claude Code: an `Agent`, never `fork`), whose brief is
+Start a fresh **unit orchestrator** for each phase of a unit: a new context (T3: a delegate
+on the `orchestrator` role; Claude Code: an `Agent`, never `fork`), whose brief is
 [`references/unit-orchestrator-brief.md`](references/unit-orchestrator-brief.md) filled by
-`brief-fill`: the run id, the unit and `ship-unit`'s path, nothing else. It runs `ship-unit`
-Steps 3 to 9 and returns at most 15 lines: the commit sha, the verdict, the acceptance result,
-the decisions logged and anything for the user. State lives in the run dir and the log, never
+`brief-fill` with the run id, the unit, `ship-unit`'s path and one phase flag:
+`--flag design` (Step 3, until `DESIGN_CLEAR`), `--flag build` (Steps 4 to 6, until a clean
+review round or a stopped loop), `--flag finish` (Steps 7 to 9). A coordinator costs its
+context times its turns, so none lives longer than a phase; the next one starts from
+`status` and the log, which hold everything the last one knew. Each returns at most 15 lines:
+where the unit stands, the commit sha and verdict when there is one, the decisions logged
+and anything for the user. State lives in the run dir and the log, never
 in your context: after each report read that summary and `status --order`, not the unit's files.
 What stays yours:
 
 - **Units in flight are limited by `MAX_PARALLEL_UNITS`** (default 2), one orchestrator each.
   Raise it only with a logged reason. Parallel builders each get their own worktree
-  (`run-tooling.md` section 6); files are claimed per unit.
+  (`run-tooling.md` section 6); files are claimed per unit. A unit starts beside another
+  one only once its area's contract unit is committed (`CONTRACT_FIRST`).
+- **A unit that outgrew its plan is split, not reviewed whole.** The first code review is
+  refused above one and a half times `UNIT_MAX_LINES` (`UNIT_TOO_LARGE`): keep the part that
+  stands alone, move the rest to a new unit and `relock`. `size-accept --reason` is for a
+  unit that truly cannot be split, and the reason is on the record.
 - **Every agent is recorded** with `plan-guard.py spawn` before it starts (the unit
   orchestrator does this for its unit's agents). Review and verify spawns return a key: it goes
   in that reviewer's brief and nowhere else.
@@ -328,14 +339,10 @@ What stays yours:
 - **After each commit, compound the unit** before the next unit's design note is written.
   Group the unit's blocking findings into defect classes and compare them with the earlier
   units' (`reviews/` in the run dir). A class seen in an earlier unit is a repeat: the guard
-  was missing. For each repeat, add the cheapest guard that fails on its own (a test, a lint
-  rule, a shared helper or tool, proven both ways) as a driver fix, or else one line in the
-  review checklist. Add the class to every open design note (a failure-table row, a lifetime
-  in the lifetimes table) and to the next builder briefs. Log it with `log --kind decision`.
-  Step 6 still runs the full `ce-compound` at the end. Measure it: the accounting reports,
-  per unit, how many blocking findings fell in a class that already had a guard or a
-  checklist line. That share must fall from unit to unit; if it does not, the guards are
-  wrong, and fixing them comes before the next unit.
+  was missing. For each repeat, add the cheapest check that fails on its own (a test, a lint
+  rule, a shared helper, proven both ways) as a driver fix; only when no check can catch it,
+  one checklist row under Step 6's rules. Log it with `log --kind decision`. Whether it
+  worked is read from `metrics`, not from the text you added.
 - **After every commit**, fixes included, the driver runs `tools/bin/reaccept --run-id R`
   when the shared test stack is free. Run it once at the start to establish the baseline.
   With direct inputs configured, the runner retries failures first, then fits checks
@@ -486,6 +493,14 @@ it. `KEEP`: it stays. `REVERT`: undo it in the same round and log that; a change
 not move its number is cost. At most three trials run at once (`TRIAL_LIMIT`): more, and no
 number says which one worked. A change you cannot name a number for waits until the run ends.
 
+**The skill is frozen while a run is going.** Nobody in the run edits the skill's files
+(`SKILL.md`, the references and brief templates, the controller, the tools). A defect or an
+improvement in the loop is logged (`log --kind note --text "skill proposal: <what>" --because "<the measure>"`)
+and left for a separate session between runs, which makes at most three changes; each is a
+trial in the next run. The controller holds the run to it: with skill files that differ from
+the ones the run was locked with, or from the project's last run, no unit starts
+(`SKILL_CHANGED`) until the change is undone or on trial.
+
 For the cost of the run itself, `run-tooling.md` section 1: run `tools/bin/mine` on the
 round's transcripts with `--compare`; it also writes the report's **Cost** section (tokens,
 turns, median context and an estimated cost per model and per agent, and your share of the
@@ -507,21 +522,22 @@ not yours to make: it is a question for the user.
 Unless `--no-compound`, run `ce-compound` in the same turn. A `scout` may do the legwork;
 the synthesis and the written file are yours.
 
-Then, even under `--no-compound`, update the project review checklist (`REVIEW_CHECKLIST`
-in `.plan-guard.conf`, else `docs/review-checklist.md`). Group the run's blocking findings,
-and the non-blocking ones that recurred, into defect classes. A class that a test or lint
-can catch gets that guard instead of a line; otherwise one line: the class, the check a
-reviewer runs, where it was found. Keep it under about 25 items; remove an item a guard
-now covers. A project without a checklist starts with: states and events nobody thought
-through; an amount or quantity counted twice, or not at all, on a retry; a test that
-cannot fail; trust in client input, and who may do what; a wrong assumption about
-existing data; a refusal with no next step for the person; data read that the answer
-does not need; concurrent writes to one catalog object (`GRANT`, `DROP OWNED`, `CREATE
-ROLE`) with nothing to serialise them; connection-pooler memory per login with no bound;
-a check that can pass while checking nothing (a tool error, an empty set); a privilege or
-trust boundary where a low role writes what a privileged process reads, or anyone can take
-an advisory lock or channel; a retry or refusal state nobody listed (a second call, a crash
-between two steps); a test that uses a shared login, database or state.
+Then, even under `--no-compound`, settle the project review checklist (`REVIEW_CHECKLIST`
+in `.plan-guard.conf`, else `docs/review-checklist.md`; one top-level list item per row).
+Group the run's blocking findings, and the non-blocking ones that recurred, into defect
+classes, and for each class, in this order:
+
+1. **A check.** If a test, a lint rule or a script can catch it, add that to the project's
+   own checks, prove it fails on a planted fault, and write no row.
+2. **A question.** If only a person reading a design note can catch it, write one row: the
+   question a design reviewer answers, and where it was found.
+3. **Nothing.** A rule that nothing checks and nobody is asked is not kept.
+
+The list holds at most `REVIEW_CHECKLIST_MAX` rows (12): a new row replaces the one that
+found least, and a row a check now covers is deleted. Over the limit no run is locked and no
+unit starts (`CHECKLIST_FULL`). The classes every project starts from are the design
+reviewers' lenses (`references/design-review-brief.md`) and the note template's traps; they
+are not repeated in the checklist.
 
 ## Step 7: read the record, release, account
 
