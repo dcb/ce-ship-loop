@@ -103,6 +103,12 @@ class Planning(GatesHarness):
         record = self.evidence()
         lock = ["lock", "--plan", "docs/new.md", "--run-id", "second", *self.plan_check_args()]
         self.assertEqual(self.guard(*lock)[0], "REFUSED")
+        self.assertIn("test cost", self.guard(*lock, *self.reviews(record))[3])
+        self.write("docs/new-tests.json", json.dumps({
+            "units": {uid: dict(fast="rule", integration="db", basis="fixture",
+                                critical=False, fast_s=2, integration_s=20, mutation_s=120)
+                      for uid in ("U1", "U2")},
+            "exit": [dict(name="suite", lane="exclusive", seconds=90)]}))
         self.assertEqual(self.guard(*lock, *self.reviews(record))[0], "LOCKED")
         self.assertEqual(self.guard(*lock)[0], "RESUMED")
         relock = ["relock", "--run-id", "second", "--acknowledge", "changed"]

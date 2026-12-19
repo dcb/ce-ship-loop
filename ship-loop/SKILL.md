@@ -178,6 +178,7 @@ reviewer's return is unusable, spawn a new reviewer.
 ## Step 1: check the plan against the request
 
 Use [ship-plan](../ship-plan/SKILL.md) before locking. Reuse its check and reviews.
+Keep its validated `<plan-slug>-tests.json` beside each multi-unit plan.
 For multi-unit plans pass `--reviews <plan-slug>-reviews.json` to lock and changed
 relock. The check at `<root>/plans/<plan-slug>-check.md` has four short sections.
 
@@ -419,9 +420,12 @@ then refuses its review, verdict and override until their checkpoints are record
 pieces that need nothing uncommitted (`allow-dependency` records each early start).
 `AREA_GATE=dependencies` makes a unit wait only for the earlier areas that hold one of its plan
 dependencies (directly or through other units); `order` (default) waits for every earlier area.
-`DEFERRED_HOLDS_CHECKPOINT=off` lets the checkpoint go through while a deferred leg (mutation) is
-still owed: the record and the log name what is owed, `audit` keeps listing it, and its rounds
-land later as follow-up commits. Use it when mutation runs would otherwise hold built units.
+Start deferred checks after each commit in the background. Use the queue in `status`.
+For deferred mutation use a clean detached checkout of the unit tip, with
+`quality-run.py mutation --base <unit-base> --watch-ref refs/heads/<unit-branch>`
+and the usual run, plan, repo, rigor and unit flags. The runner cancels when that
+branch advances. Never mutate a checkout in use. Keep elapsed-time assertions exclusive. Report remaining
+minutes, failures and gaps. `DEFERRED_HOLDS_CHECKPOINT=off` leaves unpaid checks in audit.
 
 `MERGE_FREE_PATHS` (comma-separated globs; an entry ending in `/` is a folder) names files every
 unit only adds to: a table list, a data map, an enum of error codes, a shared message catalogue.

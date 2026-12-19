@@ -524,12 +524,11 @@ After the last review round has no blocking finding, and before the verdict.
       `DEFERRED_HOLDS_CHECKPOINT=off` the checkpoint records it as owed instead and the next area goes ahead. Under
       `critical`, every surviving mutant is blocking (kill it with a test or list it under
       `equivalents` with why no test can kill it); under `normal`, the kill rate is reported,
-      not blocking. A box that ends partial above `MUTATION_MAX_SECONDS_PER_MUTANT` (default 30
-      worker-seconds) refuses the next box: time one killed and one surviving mutant and make
-      the test command cheaper first; `--accept-cost "<why>"` only with a logged decision. **A box that ends `partial` is never answered by another box.** Its reason gives
-      the seconds per mutant. Above a few seconds, the project's test command is at fault: it runs
-      past the first failure, runs slow tests first, or recompiles everything. Fix that, prove it
-      on one real mutant, then run the box again. U12 lost four boxes in a row this way.
+      not blocking. Allow 300 seconds per normal unit, 900 per critical unit, including setup
+      and retries on that tree. Use one job per run. After an expensive partial result,
+      improve the runner and use `--probe` for a bounded sample. Never override cost.
+      Preserve survivors and gaps. Time fast isolated tests first, then run remaining
+      integration tests on survivors. Stop if the baseline or coverage fails.
    3. **Dry** (`$Q dry $C`): duplication pairs, never blocking; reuse the helper or record why
       not. **Removal** (pytest only): for `near-duplicate:` findings, as the runner documents.
    4. **CRAP**, last (`$Q crap $C`): a breach blocks under `critical`, is reported otherwise.

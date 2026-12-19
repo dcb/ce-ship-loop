@@ -125,6 +125,57 @@ class Repo(unittest.TestCase):
         return call.split("--lines ")[1].split(" ")[0]
 
 
+class Performance(Repo):
+    def test_watch_ref_rejects_superseded_work(self):
+        git = lambda *a: qr.run_git(self.repo, *a).strip()
+        git("branch", "old")
+        git("add", "-A")
+        git("commit", "-qm", "new")
+        self.assertEqual(self.run_leg("--base", "HEAD^", "--watch-ref", "refs/heads/old")[0], "REFUSED")
+        self.assertEqual(self.calls(), [])
+        git("branch", "current")
+        self.assertEqual(self.run_leg("--base", "HEAD^", "--watch-ref", "refs/heads/current")[0], "RAN")
+
+    def test_probe_is_bounded_even_when_scan_is_empty(self):
+        self.conf(MUTATION_MAX_PER_LINE="1")
+        with mock.patch.object(qr, "tiered_lines", return_value=[(1, list(range(1, 17)))]):
+            word, leg = self.run_leg("--probe")
+        self.assertEqual(word, "PARTIAL", leg)
+        self.assertIn("probe", leg["reason"])
+        self.assertEqual(self.lines_of(self.calls()[0]), "1,2,3,4,5,6,7,8,9,10")
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_no_override_or_parallel_box(self):
+        import fcntl
+        root = Path(os.environ["SHIP_LOOP_RUNS_ROOT"]) / "r1"
+        with (root / "mutation.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertEqual(self.run_leg()[0], "REFUSED")
+        self.assertEqual(self.run_leg("--budget-seconds", "3600")[0], "REFUSED")
+        self.assertEqual(self.calls(), [])
+
+    def test_retries_charge_the_same_tree(self):
+        self.conf(MUTATION_TIME_BUDGET_SECONDS="30")
+        self.assertEqual(self.run_leg()[0], "RAN")
+        log = Path(os.environ["SHIP_LOOP_RUNS_ROOT"]) / "r1/mutation-attempts.jsonl"
+        row = json.loads(log.read_text())
+        self.assertEqual(row["packages"]["pkg"]["mutants"], 4)
+        row["seconds"] = 31
+        log.write_text(json.dumps(row) + "\n")
+        self.assertEqual(self.run_leg("--accept-cost", "again")[0], "REFUSED")
+
+    def test_only_completed_sites_are_reused_after_partial(self):
+        self.conf(MUTATION_MAX_PER_LINE="1", MUTATION_PERTEST_MAP=".pertest/{file}.json")
+        self.map(add_tests=10)
+        self.scan.write_text("Scan: x\n  pkg/f.go:8 + -> -  [defn/Add]\n")
+        with mock.patch.dict(os.environ, {"STUB_HOOK": 'case "$*" in *"--lines 8 "*) sleep 8 ;; esac'}):
+            word, leg = self.run_leg("--budget-seconds", "3")
+        self.assertEqual(word, "PARTIAL", leg)
+        word, leg = self.run_leg()
+        self.assertEqual((word, leg["reused_sites"], leg["data"]["killed"]), ("RAN", 3, 4))
+        self.assertEqual([self.lines_of(c) for c in self.calls()], ["8"])
+
+
 class Exclude(Repo):
     def test_an_excluded_path_is_not_mutated(self):
         self.conf(MUTATION_EXCLUDE_PATHS="pkg/*")
@@ -322,12 +373,13 @@ class TimeBox(Repo):
         # the cost of one mutant is in the reason, so a short box is answered by a cheaper runner, not another box
         self.assertRegex(leg["reason"], r"s per mutant over 3 measured, so about \d+ more boxes .*before running another box")
 
-    def test_the_prepare_command_runs_outside_the_box(self):
+    def test_the_prepare_command_spends_the_box(self):
         # U12, 2026-12-16: after a rebase the per-test maps were rebuilt inside the box, which then measured 17 mutants.
         self.conf(MUTATION_PREPARE_COMMAND="sleep 4")
         word, leg = self.run_leg("--budget-seconds", "3", run_id=False)
-        self.assertEqual((word, leg["data"]["killed"]), ("RAN", 4), leg)
-        self.assertGreaterEqual(leg["data"]["timing"]["prepare_seconds_outside_box"], 4)
+        self.assertEqual((word, leg["data"]["killed"]), ("PARTIAL", 0), leg)
+        self.assertLess(leg["data"]["timing"]["prepare_seconds"], 4)
+        self.assertEqual(self.calls(), [])
 
     def test_a_box_where_no_mutant_finished_says_to_time_one(self):
         with mock.patch.dict(os.environ, {"STUB_HOOK": "sleep 8"}):
@@ -540,7 +592,7 @@ class CostGate(unittest.TestCase):
             with self.assertRaises(qr.Stop) as refused:
                 qr.cost_gate(path, 30, "")
             self.assertEqual(refused.exception.word, "REFUSED")
-            qr.cost_gate(path, 30, "a reason")  # accepted on purpose: runs
+            self.assertRaises(qr.Stop, qr.cost_gate, path, 30, "a reason")
             qr.cost_gate(path, 200, "")  # a higher project limit: runs
             qr.record_cost(path, {"seconds": 1000.0, "mutants": 0}, 4, True)  # nothing finished in the box
             self.assertRaises(qr.Stop, qr.cost_gate, path, 30, "")

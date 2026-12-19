@@ -231,3 +231,13 @@ A changed direct hash or a failure reopens it. Fixes and overrides can still lan
 `--waive E --rev SHA --reason "<why>"`. The next affecting change ends the waiver.
 
 **CI in the loop.** At each area check `standalone-check` times every CI target in the clean worktree (`--times`, compared with the previous area through `--prev`). A target 20% slower than at the previous area, or over `CI_BUDGET_SECONDS`, is a finding for the driver with a proposed fix: a cache, a path filter, a split job, an affected-only run. When a unit changes CI configuration, its review also runs the `ci` lens.
+
+**Mutation timing.** The lower of the project budget and 300 seconds for normal
+or 900 seconds for critical applies across attempts on the same unit and tree.
+Use `status` or `metrics` to check `test_performance`. Investigate errors above
+2% by stage before attributing them to infrastructure. Inspect repeated sites
+above 5% for cache misses. This measure covers single-site-per-line native
+mutations with cache keys. A package is flagged when throughput falls more
+than 20% below its prior average with at least ten mutants in each sample.
+Calibrate forecasts after the first ten sites. Track the actual wait from
+the last implementation commit through the final checks against 30 minutes.

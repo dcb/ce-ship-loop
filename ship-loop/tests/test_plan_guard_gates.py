@@ -545,6 +545,26 @@ class Metrics(GatesHarness):
         self.assertEqual(word, "METRICS", err)
         return body
 
+    def test_attempts_are_visible_even_when_a_unit_is_not_finished(self):
+        log = self.runs / RUN / "mutation-attempts.jsonl"
+        rows = [dict(key="a", status="error", seconds=20),
+                dict(key="a", status="ran", seconds=40, packages={"pkg": dict(mutants=12, seconds=30)})]
+        log.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        p = self.metrics()["test_performance"]
+        self.assertEqual((p["mutation_minutes"], p["retry_percent"], p["error_percent"]), (1, 50, 50))
+        self.assertEqual(p["packages"]["pkg"]["mutants_per_minute"], 24)
+        self.assertEqual(p["failure_stages"], {"unknown": 1})
+
+    def test_metrics_distinguish_cached_runs_from_repeated_mutants(self):
+        log = self.runs / RUN / "mutation-attempts.jsonl"
+        rows = [dict(key="a", status="ran", seconds=sec, executed_sites=sites,
+                     packages={"pkg": dict(mutants=10, seconds=sec)} if sites else {})
+                for sec, sites in [(10, ["x", "y"]), (1, []), (20, ["x", "z"])]]
+        log.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        p = self.metrics()["test_performance"]
+        self.assertEqual((p["retry_percent"], p["repeated_site_percent"]), (33.33, 25))
+        self.assertEqual(p["slower_packages"], ["pkg"])
+
     def ship(self, hours, found):
         """U1 goes through a first review that finds `found` blocking defects in 200 new lines
         and is certified `hours` after it started."""

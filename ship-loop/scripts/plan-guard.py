@@ -3008,8 +3008,12 @@ def require_planning(repo, plan, text, parsed, digest, review_path, skipped):
     if problems:
         raise Operational("REFUSED", "; ".join(problems), {"problems": problems})
     if skipped or len(parsed["units"]) == 1:
-        return None
-    return validate_reviews(review_path, digest)
+        return None, None
+    reviewed = validate_reviews(review_path, digest)
+    test_path = plan.with_name(plan.stem + "-tests.json")
+    if not test_path.is_file():
+        raise Operational("REFUSED", "run ship-plan's test cost pass and save " + str(test_path))
+    return reviewed, test_forecast(parsed, read_json_file(test_path))
 
 
 def validate_reviews(review_path, digest):
@@ -3095,7 +3099,7 @@ def cmd_lock(args):
         if "size" in lock_gates():
             assert_units_small(parsed, repo)
         if "planning" in lock_gates():
-            reviews = require_planning(repo, plan, plan_text, parsed, digest, args.reviews, plan_check_data is None)
+            reviews, forecast = require_planning(repo, plan, plan_text, parsed, digest, args.reviews, plan_check_data is None)
         require_checklist(repo, lock_gates(), "lock the run")
 
     only = getattr(args, "only", None)
@@ -3159,6 +3163,7 @@ def cmd_lock(args):
             hold_skill(man)
         if "planning" in man["gates"]:
             man["plan_reviews"] = reviews
+            man["test_forecast"] = forecast
         if plan_check_data is None:
             man["plan_check"] = {"skipped": args.no_plan_check.strip()}
         else:
@@ -3964,8 +3969,8 @@ def cmd_relock(args):
     if "size" in (man.get("gates") or ()):
         assert_units_small(parsed, Path(man["repo"]))
     if "planning" in man.get("gates", ()) and new != old:
-        man["plan_reviews"] = require_planning(Path(man["repo"]), path, plan_text, parsed, new,
-                                              args.reviews, man.get("plan_check", {}).get("skipped"))
+        man["plan_reviews"], man["test_forecast"] = require_planning(
+            Path(man["repo"]), path, plan_text, parsed, new, args.reviews, man.get("plan_check", {}).get("skipped"))
     previous_units = man.get("units") or {}
 
     def expire(uid, reason, bucket):
@@ -7796,11 +7801,55 @@ def trial_verdict(trial, measured) -> dict:
                 result=result, measured_units=len(after))
 
 
+def test_performance(man):
+    states = man.get("unit_state", {})
+    queue = deferred_owed(man, sorted(states))
+    path = run_dir(man["run_id"]) / "mutation-attempts.jsonl"
+    attempts, errors, repeat, packages, seen = 0, 0, 0, {}, set()
+    sites, repeated_sites, executed = set(), 0, 0
+    regressions = set()
+    failure_stages = {}
+    elapsed = 0
+    for line in path.read_text().splitlines() if path.exists() else []:
+        row = json.loads(line)
+        if row["status"] == "refused":
+            continue
+        attempts += 1
+        elapsed += row["seconds"]
+        errors += row["status"] == "error"
+        if row["status"] == "error":
+            stage = row.get("failure_stage", "unknown")
+            failure_stages[stage] = failure_stages.get(stage, 0) + 1
+        repeat += row["key"] in seen and bool(row.get("packages") or row["status"] == "error")
+        seen.add(row["key"])
+        for site in row.get("executed_sites", []):
+            executed += 1
+            repeated_sites += site in sites
+            sites.add(site)
+        for package, counts in row.get("packages", {}).items():
+            stats = packages.setdefault(package, dict(seconds=0, mutants=0))
+            if stats["mutants"] >= 10 and counts["mutants"] >= 10 and stats["seconds"] and counts["seconds"]:
+                if counts["mutants"] / counts["seconds"] < 0.8 * stats["mutants"] / stats["seconds"]:
+                    regressions.add(package)
+            stats["seconds"] += counts["seconds"]
+            stats["mutants"] += counts["mutants"]
+    for stats in packages.values():
+        stats["mutants_per_minute"] = round(stats["mutants"] * 60 / stats["seconds"], 2) if stats["seconds"] else None
+    return dict(queue=queue, mutation_attempts=attempts, mutation_minutes=round(elapsed/60, 2),
+                error_percent=round(100*errors/attempts, 2) if attempts else None,
+                failure_stages=failure_stages,
+                retry_percent=round(100*repeat/attempts, 2) if attempts else None,
+                repeated_site_percent=round(100*repeated_sites/executed, 2) if executed else None,
+                slower_packages=sorted(regressions),
+                packages=packages, forecast=man.get("test_forecast"))
+
+
 def cmd_metrics(args):
     """The run's three numbers per unit, and the verdict of each process change on trial."""
     man = load_manifest(args.run_id)
     rows = run_metrics(man)
     body = {
+        "test_performance": test_performance(man),
         "units": rows,
         "averages": {
             name: mean_of(row[name] for row in rows.values())
@@ -7858,11 +7907,15 @@ def cmd_status(args):
     repo = Path(man.get("head_worktree") or man["repo"])
     summary = test_budget(repo, "summary")
     tests = {"tests": summary} if summary is not None else {}
+    tests["test_performance"] = test_performance(man)
     if summary is not None:
         listing, _, fixed = reaccept_config(repo)
         if listing:
             debt = reaccept_status(man, repo, listing, "HEAD", fixed)
             tests.update({k: debt[k] for k in ("deferred", "deferred_minutes", "full_at") if k in debt})
+            if "tests" in debt:
+                tests["remaining_serial_minutes"] = round(sum(
+                    debt["tests"]["expected_seconds"][e] for e in debt["owed"]) / 60, 2)
     if args.order:
         if sync_committed_stages(man):
             save_manifest(man)

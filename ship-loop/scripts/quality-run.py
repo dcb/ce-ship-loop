@@ -128,6 +128,7 @@ import contextlib
 import fnmatch
 import hashlib
 import importlib.util
+import fcntl
 import inspect
 import json
 import os
@@ -695,10 +696,17 @@ def stop_workload(proc, token: str) -> None:
                 break
 
 
+def check_revision(repo, env):
+    ref = env.get("SHIP_MUTATION_WATCH_REF")
+    if ref and run_git(repo, "rev-parse", "--verify", ref).strip() != env.get("SHIP_MUTATION_PIN"):
+        raise Stop("REFUSED", "superseded mutation job, discard this checkout's evidence")
+
+
 def run_tool(command: list, repo: Path, env: dict, budget: int):
     """Run with a deadline, streaming lines so a killed run keeps what it reached.
     Always ends with the whole workload stopped. Returns (lines, exit code or None
     when the budget ran out, elapsed seconds)."""
+    check_revision(repo, env)
     token = uuid.uuid4().hex
     lines = []
     proc = subprocess.Popen(
@@ -716,14 +724,23 @@ def run_tool(command: list, repo: Path, env: dict, budget: int):
     started = time.time()
     code = None
     try:
-        try:
-            code = proc.wait(timeout=budget)
-        except subprocess.TimeoutExpired:
-            code = None
+        deadline = time.monotonic() + budget
+        while True:
+            left = deadline - time.monotonic()
+            try:
+                code = proc.wait(timeout=min(5, left) if env.get("SHIP_MUTATION_WATCH_REF") else left)
+                break
+            except subprocess.TimeoutExpired:
+                if time.monotonic() >= deadline:
+                    break
+                check_revision(repo, env)
+        check_revision(repo, env)
         elapsed = time.time() - started
     finally:
         stop_workload(proc, token)
         reader.join(timeout=10)
+        if not reader.is_alive():
+            proc.stdout.close()
     return lines, code, elapsed
 
 
@@ -1359,12 +1376,12 @@ def cost_file(pg, args, state: Path) -> Path:
 def cost_gate(path: Path, limit: float, accepted: str):
     """Refuse a box while the unit's last box ended partial at more than `limit` worker-seconds per mutant: U12
     (2026-12-16) ran five boxes over nine hours at 60-150 s per mutant because a printed warning was read and overridden."""
-    if accepted or not path.is_file():
+    if not path.is_file():
         return
     last = json.loads(path.read_text(encoding="utf-8"))
     if last["cost"] > limit:
-        raise Stop("REFUSED", "the last box ended partial at %.1f s per mutant (limit %.0f, %s); make the test command "
-                   "cheaper first, or pass --accept-cost \"<why another box at this cost is worth it>\" and log it"
+        raise Stop("REFUSED", "the last box ended partial at %.1f s per mutant (limit %.0f, %s); fix the test command "
+                   "and use --probe for a bounded sample. A reason alone cannot override the limit"
                    % (last["cost"], limit, COST_LIMIT_KEY))
 
 
@@ -1652,6 +1669,61 @@ def run_adapter_mutation(adapter, repo: Path, env: dict, files: list, changed: d
 
 
 def mutation(args) -> int:
+    """Charge failed attempts too. One database-heavy mutation job at a time per run."""
+    pg = load_plan_guard()
+    repo = Path(args.repo).resolve()
+    critical = args.rigor == "critical"
+    cap = min(pg.mutation_budget(repo)[0], 900 if critical else
+              min(300, pg.positive_int_conf(repo, "MUTATION_TIME_BUDGET_SECONDS_NONCRITICAL", 300)[0]))
+    if args.budget_seconds is not None and not 0 < args.budget_seconds <= cap:
+        raise Stop("REFUSED", "mutation budget must be between 1 and %d seconds" % cap)
+    args.budget_seconds = args.budget_seconds or cap
+    if args.probe:
+        args.budget_seconds = min(120, args.budget_seconds)
+    args.started = time.monotonic()
+    if not args.run_id:
+        return measured_mutation(args)
+    if not pg.RUN_ID_RE.fullmatch(args.run_id) or args.run_id in (".", ".."):
+        raise Stop("REFUSED", "invalid run ID")
+    root = pg.run_dir(args.run_id)
+    if not root.is_dir():
+        raise Stop("REFUSED", "missing run directory")
+    with (root / "mutation.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Stop("REFUSED", "mutation already active for this run; queue behind it")
+        log = root / "mutation-attempts.jsonl"
+        untracked = run_git(repo, "ls-files", "--others", "--exclude-standard", "-z").split("\0")
+        key = hashlib.sha256(json.dumps([args.unit, run_git(repo, "rev-parse", "HEAD"),
+                                         tracked_snapshot(repo, filter(None, untracked))], sort_keys=True).encode()).hexdigest()
+        used = 0
+        if log.exists():
+            for line in log.read_text().splitlines():
+                row = json.loads(line)
+                if row["key"] == key:
+                    used += row["seconds"]
+        args.budget_seconds = min(args.budget_seconds, int(cap - used))
+        if args.budget_seconds <= 0:
+            raise Stop("REFUSED", "mutation budget spent for this unit and tree; fix the inputs before retrying")
+        args.performance = {}
+        status = "error"
+        try:
+            result = measured_mutation(args)
+            status = args.performance.get("status", "unknown")
+            return result
+        except Stop as exc:
+            status = exc.word.lower()
+            args.performance["reason"] = exc.message[:250]
+            raise
+        finally:
+            with log.open("a") as out:
+                print(json.dumps(dict(args.performance, key=key, unit=args.unit, status=status,
+                                      seconds=round(time.monotonic() - args.started, 3),
+                                      at=time.time(), probe=args.probe)), file=out)
+
+
+def measured_mutation(args) -> int:
     pg = load_plan_guard()
     repo = Path(args.repo).resolve()
     if not repo.is_dir():
@@ -1663,6 +1735,10 @@ def mutation(args) -> int:
     restored = []
 
     def finish(status, reason, data=None, diagnostics=None, **extra):
+        check_revision(repo, watch)
+        if hasattr(args, "performance"):
+            args.performance.update(status=status, reason=reason,
+                                    timing=(data or {}).get("timing"), reused=extra.get("reused_sites", 0))
         if restored:
             extra["restored"] = sorted(set(restored))
         if diagnostics is not None:
@@ -1670,6 +1746,12 @@ def mutation(args) -> int:
         word = {"ran": "RAN", "partial": "PARTIAL", "skipped": "SKIPPED"}[status]
         return emit(word, leg(status, reason, data, **extra))
 
+    watch = {}
+    if args.watch_ref:
+        if not args.base or not args.watch_ref.startswith("refs/heads/") or run_git(repo, "status", "--porcelain"):
+            raise Stop("REFUSED", "--watch-ref needs a clean isolated checkout, --base and a full branch ref")
+        watch = dict(SHIP_MUTATION_WATCH_REF=args.watch_ref, SHIP_MUTATION_PIN=run_git(repo, "rev-parse", "HEAD").strip())
+        check_revision(repo, watch)
     if args.rigor == "trivial":
         return finish("skipped", "rigor is trivial: mutation is skipped")
     candidates = declared_changes(pg, repo, args)
@@ -1681,7 +1763,9 @@ def mutation(args) -> int:
     if not candidates:
         return finish("skipped", "every changed file is excluded by %s" % MUTATION_EXCLUDE_KEY, files=[])
     costs = cost_file(pg, args, state)
-    cost_gate(costs, float(conf_setting(conf, COST_LIMIT_KEY) or COST_LIMIT_DEFAULT), args.accept_cost or "")
+    limit = float(conf_setting(conf, COST_LIMIT_KEY) or COST_LIMIT_DEFAULT)
+    if not args.probe:
+        cost_gate(costs, limit, args.accept_cost or "")
     tools = tools_dir(args.tools_dir)
     mutator = tools / "venv" / "bin" / "mutator"
     if not (os.access(str(mutator), os.X_OK) and os.access(str(tools / "venv" / "bin" / "python"), os.X_OK)):
@@ -1716,7 +1800,7 @@ def mutation(args) -> int:
         if reasons:
             return finish("skipped", "; ".join(reasons), files=[], excluded=unsupported)
         return finish("skipped", "no changed source files in the declared set", files=[])
-    env = dict(os.environ, PATH=tool_path(repo))
+    env = dict(os.environ, PATH=tool_path(repo), **watch)
     problems = coverage_problems(repo, registry["packages"], env) if source else []
     if problems:
         return finish("skipped", "coverage tooling missing (the runner installs nothing): " + "; ".join(problems), files=source)
@@ -1737,6 +1821,7 @@ def mutation(args) -> int:
     bkeys = {}  # file -> the key of its baseline (what mutator times before its mutants), see baseline_command
     ftests = {}  # file -> the test files the leg runs for it, with their content ids: part of each of its functions' keys
     keys = mutation_keys(pg, repo, conf, args, tools, targets, groups, changed, env, cache, policy, bkeys, ftests) if cache.folder else {}
+    site_keys = dict(keys) if cap == 1 else {}
     # per file: the lines no mutant is worth running on, the lines left to measure, and (Go, with a per-test map) the
     # per-function cache: a function's result is reused while its text, the tests covering it and the file's test files are unchanged
     arid, todo, tmaps, fplan = {}, {}, {}, {}
@@ -1794,15 +1879,18 @@ def mutation(args) -> int:
     skip_dirs = registry.get("skip_dirs", [])
     before_artifacts = artifact_paths(repo, skip_dirs)
     before_snapshot = tracked_snapshot(repo)
-    save_copies(state, repo, everything)
+    if args.probe and (cap != 1 or groups):
+        raise Stop("REFUSED", "--probe requires native mutation and one site per line")
     killed, survived, uncovered, unreached = 0, [], [], []
     adapter_totals = {}
     skipped_arid = skipped_cap = 0
+    scanned = {}
     reused_files = {f for files, _r in reused for f in files}
     for path in targets:
         if path in reused_files or not (arid[path] or cap):
             continue
         counts = scan_counts(str(mutator), repo, env, path, changed[path])
+        scanned[path] = counts
         skipped_arid += sum(counts.get(n, 0) for n in arid[path])
         skipped_cap += sum(max(0, counts.get(n, 0) - cap) for n in todo[path]) if cap else 0
     for entries in fplan.values():
@@ -1819,11 +1907,52 @@ def mutation(args) -> int:
     bad_run, exhausted = None, False
     prepared, baseline_seen = set(), {}  # files whose prepare command succeeded in this box; file -> {ran, reused, seconds}: mutator calls that timed its baseline, calls that used the cached one
     spent = {"seconds": 0.0, "mutants": 0, "prepare_seconds": 0.0}  # the mutator's own time (baselines included) and the mutants it measured
-    started = time.time()
+    started = args.started
     measured = [f for f in targets if f not in done]
+    reused_sites, completed_sites = 0, []
+    def site_key_for(path, n):
+        return hashlib.sha256(("site-v1:%s:%s" % (site_keys[path], n)).encode()).hexdigest()
+
+    # Only the single-site-per-line policy gives a line an unambiguous outcome.
+    for path in measured:
+        if path not in site_keys:
+            continue
+        missing = []
+        for n in todo[path]:
+            saved = cache.get(site_key_for(path, n))
+            if not saved:
+                missing.append(n)
+                continue
+            killed += saved["killed"]
+            survived.extend(saved["survived"])
+            uncovered.extend(saved["uncovered"])
+            reused_sites += 1
+        todo[path] = missing
     # most valuable first: the sites the fewest tests reach (a stable sort keeps the unit's file order inside a tier)
     items = sorted(({"path": f, "lines": lines, "tier": tier} for f in measured for tier, lines in tiered_lines(todo[f], tmaps[f])),
                    key=lambda item: item["tier"])
+    pilot_left = 10
+    batches = []
+    for item in items:
+        counts = scanned.get(item["path"], {})
+        candidates = sorted(n for n in item["lines"] if args.probe or counts.get(n))
+        if args.probe and not pilot_left:
+            batches.append(dict(item, deferred=True))
+            continue
+        if cap == 1 and candidates and pilot_left and len(candidates) > pilot_left:
+            sample = candidates[:pilot_left]
+            batches.append(dict(item, lines=sample))
+            pilot_left -= len(sample)
+            rest = sorted(set(item["lines"]) - set(sample))
+            if rest:
+                batches.append(dict(item, lines=rest, deferred=args.probe))
+        else:
+            batches.append(item)
+            if cap == 1:
+                pilot_left = max(0, pilot_left - len(candidates))
+    items = batches
+    stop_reason = None
+    save_copies(state, repo, everything)
     acc = {f: {"pending": sum(1 for i in items if i["path"] == f), "killed": 0, "survived": [], "uncovered": [], "by_line": {}} for f in measured}
     try:
         reuse = set()
@@ -1834,7 +1963,8 @@ def mutation(args) -> int:
             group_files = [f for f in group["files"] if f not in done]
             if not group["template"] or not group_files:
                 continue
-            lines, code, _elapsed = run_tool(["sh", "-c", bind_file(group["template"], group_files)], repo, env, budget)
+            remaining = budget - (time.monotonic() - started)
+            lines, code, _elapsed = run_tool(["sh", "-c", bind_file(group["template"], group_files)], repo, env, remaining) if remaining > 0 else ([], None, 0)
             if code is None:
                 exhausted = True
                 unreached += unreached_sites(prefix, repo, run_env, measured, set(), line_sets)
@@ -1849,21 +1979,28 @@ def mutation(args) -> int:
         real_baseline_ran = False
         for index, item in enumerate(items_to_run):
             path = item["path"]
-            if prepare and path not in prepared:
+            remaining = budget - (time.monotonic() - started)
+            if item.get("deferred"):
+                stop_reason = "bounded probe finished, remaining lines still require mutation"
+                remaining = 0
+            elif spent["mutants"] >= 10 and spent["seconds"] * workers > limit * spent["mutants"]:
+                stop_reason = "mutation cost exceeded the project limit after sampling"
+                remaining = 0
+            if prepare and path not in prepared and remaining > 0:
                 # outside mutator: its baseline's time sets every mutant's timeout, so a cache the test command builds on
                 # its first call (per-test maps) must not land in it. Its exit is not checked: the tests still run without it.
-                # It is set-up, like a build, and outside the box too: U12's box after a rebase spent most of its 20 minutes
-                # rebuilding the maps (every test run alone with coverage) and measured 17 mutants.
-                _l, pcode, took = run_tool(["sh", "-c", bind_file(prepare, [path])], repo, run_env, PREPARE_LIMIT_SECONDS)
-                started += took or 0
+                _l, pcode, took = run_tool(["sh", "-c", bind_file(prepare, [path])], repo, run_env,
+                                           min(remaining, PREPARE_LIMIT_SECONDS))
+                remaining = budget - (time.monotonic() - started)
                 spent["prepare_seconds"] += took or 0
                 if pcode == 0:
                     prepared.add(path)  # a file's later tiers in this box find what it built; a failed one is tried again
-            remaining = budget - (time.time() - started)
             if remaining <= 0:
                 exhausted = True
+                pending = {}
                 for rest in items_to_run[index:]:
-                    unreached += unreached_sites(prefix, repo, run_env, [rest["path"]], set(), {rest["path"]: set(rest["lines"])})
+                    pending.setdefault(rest["path"], set()).update(rest["lines"])
+                unreached += unreached_sites(prefix, repo, run_env, list(pending), set(), pending)
                 break
             factor_args, record, cached = timeout_factor_args(repo), None, None
             command = prefix + ["--root", str(repo), "--mutate-all", "--max-workers", str(workers)]
@@ -1903,17 +2040,34 @@ def mutation(args) -> int:
             wanted = set(item["lines"])  # the tool prints the file's other sites too (see parse_results)
             k, sv, un, seen = parse_results(run_lines, only=path, wanted=wanted)
             spent["seconds"] += run_elapsed or 0
-            spent["mutants"] += k + len(sv) + len(un)
+            spent["mutants"] += k + len(sv)
+            if hasattr(args, "performance"):
+                package = args.performance.setdefault("packages", {}).setdefault(
+                    str(Path(path).parent), {"seconds": 0, "mutants": 0})
+                package["seconds"] += run_elapsed or 0
+                package["mutants"] += k + len(sv)
+                if path in site_keys:
+                    for n in set(killed_by_line(run_lines, path, wanted)) | {s["line"] for s in sv}:
+                        args.performance.setdefault("executed_sites", []).append(site_key_for(path, n))
             killed += k
             survived += sv
             uncovered += un
             if code not in (None, 0, 3):
                 bad_run = (code, run_lines, None)
                 break
+            if path in site_keys and code is not None:
+                kills = killed_by_line(run_lines, path, wanted)
+                for n in wanted:
+                    result = {"killed": kills.get(n, 0), "survived": [s for s in sv if s["line"] == n],
+                              "uncovered": [s for s in un if s["line"] == n]}
+                    if result["killed"] + len(result["survived"]) + len(result["uncovered"]) == 1:
+                        completed_sites.append((site_key_for(path, n), path, result))
             if code is None:
                 exhausted = True
+                pending = {}
                 for rest in items_to_run[index:]:
-                    unreached += unreached_sites(prefix, repo, run_env, [rest["path"]], seen if rest is item else set(), {rest["path"]: set(rest["lines"])})
+                    pending.setdefault(rest["path"], set()).update(rest["lines"])
+                unreached += unreached_sites(prefix, repo, run_env, list(pending), seen, pending)
                 break
             a = acc[path]
             a["pending"] -= 1
@@ -1926,7 +2080,7 @@ def mutation(args) -> int:
                 fresh.append(([path], {"killed": a["killed"], "survived": a["survived"], "uncovered": a["uncovered"]}))
         for adapter, group in groups.items():
             files = [f for f in group if changed[f] and f not in done]
-            remaining = budget - (time.time() - started)
+            remaining = budget - (time.monotonic() - started)
             if not files or bad_run:
                 continue
             if remaining <= 0:
@@ -1954,7 +2108,7 @@ def mutation(args) -> int:
         shutil.rmtree(str(state), ignore_errors=True)
         remove_new_artifacts(repo, skip_dirs, before_artifacts, pertest_dir(repo, conf))
         raise
-    elapsed = time.time() - started
+    elapsed = time.monotonic() - started
     restored += restore_from(state, repo)
     shutil.rmtree(str(state), ignore_errors=True)
     remove_new_artifacts(repo, skip_dirs, before_artifacts, pertest_dir(repo, conf))
@@ -1962,19 +2116,24 @@ def mutation(args) -> int:
     dirty = sorted(p for p in after_snapshot if after_snapshot[p] != before_snapshot.get(p))
     if dirty:
         raise Stop("ERROR", "tool-modified-source: %s (a tool, or an agent editing during the run: the result is void either way)" % "; ".join(dirty))
+    for key, path, result in completed_sites:
+        cache.put(key, [path], result)
     if bad_run:
         code, lines, why = bad_run
+        if hasattr(args, "performance"):
+            args.performance["failure_stage"] = ("coverage" if why and why.startswith("the coverage command")
+                                                 else "baseline" if not why and code == 2 else "mutator")
         why = why or {2: "the baseline tests failed", 1: "mutator rejected its arguments"}.get(code, "mutator exited %d" % code)
         failed = [l for l in lines if re.search(r"(^|\s)(FAIL|×|✗)\s|Error:|AssertionError|Test Files .*failed|Tests .*failed", l)][:12]
         raise Stop("ERROR", "%s: %s" % (why, " | ".join(failed + lines[-5:])))
-    for files, result in fresh if cache.folder else []:
+    for files, result in fresh if cache.folder and not reused_sites else []:
         cache.put(keys[files[0]] if len(files) == 1 else bundle_key(keys, files), files, result)
     for path, key in keys.items():
         cache.files[path] = {"cached": path in done, "key": key}
     for path, entries in fplan.items():
         a = acc.get(path)
         for e in entries:
-            if not e["reused"] and e["covered"] and a and a["pending"] == 0 and cache.folder:
+            if not reused_sites and not e["reused"] and e["covered"] and a and a["pending"] == 0 and cache.folder:
                 cache.put(e["key"], [path], {"killed": sum(a["by_line"].get(n, 0) for n in e["lines"]),
                                              "survived": [x for x in a["survived"] if x["line"] in e["lines"]],
                                              "uncovered": [x for x in a["uncovered"] if x["line"] in e["lines"]]})
@@ -1983,7 +2142,7 @@ def mutation(args) -> int:
                              "functions": {"reused": [e["name"] for e in entries if e["reused"]],
                                            "measured": [e["name"] for e in entries if not e["reused"]]}}
     overrun = round(max(0.0, elapsed - budget), 1) if exhausted else 0
-    extra = {"files": everything, "max_workers": workers, "changed_lines": changed,
+    extra = {"files": everything, "max_workers": workers, "changed_lines": changed, "reused_sites": reused_sites,
              "allowed_cores": plan["allowed_cores"], "width_source": plan["width_source"],
              "test_command": plan_summary(test_plan), "coverage_command": plan_summary(cover_plan),
              "cache": cache.summary()}
@@ -2008,11 +2167,11 @@ def mutation(args) -> int:
         return finish("skipped", "no mutation sites were reached", diagnostics=diagnostics, **extra)
     data = {"killed": killed, "survived": survived, "uncovered": uncovered, "unreached": unreached, "overrun_seconds": overrun,
             "timing": {"mutator_seconds": round(spent["seconds"], 1), "mutants_measured": spent["mutants"],
-                       "prepare_seconds_outside_box": round(spent["prepare_seconds"], 1)},
+                       "prepare_seconds": round(spent["prepare_seconds"], 1), "elapsed_seconds": round(elapsed, 1)},
             **adapter_totals, **skips}
     record_cost(costs, spent, workers, exhausted)
     if exhausted:
-        return finish("partial", partial_reason(budget, len(unreached), spent, workers), data, **extra)
+        return finish("partial", stop_reason or partial_reason(budget, len(unreached), spent, workers), data, **extra)
     return finish("ran", None, data, **extra)
 
 
@@ -2815,7 +2974,9 @@ def main(argv=None) -> int:
     p.add_argument("--plan", required=True)
     p.add_argument("--rigor", choices=("critical", "normal", "trivial"))
     p.add_argument("--budget-seconds", type=int)
-    p.add_argument("--accept-cost", help="run although the last box ended partial over the per-mutant cost limit: the reason")
+    p.add_argument("--accept-cost", help="legacy argument, cannot bypass the cost gate")
+    p.add_argument("--watch-ref", help="cancel deferred work when the unit branch moves from this checkout's HEAD")
+    p.add_argument("--probe", action="store_true", help="bounded retry after a cost stop, up to 120 seconds")
     p.add_argument("--width", type=int, help="parallel units sharing the cores; default MAX_PARALLEL_UNITS")
     p.add_argument("--test-command", help="the tests run for the baseline and every mutant; {file} is the file being mutated")
     p.add_argument("--coverage-command", help="run once for all the files to mutate ({files}), before the per-file mutator calls, which then reuse its coverage")

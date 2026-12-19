@@ -78,9 +78,7 @@ for leg in "${want[@]}"; do
   case "$leg" in
     acceptance) cmd=("${Q[@]}" acceptance "${C[@]}" --rigor "$rigor") ;;
     mutation)
-      # MUTATION_TIME_BUDGET_SECONDS_NONCRITICAL (optional): a smaller box for units whose survivors are reported, not blocking.
-      mb=(); if [ "$rigor" != critical ] && [ -n "${MUTATION_TIME_BUDGET_SECONDS_NONCRITICAL:-}" ]; then mb=(--budget-seconds "$MUTATION_TIME_BUDGET_SECONDS_NONCRITICAL"); fi
-      cmd=("$here/cpu" run --width "$width" --heavy --label "mutation $unit" -- "${Q[@]}" mutation "${C[@]}" --rigor "$rigor" "${mb[@]}") ;;
+      cmd=("$here/cpu" run --width "$width" --heavy --label "mutation $unit" -- "${Q[@]}" mutation "${C[@]}" --rigor "$rigor") ;;
     dry) cmd=("${Q[@]}" dry "${C[@]}") ;;
     crap) cmd=("${Q[@]}" crap "${C[@]}") ;;
     *) echo "quality-legs: unknown leg: $leg (acceptance, mutation, dry, crap)" >&2; exit 64 ;;
