@@ -30,9 +30,10 @@ Own repair causes (root-fix), the full diff and `plan-guard.py read`, verdict an
 ruling (ship-unit Step 6). Log decisions as you make them.
 
 ## Clerical steps go to tools or a helper, not to you
-Review set-up `review-round`; quality `quality-legs`; the commit `ship-commit`; the post-commit
-check `standalone-check`; briefs `brief-fill`; recording a result, merging findings files into
-one file, running the tools and the stand-alone check: a `scout` or `builder` helper if no tool fits.
+Use `review-round`, `quality-legs`, `ship-commit` and `brief-fill`. Tell the driver about each
+commit and release the shared test stack. The driver runs `reaccept --run-id R` when free
+(`standalone-check` if unconfigured). If acceptance is owed, report the named entries to
+the driver before committing. A `scout` or `builder` helper can record results and merge findings.
 
 ## Target every check: proportion, not repetition (owner, 2026-12-15)
 You are expected to judge what each check can still tell you. Before any step that takes more than

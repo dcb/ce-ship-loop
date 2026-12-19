@@ -116,15 +116,77 @@ if grep -q broken pkg/foo.go; then echo 'candidate failed here'; exit 7; fi
         self.assertEqual(self.ship().returncode, 0)
         self.assertFalse(self.marker.exists())
 
-    def test_driver_fix_uses_recorded_paths_without_a_candidate(self):
+    def fix(self, *args):
         paths = self.tmp / "paths"
         paths.write_text("pkg/foo.go\n")
         word, fix, _, err = self.guard("fix-commit", "--run-id", RUN, "--paths-from", str(paths),
-                                      "--reason", "fix shared paths")
+                                      "--reason", "fix shared paths", *args)
         self.assertEqual(word, "FIX_TOKEN", err)
         self.message.write_text("driver\n\n" + "\n".join(fix["trailers"]) + "\n")
-        self.assertEqual(self.manual().returncode, 0)
-        self.assertFalse(self.marker.exists())
+        return fix
+
+    def ship_fix(self):
+        return self.ship(str(SCRIPT.parent.parent / "tools/bin/ship-commit"), "--run-id", RUN,
+                         "--unit", "FIX-1", "--message-file", str(self.message))
+
+    def test_fix_hook_before_use(self):
+        self.fix()
+        attempt = self.manual()
+        self.assertNotEqual(attempt.returncode, 0, "unchecked fix committed")
+        self.assertIn("candidate", attempt.stderr)
+        self.assertIsNone(self.manifest()["fixes"][0]["committed_at"])
+        self.write("pkg/foo.go", "broken")
+        self.assertIn("candidate failed here", self.ship_fix().stderr)
+        self.assertIsNone(self.manifest()["fixes"][0]["committed_at"])
+
+    def test_fix_paths(self):
+        self.fix()
+        self.write("other", "staged")
+        self.git("add", "other")
+        self.write("other", "unstaged")
+        result = self.ship_fix()
+        self.assertEqual(result.returncode, 0, "fix ignored recorded paths: " + result.stderr)
+        self.assertEqual(self.git("diff", "--name-only", "HEAD^", "HEAD"), "pkg/foo.go\n")
+        self.assertEqual(self.git("show", ":other"), "staged")
+        self.assertEqual((self.repo / "other").read_text(), "unstaged")
+        self.assertEqual(len(self.marker.read_text().splitlines()), 1)
+        self.assertTrue(self.manifest()["fixes"][0]["committed_at"])
+
+    def test_fix_missing_recorded_change(self):
+        paths = self.tmp / "paths"
+        paths.write_text("pkg/foo.go\npkg/existing_test.go\n")
+        fix = self.guard("fix-commit", "--run-id", RUN, "--paths-from", str(paths), "--reason", "both")[1]
+        self.message.write_text("driver\n\n" + "\n".join(fix["trailers"]) + "\n")
+        result = self.ship_fix()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.marker.exists(), "inexact fix reached candidate")
+        self.assertIsNone(self.manifest()["fixes"][0]["committed_at"])
+
+    def test_fix_stale_pass(self):
+        self.fix()
+        hook = self.repo / ".git/hooks/pre-commit"
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+        self.assertNotEqual(self.ship_fix().returncode, 0)
+        hook.unlink()
+        self.assertIn("candidate_pass", self.manifest()["fixes"][0])
+        self.write("pkg/foo.go", "changed")
+        self.assertIn("candidate", self.manual().stderr)
+        self.write("pkg/foo.go", "candidate\n")
+        self.conf(self.base_conf + "SETTING=new\n")
+        self.assertIn("candidate", self.manual().stderr)
+        self.conf(self.base_conf)
+        other = self.git("commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "other").strip()
+        self.git("update-ref", "HEAD", other)
+        self.assertIn("candidate", self.manual().stderr)
+
+    def test_fix_emergency(self):
+        self.fix("--no-candidate", "stack unavailable")
+        self.assertEqual(self.ship_fix().returncode, 0)
+        self.assertFalse(self.marker.exists(), "waived fix ran candidate")
+        self.assertEqual(self.log_entries()[-1]["because"], "stack unavailable")
+        audit = self.guard("audit", "--run-id", RUN)[1]
+        self.assertEqual(audit["driver_fixes"][0]["no_candidate"], "stack unavailable")
 
 
 class WithoutCheck(Harness):

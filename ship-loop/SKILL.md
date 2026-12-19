@@ -76,7 +76,7 @@ clerical goes to a tool or, where no tool fits, to a `scout`- or `builder`-tier 
 | the plan check and its cuts; the lock, order and area checks | recording a result (`plan-guard.py result`), merging a round's findings files into one |
 | design notes of critical units; the cause of every blocking finding (root-fix) | filling a brief from its template (`review-round`, `brief-fill`) |
 | reading the unit's final diff, `read` and the verdict | the review set-up (`review-round`), the quality legs (`quality-legs`) |
-| rulings under ambiguity; what goes to the user | the commit (`ship-commit`), the post-commit stand-alone check (`standalone-check`) |
+| rulings under ambiguity; what goes to the user | the commit (`ship-commit`), the post-commit check (`reaccept` or `standalone-check`) |
 | the accounting and the review checklist | running measured rounds (`mine`), compound's legwork |
 
 Resolve every skill named here against the host's available-skills list and invoke that
@@ -305,17 +305,17 @@ What stays yours:
   per unit, how many blocking findings fell in a class that already had a guard or a
   checklist line. That share must fall from unit to unit; if it does not, the guards are
   wrong, and fixing them comes before the next unit.
-- **After each commit** the committed branch must stand alone: in a clean worktree of
-  `HEAD`, build from scratch (a fresh database from the committed migrations, if any) and
-  run the acceptance command for the units committed so far. A failure is a defect of the
-  commit that caused it; fix it before the next unit. One call does it from
-  `.plan-guard.conf`: `tools/bin/standalone-check --units "<units committed so far>"`
-  (`STANDALONE_SETUP`, `STANDALONE_CHECK`, `STANDALONE_COMMANDS`, `STANDALONE_RESTORE`; the
-  restore always runs).
+- **After every commit**, fixes included, the driver runs `tools/bin/reaccept --run-id R`
+  when the shared test stack is free. Run it once at the start to establish the baseline.
+  It builds a clean copy and runs missing, failed and affected entries. Clear them before
+  the next unit commit. The slow entries named in `REACCEPT_AREA_ENTRIES` wait for the area's end. Record a driver fix with `fix-commit`, then use `ship-commit --unit FIX-<n>`
+  with the run and message file. The same candidate check applies.
+  Without the two `REACCEPT_*` keys, keep using
+  `tools/bin/standalone-check --units "<units committed so far>"` after each commit.
 - **The unit cycle's tools** are one call each (`ship-unit` says where each is used):
   `review-round` (the diff, the interdiff and one keyed brief per lens), `quality-legs` (the
   quality legs and `quality.json`; it does not record), `ship-commit` (commit by path, with
-  the trailers, refusing a path the unit does not cover) and `standalone-check`. Do
+  the trailers, refusing a path the unit does not cover) and the configured post-commit check. Do
   these steps by hand only when a tool refuses and says why.
 - **CI changes get a CI lens.** When a unit changes CI configuration (workflows, pipeline
   or check scripts), its review also runs the `ci` lens (`review-round --lens ci`): every
@@ -338,7 +338,9 @@ What stays yours:
 When the last unit of an area is committed:
 
 1. **Test the area yourself.** In a clean worktree of `HEAD`, run the acceptance command
-   for every unit of the area, and drive the area's paths end to end as a person would
+   for every unit of the area. With `reaccept --run-id R --area`, the checkpoint requires the full
+   list and unaffected passes still count. Omit `--units` below so they run only once.
+   Drive the area's paths end to end as a person would
    use them (the screens through a browser tool, the commands, the calls), on realistic
    data, in every form factor the project targets. Keep the evidence: screenshots, the
    numbers, the outputs.

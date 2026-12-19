@@ -218,8 +218,8 @@ LOCK_POLL_SECONDS = 0.05
 # Commands that name no run. hook-check names none either, but it does write
 # (the heartbeat and reaping), so cmd_hook_check takes the locks it needs
 # itself once it knows which run it resolved.
-# candidate-check locks only to read and publish, never across project commands.
-UNLOCKED_COMMANDS = ("check-citations", "check-workflow", "hook-check", "candidate-check")
+# candidate-check and reaccept release the lock while testing a detached tree.
+UNLOCKED_COMMANDS = ("check-citations", "check-workflow", "hook-check", "candidate-check", "reaccept")
 
 # One unit's life. The edges are the unit stage machine in the plan's
 # High-Level Technical Design, and nothing else is a legal move.
@@ -2885,6 +2885,7 @@ def cmd_checkpoint(args):
             % (args.area, ", ".join(open_units)),
             {"area": args.area, "uncommitted": open_units},
         )
+    require_reaccept(man, Path(man.get("head_worktree") or man["repo"]), area=True)
     owed = deferred_owed(man, areas[args.area])
     holds = (read_repo_config(Path(man["repo"])).get(DEFERRED_HOLDS_KEY) or "on").strip().lower()
     if holds not in ("on", "off"):
@@ -4711,7 +4712,10 @@ def cmd_claims(args):
         if not args.unit or claim["unit"] == args.unit
     ]
     detail = {"run_id": args.run_id, "unit": args.unit, "claims": rows}
-    if args.unit:
+    fix = find_fix(man, args.unit)
+    if fix:
+        detail["covered"] = fix["paths"]
+    elif args.unit:
         # What a commit of this unit may take: the same set the commit-msg hook checks.
         state = (man.get("unit_state") or {}).get(args.unit) or {}
         detail["declared"] = unit_declared(man, args.unit)
@@ -5550,57 +5554,219 @@ def candidate_key(repo, spec):
             "command_sha256": sha256_text(spec["command"]), "config_sha256": spec["config_sha256"]}
 
 
-def run_candidate(repo, commit, key, spec):
-    # Never let the temporary index, or the original checkout, follow git into the copy.
+def clean_git_env(repo):
     env = os.environ.copy()
     for name in git(repo, "rev-parse", "--local-env-vars").splitlines():
         env.pop(name, None)
-    env.update(CANDIDATE_BASE=key["parent"], CANDIDATE_TREE=key["tree"],
-               CANDIDATE_COMMIT=commit, CANDIDATE_SOURCE=str(repo))
+    return env
 
+
+@contextlib.contextmanager
+def detached_tree(repo, commit, env, prefix):
     def interrupted(signum, frame):
-        raise Operational("REFUSED", "candidate check interrupted (signal %d)" % signum)
+        raise Operational("REFUSED", "%s interrupted (signal %d)" % (prefix, signum))
 
-    with tempfile.TemporaryDirectory(prefix="ship-candidate-", dir=env.get("TMPDIR")) as tmp:
+    with tempfile.TemporaryDirectory(prefix="ship-" + prefix + "-", dir=env.get("TMPDIR")) as tmp:
         wt = Path(tmp).resolve() / "tree"
         previous = {s: signal.signal(s, interrupted) for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
         try:
             subprocess.run(["git", "worktree", "add", "-q", "--detach", str(wt), commit],
                            cwd=repo, env=env, check=True)
-            for step in ("setup", "command"):
-                if not spec[step]:
-                    continue
-                proc = subprocess.Popen(["sh", "-c", spec[step]], cwd=wt, env=env,
-                                        stdout=sys.stderr, start_new_session=True)
-                try:
-                    rc = proc.wait()
-                except Operational:
-                    with contextlib.suppress(ProcessLookupError):
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    proc.wait()
-                    raise
-                if rc:
-                    raise Operational("REFUSED", "candidate %s failed (exit %d)" % (step, rc))
+            yield wt
         finally:
             for s, handler in previous.items():
                 signal.signal(s, handler)
-            subprocess.run(["git", "worktree", "remove", "--force", str(wt)],
-                           cwd=repo, env=env, check=True)
+            if (wt / ".git").exists():
+                subprocess.run(["git", "worktree", "remove", "--force", str(wt)],
+                               cwd=repo, env=env, check=True)
+
+
+def check_step(command, cwd, env, output=sys.stderr):
+    proc = subprocess.Popen(["sh", "-c", command], cwd=cwd, env=env, stdout=output,
+                            stderr=subprocess.STDOUT, start_new_session=True)
+    try:
+        return proc.wait()
+    except Operational:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+        raise
+
+
+def run_candidate(repo, commit, key, spec):
+    env = clean_git_env(repo)
+    env.update(CANDIDATE_BASE=key["parent"], CANDIDATE_TREE=key["tree"],
+               CANDIDATE_COMMIT=commit, CANDIDATE_SOURCE=str(repo))
+    with detached_tree(repo, commit, env, "candidate") as wt:
+        for step in ("setup", "command"):
+            if spec[step]:
+                rc = check_step(spec[step], wt, env)
+                if rc:
+                    raise Operational("REFUSED", "candidate %s failed (exit %d)" % (step, rc))
+
+
+def reaccept_config(repo):
+    conf = read_repo_config(repo)
+    # A local edit must not erase the debt of the commit being checked.
+    if not (conf.get("REACCEPT_LIST_COMMAND") or conf.get("REACCEPT_COMMAND")):
+        committed = git(repo, "show", "HEAD:" + CONFIG_REL, check=False)
+        if "REACCEPT_" in committed:
+            conf = parse_repo_config(repo / CONFIG_REL, committed)
+    listing = conf.get("REACCEPT_LIST_COMMAND", "").strip()
+    command = conf.get("REACCEPT_COMMAND", "").strip()
+    if bool(listing) != bool(command):
+        raise Operational("REFUSED", "set both REACCEPT_LIST_COMMAND and REACCEPT_COMMAND")
+    return listing, command, conf.get("REACCEPT_AREA_ENTRIES", "").split()
+
+
+def reaccept_status(man, repo, listing, revision, area_entries=()):
+    rev = git(repo, "rev-parse", "--verify", "--end-of-options", revision + "^{commit}").strip()
+    env = clean_git_env(repo)
+
+    def entries(base):
+        proc = subprocess.run(["sh", "-c", listing], cwd=repo, text=True, stdout=subprocess.PIPE,
+                              env=dict(env, REACCEPT_BASE=base, REACCEPT_REV=rev))
+        if proc.returncode:
+            raise Operational("REFUSED", "REACCEPT_LIST_COMMAND failed (exit %d)" % proc.returncode)
+        return list(dict.fromkeys(e for e in proc.stdout.splitlines() if e.strip()))
+
+    full = entries("")
+    if not full:
+        raise Operational("REFUSED", "REACCEPT_LIST_COMMAND returned an empty full list")
+    unknown = sorted(set(area_entries) - set(full))
+    if unknown:
+        raise Operational("REFUSED", "REACCEPT_AREA_ENTRIES names unknown entries: " + ", ".join(unknown))
+    # Check each distinct base once, newest results first. Never borrow a
+    # sibling branch's pass, or look past a failure for an older green run.
+    affected = {rev: set()}
+    last = dict.fromkeys(full)
+    settled = set()
+    owed = set(full)
+    for result in reversed(man.get("reaccept", [])):
+        entry, base = result["entry"], result["rev"]
+        if entry not in owed or entry in settled:
+            continue
+        if base not in affected:
+            rc = subprocess.run(["git", "merge-base", "--is-ancestor", base, rev],
+                                cwd=repo, env=env).returncode
+            if rc not in (0, 1):
+                raise Operational("REFUSED", "could not check ancestry of " + base)
+            affected[base] = None if rc else set(entries(base))
+        if affected[base] is None:
+            continue
+        if last[entry] is None:
+            last[entry] = result
+        if result.get("exit", 0):
+            settled.add(entry)
+        elif entry not in affected[base]:
+            owed.remove(entry)
+    # An area entry may wait for the checkpoint, but never after a known failure.
+    waits = {e for e in area_entries if not (last[e] or {}).get("exit", 0)}
+    return {"rev": rev, "entries": full, "owed": [e for e in full if e in owed],
+            "owed_at_commit": [e for e in full if e in owed and e not in waits], "last": last}
+
+
+def require_reaccept(man, repo, area=False):
+    listing, _, area_entries = reaccept_config(repo)
+    if not listing:
+        return
+    status = reaccept_status(man, repo, listing, "HEAD", area_entries)
+    owed = status["owed" if area else "owed_at_commit"]
+    if owed:
+        raise Operational("BLOCKED", "acceptance owed: %s. Run reaccept --run-id %s --rev %s%s"
+                          % (", ".join(owed), man["run_id"], status["rev"], " --area" if area else ""), status)
+
+
+def record_reaccept(man, rev, entry, **detail):
+    result = dict(detail, rev=rev, entry=entry, at=now_ts())
+    man.setdefault("reaccept", []).append(result)
+    save_manifest(man)
+    if "reason" in result:
+        append_log(man["run_id"], "decision", "waived acceptance of %s at %s" % (entry, rev),
+                   because=result["reason"])
+    return result
+
+
+def cmd_reaccept(args):
+    with run_lock(args.run_id):
+        man = load_manifest(args.run_id)
+        repo = Path(man.get("head_worktree") or man["repo"])
+        # A registered unit may be on a different HEAD from the driver.
+        current = _git_discovered(Path.cwd(), "rev-parse", "--show-toplevel").strip()
+        if current and Path(current) in run_pointer_repos(man):
+            repo = Path(current)
+        listing, command, area_entries = reaccept_config(repo)
+        if not listing:
+            raise Operational("REFUSED", "reaccept is not configured")
+        if (args.record or args.waive is not None) and not args.rev:
+            raise Operational("REFUSED", "specify --rev for the recorded result")
+        status = reaccept_status(man, repo, listing, args.rev or "HEAD", area_entries)
+        rev = status["rev"]
+        selected = [args.waive] if args.waive is not None else args.entry
+        for entry in selected:
+            if entry not in status["entries"]:
+                raise Operational("REFUSED", "unknown acceptance entry: " + entry)
+        if args.status:
+            return "REACCEPT_STATUS", status
+        if args.waive is not None:
+            if not (args.reason or "").strip():
+                raise Operational("REFUSED", "--waive needs --reason")
+            return "WAIVED", record_reaccept(man, rev, args.waive, reason=args.reason)
+        if args.record:
+            if len(selected) != 1 or args.exit is None or not args.log:
+                raise Operational("REFUSED", "--record needs one --entry, --exit and --log")
+            return "RECORDED", record_reaccept(man, rev, selected[0], exit=args.exit, log=args.log)
+    # No run lock during setup or testing. Save each result against the
+    # pinned revision, reloading the manifest under lock between entries.
+    pending = status["entries" if args.all else "owed" if args.area or selected else "owed_at_commit"]
+    todo = [e for e in pending if not selected or e in selected]
+    if not todo:
+        return 0
+    env = clean_git_env(repo)
+    failed = False
+    try:
+        logs = Path(tempfile.mkdtemp(prefix="reaccept-", dir=run_dir(args.run_id))).resolve()
+        with detached_tree(repo, rev, env, "reaccept") as wt:
+            try:
+                if check_step(env.get("STANDALONE_SETUP", ""), wt, env):
+                    raise Operational("REFUSED", "reaccept setup failed")
+                for i, entry in enumerate(todo):
+                    path = logs / ("%03d.log" % i)
+                    with path.open("w") as log:
+                        rc = check_step(command.replace("{entry}", shlex.quote(entry)), wt, env, log)
+                    with run_lock(args.run_id):
+                        record_reaccept(load_manifest(args.run_id), rev, entry, exit=rc, log=str(path))
+                    print("%s %s %s" % ("FAIL" if rc else "ok", entry, path), flush=True)
+                    failed |= rc != 0
+            finally:
+                if check_step(env.get("STANDALONE_RESTORE", ""), repo, env):
+                    sys.stderr.write("reaccept restore failed\n")
+                    failed = True
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise Operational("REFUSED", "reaccept failed (%s)" % exc)
+    return int(failed)
+
+
+def candidate_record(man, unit):
+    return find_fix(man, unit) or unit_state(man, unit)
 
 
 def cmd_candidate_check(args):
     repo = repo_toplevel(Path.cwd())
     with run_lock(args.run_id):
         man = load_manifest(args.run_id)
-        if repo != unit_repo(man, args.unit).resolve():
-            raise Operational("REFUSED", "run ship-commit from the unit checkout")
+        expected = unit_repo(man, args.unit)
+        if find_fix(man, args.unit):
+            expected = Path(man.get("head_worktree") or man["repo"])
+        if repo != expected.resolve():
+            raise Operational("REFUSED", "run ship-commit from %s" % expected)
         spec = candidate_spec(repo)
         if not spec:
             raise Operational("REFUSED", "candidate command missing, retry ship-commit")
         key = candidate_key(repo, spec)
         if git(repo, "show", "-s", "--format=%T %P", args.commit).split() != [key["tree"], key["parent"]]:
             raise Operational("REFUSED", "candidate tree or parent changed, retry ship-commit")
-        if unit_state(man, args.unit).get("candidate_pass") == key:
+        if candidate_record(man, args.unit).get("candidate_pass") == key:
             return "CANDIDATE_REUSED", key
     try:
         run_candidate(repo, args.commit, key, spec)
@@ -5610,13 +5776,20 @@ def cmd_candidate_check(args):
         man = load_manifest(args.run_id)
         if candidate_spec(repo) != spec or candidate_key(repo, spec) != key:
             raise Operational("REFUSED", "candidate changed while checking, retry ship-commit")
-        unit_state(man, args.unit)["candidate_pass"] = key
+        candidate_record(man, args.unit)["candidate_pass"] = key
         save_manifest(man)
     return "CANDIDATE_PASSED", key
 
 
 def cmd_commit_token(args):
     man = load_manifest(args.run_id)
+    fix = find_fix(man, args.unit)
+    if fix:
+        if fix["committed_at"]:
+            raise Operational("REFUSED", "%s was already committed" % args.unit)
+        repo = Path(man.get("head_worktree") or man["repo"])
+        return "TOKEN", {"unit": args.unit, "source": "fix", "commit_token": fix["token"],
+                         "candidate_required": not fix.get("no_candidate") and bool(candidate_spec(repo))}
     state = man.get("unit_state", {}).get(args.unit, {})
     token = state.get("commit_token")
     if not token:
@@ -5628,8 +5801,11 @@ def cmd_commit_token(args):
             "\"<why>\"" % (args.unit, args.run_id, args.unit, args.run_id, args.unit),
         )
     detail = {"unit": args.unit, "commit_token": token, "source": state.get("token_source")}
-    if detail["source"] != "override" and candidate_spec(unit_repo(man, args.unit)):
-        detail["candidate_required"] = True
+    if detail["source"] != "override":
+        repo = unit_repo(man, args.unit)
+        require_reaccept(man, repo)
+        if candidate_spec(repo):
+            detail["candidate_required"] = True
     return "TOKEN", detail
 
 
@@ -5842,6 +6018,10 @@ def cmd_fix_commit(args):
         "units_touched": units_touched_by(man, paths),
         "committed_at": None,
     }
+    if args.no_candidate is not None:
+        if not args.no_candidate.strip():
+            raise Operational("REFUSED", "--no-candidate needs a reason")
+        record["no_candidate"] = args.no_candidate.strip()
     record["token"] = mint_token(
         args.run_id, fix_id, man["plan_digest"], None, sha256_text(canonical(record))
     )
@@ -5854,6 +6034,9 @@ def cmd_fix_commit(args):
         % (fix_id, ", ".join(paths), ", ".join(record["units_touched"]) or "none"),
         because=reason,
     )
+    if record.get("no_candidate"):
+        append_log(args.run_id, "decision", "%s skipped the candidate check" % fix_id,
+                   because=record["no_candidate"])
     trailers = ["Plan-Unit: %s" % fix_id, "Ship-Token: %s" % record["token"]]
     return "FIX_TOKEN", {
         "fix": fix_id,
@@ -5862,7 +6045,7 @@ def cmd_fix_commit(args):
         "paths": paths,
         "units_touched": record["units_touched"],
         "proof_sha256": proof_digest,
-    }, "Commit exactly these paths, with the trailers:\n    " + "\n    ".join(trailers)
+    }, "ship-commit --run-id %s --unit %s --message-file <file>" % (args.run_id, fix_id)
 
 
 def cmd_allow_dependency(args):
@@ -5983,6 +6166,7 @@ def driver_fix_findings(man, repo: Path, per_fix) -> list:
                 "paths": fix.get("paths"),
                 "units_touched": fix.get("units_touched"),
                 "proof_sha256": fix.get("proof_sha256"),
+                "no_candidate": fix.get("no_candidate"),
                 "commits": [rec["sha"][:12] for rec in recs],
                 "files_not_recorded": sorted(committed_files - set(fix.get("paths") or [])),
             }
@@ -6016,6 +6200,9 @@ def cmd_audit(args):
             # than a commit with no trailer at all.
             unattributed.append({"sha": rec["sha"][:12], "subject": rec["subject"]})
     driver_fixes = driver_fix_findings(man, repo, per_fix)
+    waivers = [row for row in man.get("reaccept", []) if "reason" in row]
+    if waivers:
+        findings["reaccept_waivers"] = waivers
 
     committed = [u for u in planned if u in per_unit]
     extra_units = sorted(u for u in per_unit if u not in man.get("units", {}))
@@ -6200,6 +6387,7 @@ def cmd_audit(args):
         or overridden
         or dependency_overridden
         or driver_fixes
+        or waivers
         or missing_baseline
         or others_claimed
         or findings["plan_check_skipped"]
@@ -8177,19 +8365,26 @@ def cmd_hook_check(args):
         return 1
     state = man["unit_state"][unit]
     if state.get("token_source") != "override":
-        spec = candidate_spec(repo)
-        # A manual commit can leave an edited or deleted config out of its index.
-        # That must not switch off the check the proposed tree still requires.
-        if not spec:
-            indexed = git(repo, "show", ":" + CONFIG_REL, check=False)
-            if parse_repo_config(repo / CONFIG_REL, indexed).get("CANDIDATE_CHECK_COMMAND", "").strip():
-                sys.stderr.write("plan-guard: restore the indexed candidate command and run ship-commit\n")
-                return 1
-        if spec and state.get("candidate_pass") != candidate_key(repo, spec):
-            sys.stderr.write("plan-guard: no matching candidate pass for %s. Run ship-commit "
-                             "--run-id %s --unit %s --message-file <file>\n" % (unit, run_id, unit))
+        require_reaccept(man, repo)
+        if candidate_refused(repo, state, run_id, unit):
             return 1
     return check_staged_blobs(man, run_id, unit, repo)
+
+
+def candidate_refused(repo, state, run_id, unit):
+    spec = candidate_spec(repo)
+    # A manual commit can leave an edited or deleted config out of its index.
+    # That must not switch off the check the proposed tree still requires.
+    if not spec:
+        indexed = git(repo, "show", ":" + CONFIG_REL, check=False)
+        if parse_repo_config(repo / CONFIG_REL, indexed).get("CANDIDATE_CHECK_COMMAND", "").strip():
+            sys.stderr.write("plan-guard: restore the indexed candidate command and run ship-commit\n")
+            return True
+    if spec and state.get("candidate_pass") != candidate_key(repo, spec):
+        sys.stderr.write("plan-guard: no matching candidate pass for %s. Run ship-commit "
+                         "--run-id %s --unit %s --message-file <file>\n" % (unit, run_id, unit))
+        return True
+    return False
 
 
 def check_fix_commit(run_id: str, fix_id: str, tokens, mapped, repo: Path) -> int:
@@ -8246,6 +8441,8 @@ def check_fix_commit(run_id: str, fix_id: str, tokens, mapped, repo: Path) -> in
                         " recorded but not staged: %s;" % ", ".join(missing) if missing else "",
                     )
                 )
+                return 1
+            if not fix.get("no_candidate") and candidate_refused(repo, fix, run_id, fix_id):
                 return 1
             fix["committed_at"] = now_ts()
             save_manifest(man)
@@ -8667,6 +8864,22 @@ def build_parser():
     )
     p.set_defaults(func=cmd_status)
 
+    p = sub.add_parser("reaccept", help="list or record acceptance owed at a revision")
+    p.add_argument("--run-id", required=True)
+    mode = p.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--status", action="store_true")
+    mode.add_argument("--record", action="store_true")
+    mode.add_argument("--waive", metavar="ENTRY")
+    mode.add_argument("--run", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--rev")
+    p.add_argument("--entry", action="append", default=[])
+    p.add_argument("--all", action="store_true")
+    p.add_argument("--area", action="store_true", help="also run the owed REACCEPT_AREA_ENTRIES")
+    p.add_argument("--exit", type=int)
+    p.add_argument("--log")
+    p.add_argument("--reason")
+    p.set_defaults(func=cmd_reaccept)
+
     fix_help = (
         "record a driver fix that spans units (reason, exact paths, optional proof digest), "
         "log it as a decision, and print FIX_TOKEN with the trailers "
@@ -8682,6 +8895,7 @@ def build_parser():
         help="file listing the repo-relative paths the fix commits, one per line",
     )
     p.add_argument("--proof", help="file whose sha256 is recorded (e.g. a fresh-build check's output)")
+    p.add_argument("--no-candidate", metavar="WHY", help="skip the candidate check for this emergency fix")
     p.set_defaults(func=cmd_fix_commit)
 
     p = sub.add_parser("install-hook", help="install the commit-msg gate")

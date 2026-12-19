@@ -4,8 +4,9 @@
 # Usage:
 #   ship-commit --run-id R --unit U --message-file F [--coauthor "Name <email>"]
 # Takes the unit's commit token (plan-guard.py commit-token) and the changed
-# paths (git status --porcelain --untracked-files=all). It refuses, lists the
-# paths and exits 1, when any changed path is not covered by the unit: its
+# paths (git status --porcelain --untracked-files=all). For FIX-<n>, take
+# only the recorded paths, leaving unrelated work alone. For units, list the
+# paths and exit 1 when any changed path is not covered by the unit: its
 # declared files and directories, its claims and its auto-allowed files
 # (plan-guard.py claims). Otherwise it commits exactly those paths through a
 # temporary index (read-tree HEAD, add by path, commit), so the real index is
@@ -46,34 +47,38 @@ cov_out=$(plan_guard claims --run-id "$run" --unit "$unit" 2>&1) \
   || { printf '%s\n' "$cov_out" >&2; exit 1; }
 mapfile -t covered < <(printf '%s\n' "$cov_out" | sed -n 2p | jq -r '.covered[]?')
 
-# Changed paths, NUL-separated. A rename lists the new path, then the old one.
-paths=()
-while IFS= read -r -d '' rec; do
-  code="${rec:0:2}"; p="${rec:3}"
-  paths+=("$p")
-  case "$code" in R*|C*) IFS= read -r -d '' old; [ "${code:0:1}" = R ] && paths+=("$old") ;; esac
-done < <(git status --porcelain=v1 -z --untracked-files=all)
-[ "${#paths[@]}" -gt 0 ] || { echo "ship-commit: nothing to commit" >&2; exit 1; }
+if [[ "$unit" =~ ^FIX-[0-9]+$ ]]; then
+  paths=("${covered[@]}")
+else
+  # Changed paths, NUL-separated. A rename lists the new path, then the old one.
+  paths=()
+  while IFS= read -r -d '' rec; do
+    code="${rec:0:2}"; p="${rec:3}"
+    paths+=("$p")
+    case "$code" in R*|C*) IFS= read -r -d '' old; [ "${code:0:1}" = R ] && paths+=("$old") ;; esac
+  done < <(git status --porcelain=v1 -z --untracked-files=all)
+  [ "${#paths[@]}" -gt 0 ] || { echo "ship-commit: nothing to commit" >&2; exit 1; }
 
-covers() { # path: exact, a declared directory, or a glob entry
-  local p="$1" c
-  for c in "${covered[@]}"; do
-    c="${c%/}"
-    [ "$p" = "$c" ] && return 0
-    case "$p" in "$c"/*) return 0 ;; esac
-    # shellcheck disable=SC2053
-    case "$c" in *[*?[]*) [[ "$p" == $c ]] && return 0 ;; esac
-  done
-  return 1
-}
-outside=()
-for p in "${paths[@]}"; do covers "$p" || outside+=("$p"); done
-if [ "${#outside[@]}" -gt 0 ]; then
-  printf 'ship-commit: %d changed path(s) are not covered by %s (declared, claimed or auto-allowed):\n' "${#outside[@]}" "$unit" >&2
-  printf '  %s\n' "${outside[@]:0:20}" >&2
-  [ "${#outside[@]}" -gt 20 ] && printf '  ... and %d more\n' $((${#outside[@]} - 20)) >&2
-  printf 'Claim one the unit really changed: plan-guard.py claim --run-id %s --unit %s --file <path>; leave the rest out of the tree (stash or move it) and run again.\n' "$run" "$unit" >&2
-  exit 1
+  covers() { # path: exact, a declared directory, or a glob entry
+    local p="$1" c
+    for c in "${covered[@]}"; do
+      c="${c%/}"
+      [ "$p" = "$c" ] && return 0
+      case "$p" in "$c"/*) return 0 ;; esac
+      # shellcheck disable=SC2053
+      case "$c" in *[*?[]*) [[ "$p" == $c ]] && return 0 ;; esac
+    done
+    return 1
+  }
+  outside=()
+  for p in "${paths[@]}"; do covers "$p" || outside+=("$p"); done
+  if [ "${#outside[@]}" -gt 0 ]; then
+    printf 'ship-commit: %d changed path(s) are not covered by %s (declared, claimed or auto-allowed):\n' "${#outside[@]}" "$unit" >&2
+    printf '  %s\n' "${outside[@]:0:20}" >&2
+    [ "${#outside[@]}" -gt 20 ] && printf '  ... and %d more\n' $((${#outside[@]} - 20)) >&2
+    printf 'Claim one the unit really changed: plan-guard.py claim --run-id %s --unit %s --file <path>; leave the rest out of the tree (stash or move it) and run again.\n' "$run" "$unit" >&2
+    exit 1
+  fi
 fi
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/ship-commit.XXXXXX") || exit 1
@@ -91,7 +96,11 @@ export GIT_INDEX_FILE="$idx"
 base=$(git rev-parse HEAD) || exit 1
 git read-tree "$base" || { echo "ship-commit: read-tree failed" >&2; exit 1; }
 # --all with a pathspec file takes only these paths (additions, edits and deletions).
-git add --all --pathspec-from-file="$tmp/paths" --pathspec-file-nul || { echo "ship-commit: add failed" >&2; exit 1; }
+git --literal-pathspecs add --all --pathspec-from-file="$tmp/paths" --pathspec-file-nul || { echo "ship-commit: add failed" >&2; exit 1; }
+if [[ "$unit" =~ ^FIX-[0-9]+$ ]] && ! cmp -s <(sort -z "$tmp/paths") <(git diff --cached --name-only --no-renames -z HEAD | sort -z); then
+  echo "ship-commit: $unit must change exactly its recorded files" >&2
+  exit 1
+fi
 if git diff --cached --quiet HEAD; then echo "ship-commit: the paths hold no change against HEAD" >&2; exit 1; fi
 n=$(git diff --cached --name-only HEAD | wc -l | tr -d ' ')
 if printf '%s\n' "$tok_out" | sed -n 2p | jq -e '.candidate_required' >/dev/null; then
@@ -109,5 +118,5 @@ git commit -q -F "$tmp/msg" || { echo "ship-commit: git commit refused (see abov
 sha=$(git rev-parse --short=12 HEAD)
 unset GIT_INDEX_FILE
 # The real index now matches HEAD for the committed paths; the working tree is untouched.
-git reset -q HEAD --pathspec-from-file="$tmp/paths" --pathspec-file-nul 2>/dev/null
+git --literal-pathspecs reset -q HEAD --pathspec-from-file="$tmp/paths" --pathspec-file-nul 2>/dev/null
 printf '%s %s files\n' "$sha" "$n"

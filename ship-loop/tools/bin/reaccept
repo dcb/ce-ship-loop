@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# reaccept --run-id R [--rev HEAD] [--area] [--all] [--entry E]...
+# Run owed acceptance entries in a clean tree. Entries in REACCEPT_AREA_ENTRIES
+# wait for --area, unless their last run failed. --all includes current passes.
+# --entry restricts the selection. Each line names the result, entry and log.
+here=$(dirname "$(readlink -f "$0")")
+. "$here/_conf.sh"
+[ "$#" -gt 0 ] && [ "$1" != -h ] && [ "$1" != --help ] || usage_exit "$0"
+exec python3 "$(tools_home)/scripts/plan-guard.py" reaccept --run "$@"
