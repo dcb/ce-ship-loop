@@ -177,10 +177,9 @@ reviewer's return is unusable, spawn a new reviewer.
 
 ## Step 1: check the plan against the request
 
-Before locking, write `<root>/plans/<plan-slug>-check.md` with exactly these sections, each
-a few lines a busy person reads in two minutes. Have a fresh `reviewer` agent check it
-against the plan and the request: you wrote or accepted the plan, so you are the worst
-judge of its size.
+Use [ship-plan](../ship-plan/SKILL.md) before locking. Reuse its check and reviews.
+For multi-unit plans pass `--reviews <plan-slug>-reviews.json` to lock and changed
+relock. The check at `<root>/plans/<plan-slug>-check.md` has four short sections.
 
 - `## Request`: the user's own words of what they asked for, quoted, including the limits
   they set ("lightweight", "mostly what the old one did", "no new language").
@@ -193,11 +192,7 @@ judge of its size.
   lines; a larger one is split in the plan. An area whose units are built side by side
   starts with a `**Kind:** contract` unit the others depend on: the API definitions,
   tables, error codes and signatures they share, and no behaviour.
-- `## Design risks`: where the design itself will produce defects. Read the plan's data
-  access as a reviewer would: per-item logic called from lists or jobs, work lists that
-  read all history, rules enforced per row inside the database, two rules that contradict
-  (for example "one transaction per item" against "never a query in a loop"), anything
-  hard to undo. Say which way each conflict should be settled.
+- `## Design risks` records the review findings and their resolution.
 - `## Cuts proposed`: what you would remove or defer so the plan matches the request, and
   what the user loses with each cut; `none` when it matches.
 
@@ -207,7 +202,7 @@ Then decide:
   lock it with the check (Step 2) and build. No question to the user.
 - **It does not match**: that is a hard blocker. Change what you can settle from the
   user's own words and the project's rules (a design risk with an obvious right answer:
-  fix it in the plan through `ce-plan`, check again). What only the user can settle (cut
+  fix it in the plan before the closure pass). What only the user can settle (cut
   a part they asked for, or build something far larger than they asked) goes to them as
   the blocker, with the check file and one question. A plan is not right because it is
   written down, and a yes to many small recommendations is not a yes to their total.

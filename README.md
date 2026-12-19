@@ -57,8 +57,13 @@ See [T3 delegation](ship-loop/references/t3-delegation.md).
 
 ## The skills
 
+Use `$ship-plan <plan>` in Codex or `/ship-plan <plan>` in Claude Code or Antigravity
+to prepare an existing draft without starting a build. Include paths to earlier reviews
+to reuse them. For a read-only check run `python3 ship-loop/scripts/plan-guard.py preflight --plan <plan>`.
+
 | Skill | What it does |
 |---|---|
+| `ship-plan/` | Splits a draft into buildable units, checks references and coverage, and records four focused reviews with at most one closure pass. |
 | `ship-loop/` | The driver. It locks the plan, orders the units by how many others wait on them, equips the run (CPU budget, project tools, brief template), ships every unit through `ship-unit`, measures each round, and gives a final accounting. It holds the controller and the helpers. |
 | `ship-unit/` | One unit, end to end: anti-stub implementation, clean-context review, the root-fix loop, the quality gauntlet, the conformance verdict, the certified commit. It can also run on its own for a single feature. |
 | `ship-models/` | Which model each role uses (orchestrator, builder, reviewer, alternate reviewer, scout, exceptional), as ordered lists that the escalation ladder climbs. |

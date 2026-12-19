@@ -62,7 +62,7 @@ class Lock(GatesHarness):
     plan = SIZED
 
     def test_a_new_run_gets_every_gate_and_says_so(self):
-        every = ["ci", "design", "candidate", "size", "checklist", "freeze", "lint"]
+        every = ["ci", "design", "candidate", "size", "checklist", "freeze", "lint", "planning"]
         self.assertEqual(self.manifest()["gates"], every)
         self.assertEqual(self.guard("status", "--run-id", RUN)[1]["gates"], every)
 

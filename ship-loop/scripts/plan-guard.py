@@ -204,7 +204,7 @@ EARLY_BUILD_KEY = "EARLY_BUILD"
 AREA_GATE_KEY, AREA_GATE_MODES = "AREA_GATE", ("order", "dependencies")
 # The gates a run gets when it is locked. A run locked before a gate existed keeps running
 # without it: a gate that appears under a run in flight halts it in the middle of a unit.
-RUN_GATES = ("ci", "design", "candidate", "size", "checklist", "freeze", "lint")
+RUN_GATES = ("ci", "design", "candidate", "size", "checklist", "freeze", "lint", "planning")
 # The self-tests lock runs without the gates they are not about (a comma list, or `none`); the lock
 # reply and `status` name the gates a run has, so a run locked without one is visible.
 GATES_ENV = "PLAN_GUARD_GATES"
@@ -236,7 +236,7 @@ CHECKLIST_MAX_KEY, DEFAULT_CHECKLIST_MAX = "REVIEW_CHECKLIST_MAX", 12
 CHECKLIST_ROW_RE = re.compile(r"^(?:[-*+]|\d+[.)])\s+\S")
 # Freeze: the skill a run was locked with is the skill it finishes with. A change to the skill's
 # files, during a run or since the project's last one, starts no unit until it is on trial.
-SKILL_PARTS = ("ship-loop", "ship-unit")
+SKILL_PARTS = ("ship-loop", "ship-unit", "ship-plan")
 SKILL_ROOT_ENV = "PLAN_GUARD_SKILL_ROOT"   # the self-tests point this at a stand-in skill
 # Design: reviewers read a unit's design note before any builder writes a file.
 DESIGN_REVIEW_KEY = "DESIGN_REVIEW"
@@ -1464,6 +1464,8 @@ def assert_plan_lockable(parsed, plan_text: str, recovery: str) -> None:
     frontmatter = parse_frontmatter(plan_text)
     if frontmatter is None:
         return
+    if frontmatter.get("build_authorized", "").lower() == "false":
+        raise Operational("REFUSED", "plan explicitly lacks build authorization")
     if "artifact_readiness" not in frontmatter and "execution" not in frontmatter:
         return
     required = {"artifact_readiness": "implementation-ready", "execution": "code"}
@@ -2821,6 +2823,174 @@ def read_plan_check(args):
     return data, (args.approval or "").strip() or None
 
 
+PLAN_LENSES = ("data", "failure", "security", "consistency")
+
+
+def decision_conflicts(repo, text):
+    proposed = re.findall(r"(?im)^\s*(?:[-*] )?\**(?:new|proposed) decision[: *]+(\d{4,})\b", text)
+    cited = set(proposed) | set(re.findall(r"(?i)\bdecision\s+(\d{4,})\b", text))
+    if not cited:
+        return []
+    paths = {str(p.relative_to(repo)) for p in (repo / "docs/decisions").glob("*.md")}
+    refs = git(repo, "for-each-ref", "--format=%(tree)", "refs/heads", "refs/remotes")
+    for tree in sorted(set(refs.split())):
+        paths.update(git(repo, "ls-tree", "-r", "--name-only", tree, "--", "docs/decisions").splitlines())
+    problems = []
+    for number in sorted(cited):
+        hits = sorted(p for p in paths if re.match(number + r"[-_.]", Path(p).name))
+        if len(hits) > 1 or (number in proposed and (hits or proposed.count(number) > 1)):
+            problems.append("decision %s already allocated: %s" % (number, ", ".join(hits) or "twice in plan"))
+    return problems
+
+
+def section_problems(repo, plan, text):
+    """Local Markdown section links only. Never fetch external URLs."""
+    from urllib.parse import unquote
+    anchors = {}
+    for name, anchor in re.findall(r"\]\(([^#()\s]*?\.md|)#([^()\s]+)\)", text, re.I):
+        if ":" in name:
+            continue
+        path = (plan.parent / unquote(name)).resolve() if name else plan
+        if repo not in path.parents or not path.is_file():
+            yield "missing or outside repository: %s#%s" % (name, anchor)
+            continue
+        if path not in anchors:
+            ids = set()
+            source = text if path == plan else path.read_text(encoding="utf-8")
+            for heading in re.findall(r"(?m)^#{1,6}[ \t]+(.+)$", source):
+                slug = re.sub(r"[^\w -]", "", heading.strip().lower()).replace(" ", "-")
+                key, n = slug, 0
+                while key in ids:
+                    n += 1
+                    key = "%s-%d" % (slug, n)
+                ids.add(key)
+            anchors[path] = ids
+        if unquote(anchor) not in anchors[path]:
+            yield "missing section: %s#%s" % (name, anchor)
+
+
+def planning_report(repo, plan, text, parsed):
+    problems = decision_conflicts(repo, text) + list(section_problems(repo, plan, text))
+    units = parsed["units"]
+    if parsed["duplicates"]:
+        problems.append("duplicate units: " + ", ".join(parsed["duplicates"]))
+    declared = re.findall(r"(?m)^[ \t]*(?:[-*] |#{1,6} )?\**(R\d+)\b", text.split("## Implementation Units")[0])
+    coverage = {rid: [] for rid in declared}
+    areas = {}
+    for uid, info in units.items():
+        fields = parse_fields(info["body"].splitlines()[1:])
+        if not info["size"] and info["size"] is not None:
+            problems.append("%s needs a positive size" % uid)
+        if re.search(r"\bU\d+\s*(?:[-–—]|to)\s*U?\d+", fields.get("Dependencies", "")):
+            problems.append("%s must list dependencies individually, ranges drop intermediate units" % uid)
+        requirements = fields.get("Requirements", "")
+        refs = set(re.findall(r"\bR\d+\b", requirements))
+        for start, end in re.findall(r"\bR(\d+)\s*(?:[-–—]|to)\s*R?(\d+)\b", requirements):
+            if not 0 <= int(end) - int(start) < len(coverage):
+                problems.append("%s has an invalid requirement range R%s-R%s" % (uid, start, end))
+            else:
+                refs.update("R%d" % i for i in range(int(start), int(end) + 1))
+        for rid in sorted(refs):
+            if rid in coverage:
+                coverage[rid].append(uid)
+            elif declared:
+                problems.append("%s names undeclared %s" % (uid, rid))
+        areas.setdefault(info["area"], []).append(uid)
+    for rid, owners in coverage.items():
+        if not owners:
+            problems.append("%s has no unit" % rid)
+        if declared.count(rid) > 1:
+            problems.append("duplicate requirement %s" % rid)
+    for area, members in areas.items():
+        contracts = [u for u in members if units[u]["contract"]]
+        if contracts and (contracts != members[:1] or any(
+                contracts[0] not in units[u]["dependencies"] for u in members[1:])):
+            problems.append("%s needs one leading contract and a dependency on it in every following unit" % area)
+    return {"problems": problems, "coverage": coverage, "areas": areas}
+
+
+def cmd_preflight(args):
+    plan = Path(args.plan).resolve()
+    if not plan.is_file():
+        raise Operational("NOT_FOUND", "missing plan: %s" % plan)
+    repo = repo_toplevel(plan.parent)
+    data = plan.read_bytes()
+    text = data.decode("utf-8")
+    parsed = parse_plan(text)
+    report = planning_report(repo, plan, text, parsed)
+    limit = unit_max_lines(repo)
+    report["plan_digest"] = sha256_bytes(data)
+    report["limit"] = limit
+    report["slices"] = {
+        u: {"estimate": i["size"], "minimum_parts": math.ceil(i["size"] / limit) if i["size"] else None}
+        for u, i in parsed["units"].items() if not i["size"] or i["size"] > limit
+    }
+    report["serial_areas"] = [a for a, ids in report["areas"].items()
+                              if len(ids) > 1 and not parsed["units"][ids[0]]["contract"]]
+    try:
+        assert_plan_lockable(parsed, text, "preflight --plan " + str(plan))
+    except Operational as exc:
+        report["build_blocker"] = str(exc)
+        if not parsed["units"]:
+            report["problems"].append(str(exc))
+    for check, values in ((assert_plan_reads_whole, (parsed, text)), (assert_units_small, (parsed, repo)),
+                          (assert_areas_small, (parsed, repo))):
+        try:
+            check(*values)
+        except Operational as exc:
+            report["problems"].append(str(exc))
+    if report["problems"]:
+        raise Operational("REFUSED", "resolve planning problems before review", report)
+    if args.reviews:
+        validate_reviews(args.reviews, report["plan_digest"])
+        return "REVIEWED", report
+    return "READY", report
+
+
+def require_planning(repo, plan, text, parsed, digest, review_path, skipped):
+    problems = planning_report(repo, plan, text, parsed)["problems"]
+    if problems:
+        raise Operational("REFUSED", "; ".join(problems), {"problems": problems})
+    if skipped or len(parsed["units"]) == 1:
+        return None
+    return validate_reviews(review_path, digest)
+
+
+def validate_reviews(review_path, digest):
+    if not review_path:
+        raise Operational("REFUSED", "multi-unit plan needs --reviews JSON (see ship-loop Step 1)")
+    record = read_json_file(Path(review_path))
+    if (not isinstance(record, dict) or record.get("plan_digest") != digest
+            or set(record) - {"plan_digest", "reviews", "recheck"}):
+        raise Operational("REFUSED", "reviews must cover the final plan digest from preflight")
+    reviews = record.get("reviews")
+    if not isinstance(reviews, dict) or set(reviews) != set(PLAN_LENSES):
+        raise Operational("REFUSED", "one review each: " + ", ".join(PLAN_LENSES))
+    findings, reviewers = set(), set()
+    for lens, entry in reviews.items():
+        if (not isinstance(entry, dict) or set(entry) != {"session", "summary", "findings"}
+                or not isinstance(entry.get("findings"), dict)
+                or not all(isinstance(entry.get(k), str) and entry[k].strip() for k in ("session", "summary"))):
+            raise Operational("REFUSED", "%s needs session, summary and findings object" % lens)
+        reviewers.add(entry["session"].strip())
+        for key, issue in entry["findings"].items():
+            if not key.strip() or key in findings or not isinstance(issue, str) or not issue.strip():
+                raise Operational("REFUSED", "each finding needs a unique ID and description")
+            findings.add(key)
+    if len(reviewers) != len(PLAN_LENSES):
+        raise Operational("REFUSED", "use a fresh session per lens")
+    check = record.get("recheck")
+    if findings:
+        if (not isinstance(check, dict) or not isinstance(check.get("session"), str)
+                or not check["session"].strip() or not isinstance(check.get("closed"), dict)
+                or set(check["closed"]) != findings or set(check) != {"session", "closed"}
+                or not all(isinstance(v, str) and v.strip() for v in check["closed"].values())):
+            raise Operational("REFUSED", "one recheck must close exactly the original IDs with evidence")
+    elif check is not None:
+        raise Operational("REFUSED", "no findings to recheck")
+    return record
+
+
 def lock_gates() -> list:
     raw = os.environ.get(GATES_ENV)
     if raw is None:
@@ -2868,6 +3038,8 @@ def cmd_lock(args):
             assert_plan_reads_whole(parsed, plan_text)
         if "size" in lock_gates():
             assert_units_small(parsed, repo)
+        if "planning" in lock_gates():
+            reviews = require_planning(repo, plan, plan_text, parsed, digest, args.reviews, plan_check_data is None)
         require_checklist(repo, lock_gates(), "lock the run")
 
     only = getattr(args, "only", None)
@@ -2929,6 +3101,8 @@ def cmd_lock(args):
         }
         if "freeze" in man["gates"]:
             hold_skill(man)
+        if "planning" in man["gates"]:
+            man["plan_reviews"] = reviews
         if plan_check_data is None:
             man["plan_check"] = {"skipped": args.no_plan_check.strip()}
         else:
@@ -3733,6 +3907,9 @@ def cmd_relock(args):
         assert_plan_reads_whole(parsed, plan_text)
     if "size" in (man.get("gates") or ()):
         assert_units_small(parsed, Path(man["repo"]))
+    if "planning" in man.get("gates", ()) and new != old:
+        man["plan_reviews"] = require_planning(Path(man["repo"]), path, plan_text, parsed, new,
+                                              args.reviews, man.get("plan_check", {}).get("skipped"))
     previous_units = man.get("units") or {}
 
     def expire(uid, reason, bucket):
@@ -9643,7 +9820,13 @@ def build_parser():
     parser = argparse.ArgumentParser(prog="plan-guard.py", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
 
+    p = sub.add_parser("preflight", help="read-only plan checks, coverage and cuts before review")
+    p.add_argument("--plan", required=True)
+    p.add_argument("--reviews", help="validate final review evidence without starting a build")
+    p.set_defaults(func=cmd_preflight)
+
     p = sub.add_parser("lock", help="hash and lock a plan for a run")
+    p.add_argument("--reviews", help="specialist review JSON for the final plan")
     p.add_argument("--run-id", required=True)
     p.add_argument("--plan", required=True)
     p.add_argument("--repo")
@@ -9805,6 +9988,7 @@ def build_parser():
     p.set_defaults(func=cmd_release_flight)
 
     p = sub.add_parser("relock", help="record a deliberate mid-run plan change")
+    p.add_argument("--reviews", help="updated review evidence for a changed plan")
     p.add_argument("--run-id", required=True)
     p.add_argument("--acknowledge", required=True)
     p.set_defaults(func=cmd_relock)

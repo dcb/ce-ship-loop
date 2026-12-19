@@ -29,7 +29,7 @@
 set -euo pipefail
 
 REPO="dcb/ce-ship-loop"
-SKILLS=(ship-loop ship-unit ship-models root-fix)
+SKILLS=(ship-loop ship-unit ship-models ship-plan root-fix)
 CE_MARKETPLACE="EveryInc/compound-engineering-plugin"
 CE_PLUGIN="compound-engineering@compound-engineering-plugin"
 ref=""

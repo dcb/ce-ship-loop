@@ -1,0 +1,92 @@
+---
+name: ship-plan
+description: Prepare or repair an implementation plan before ship-loop. Use for slicing, requirement coverage, focused plan review or stopping repeated review rounds. Never starts a build.
+---
+
+# Prepare a plan
+
+Take the plan path, original request, constraints and any existing review reports.
+Read project instructions and respect its specification and authorization boundaries.
+For a frozen plan work on a sibling proposal with build authorization still false,
+unless the user authorizes editing the original. For read-only requests report edits only.
+Keep the original plan directory so relative links resolve. Never lock, build, push,
+change a spec or grant permission. Stop on a spec gap and propose the decision separately.
+
+## 1. Recover existing work
+
+Use `<plan-slug>-check.md` and `<plan-slug>-reviews.json` alongside the plan, or
+the paths supplied by the driver. Resume from them. If a closure pass already ran,
+return its result or the outstanding IDs. Never restart a review to get a clean verdict.
+Compare earlier reports with the draft. Preserve each applicable ID, evidence and
+reviewer source. Use the original session ID or a unique report path for imported
+work with a known reviewer. Reuse an existing focused pass for the same scope. Record outdated
+findings with the exact change that resolved them. Never invent reviewer sessions.
+
+Run `python3 ../ship-loop/scripts/plan-guard.py preflight --plan <absolute-path>`
+from this skill directory. Read the JSON even on REFUSED. Build blockers stay separate.
+Check the source requirements against the coverage map. The script recognizes
+`- **R1. Title**` before Implementation Units and `**Requirements:** R1, R2` in units.
+Give unnumbered requirements stable IDs. Use local Markdown links for cited sections
+like `[Limits](../spec/core.md#limits)`. Resolve prose citations manually.
+Declare a reserved number as `New decision: 0073` on its own line. Check that local
+and remote-tracking refs are current before relying on the result.
+
+## 2. Slice once
+
+Apply settled corrections at the owning decisions. Preserve acceptance criteria,
+scope and traceability. Keep a mapping of old IDs to new ones in the check.
+Split each oversized unit by observable operation. Estimate production, migration
+and test lines separately, sum them in `**Size:** 900`, and exclude generated output.
+Use comparable code as evidence. Respect the reported limit (default 1,500).
+Never divide a size by the cap and assign equal estimates to pass.
+
+Use `### U18. Title`, the next free integer. Update every reference. List each
+dependency explicitly, including other steps as `S2U4`. For parallel work put one
+`**Kind:** contract` first in each area with just shared signatures, schema and
+errors. Make every consumer depend on it. Keep serial areas serial.
+Put cheap fixtures and budget checks before their first consumer. Move detailed host
+procedures, rollback and commands to linked unit design notes. Keep prerequisites,
+ownership and observable acceptance in the plan. Re-run preflight until structural
+errors are resolved. Escalate unresolved decisions together.
+
+## 3. Bound the review
+
+Write the four sections in [ship-loop Step 1](../ship-loop/SKILL.md#step-1-check-the-plan-against-the-request).
+For one unit stop after checking scope and risks. For multiple units use one fresh
+read-only reviewer per missing lens under the host's delegation rules. Under T3 follow
+[the delegation guide](../ship-loop/references/t3-delegation.md). Record each session
+and result immediately. If unavailable, report the missing lens and stop.
+
+- **data** checks query bounds at realistic volumes, indexes, writers and locking.
+- **failure** traces retries, cancellation, crashes, recovery and partial effects.
+- **security** checks authority, isolation, revocation and sensitive data handling.
+- **consistency** compares scope, requirements, dependencies, cited decisions and tests.
+
+Ask for concrete defects with location, consequence and smallest correction.
+Batch fixes once. For each issue record its resolution or evidence for dismissal.
+If findings exist, one reviewer checks only the original IDs against the final diff.
+Any open ID, new blocker or unresolved scope decision stops the process. Report it
+to the owner. Never schedule another sweep. Save incomplete work with open IDs
+outside `closed` so validation fails until settled.
+
+Use this JSON shape, replacing all examples with actual evidence. Omit `recheck`
+when every findings object is empty.
+
+```json
+{
+  "plan_digest": "<final preflight plan_digest>",
+  "reviews": {
+    "data": {"session":"<id>", "summary":"<scope>", "findings":{"D1":"<location and problem>"}},
+    "failure": {"session":"<id>", "summary":"<scope>", "findings":{}},
+    "security": {"session":"<id>", "summary":"<scope>", "findings":{}},
+    "consistency": {"session":"<id>", "summary":"<scope>", "findings":{}}
+  },
+  "recheck": {"session":"<id>", "closed":{"D1":"<corrected section and evidence>"}}
+}
+```
+
+Run preflight again with `--reviews <file>`. Report the plan, check, review record,
+remaining build prerequisites and stop. A changed digest requires comparing the diff
+before reusing evidence. For authorization-only edits verify the exact diff and
+refresh the digest. For substantive changes surface affected IDs and request a
+decision on scope before any further review.
