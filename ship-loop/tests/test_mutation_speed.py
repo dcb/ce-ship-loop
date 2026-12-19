@@ -126,6 +126,47 @@ class Repo(unittest.TestCase):
 
 
 class Performance(Repo):
+    def test_pilot_uses_fresh_counts_across_files_and_preserves_every_site(self):
+        items = [dict(path="a", lines=[1, 2, 3]), dict(path="b", lines=[4])]
+        reach = {("a", 1): 625, ("a", 2): 10, ("b", 4): 2}
+        batches = qr.reach_batches(items, reach, True, 2)
+        self.assertEqual([(i["path"], i["lines"], i["deferred"]) for i in batches],
+                         [("b", [4], False), ("a", [2], False), ("a", [1, 3], True)])
+    def test_committed_unit_uses_its_own_changes(self):
+        git = lambda *a: qr.run_git(self.repo, *a).strip()
+        base = git("rev-parse", "HEAD")
+        git("add", "-A")
+        git("commit", "-qm", "unit\n\nPlan-Unit: U1")
+        unit = git("rev-parse", "HEAD")
+        (self.repo / "pkg/other.go").write_text("package pkg\n")
+        git("add", "-A")
+        git("commit", "-qm", "later\n\nPlan-Unit: U2")
+        pg = qr.load_plan_guard()
+        with mock.patch.object(qr, "load_plan_guard", return_value=pg), mock.patch.object(
+                pg, "load_manifest", return_value={"base_head": base}):
+            word, leg = self.run_leg()
+        self.assertEqual(word, "RAN", leg)
+        self.assertEqual(leg["base"], unit + "^")
+        self.assertEqual(leg["files"], ["pkg/f.go"])
+
+    def test_pilot_favors_conditions_and_distinct_functions(self):
+        src = "func A() {\nx = 3\nif x > 0 {\nif y > 0 {\n}\nfunc B() {\nif !ok {\n}\n"
+        self.assertEqual(qr.representative_lines([2, 3, 4, 7], src, 2), [3, 7])
+
+    def test_verified_scan_scopes_baseline_and_incomplete_scan_cannot(self):
+        self.conf(MUTATION_BATCH_LINES="on", MUTATION_MAX_PER_LINE="1")
+        self.scan.write_text("Scan: 1 mutation site in pkg/f.go\n  pkg/f.go:8 + -> -  [defn/Add]\n")
+        with mock.patch.dict(os.environ, {"STUB_HOOK": 'echo "batch=$SHIP_MUTATION_LINES:$SHIP_MUTATION_RUN" >> "$STUB_LOG"'}):
+            word, leg = self.run_leg()
+        self.assertEqual(word, "RAN", leg)
+        self.assertIn("batch=8:r1", self.log.read_text())
+        self.scan.write_text("Scan: 4 mutation sites in pkg/f.go\n  pkg/f.go:8 + -> -  [defn/Add]\n")
+        word, leg = self.run_leg("--no-cache")
+        self.assertEqual((word, leg["data"]["killed"]), ("RAN", 4))
+
+    def test_external_coverage_script_fingerprinted_without_siblings(self):
+        self.assertEqual(list(qr.command_scripts(self.repo, [str(self.scan) + " {files}"])), [str(self.scan)])
+
     def test_watch_ref_rejects_superseded_work(self):
         git = lambda *a: qr.run_git(self.repo, *a).strip()
         git("branch", "old")

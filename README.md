@@ -88,6 +88,24 @@ to reuse them. For a read-only check run `python3 ship-loop/scripts/plan-guard.p
 
 **Equip-check and related tests.** Before any quality round, `plan-guard.py equip-check --run-id <id> --sample <changed file> [--measure]` prints the real command of the mutation and coverage legs and refuses one that would run the whole test suite. When `CPU_AFFINITY` is set, it also checks that the CPU pool is pinned to it, and with `--measure` it checks the cores the mutation command really uses. `quality` records nothing (`EQUIP_REQUIRED`) until it has passed, and again after the leg settings change. Without project settings, `quality-run.py` runs only the related tests: vitest `related --run {file}`, jest `--findRelatedTests {file}`. A project overrides them with `MUTATION_TEST_COMMAND` (`{file}`) and `COVERAGE_COMMAND` (`{files}`) in `.plan-guard.conf`. A project that really must run its whole suite writes why in `WHOLE_SUITE_REASON`, and the run logs it as a decision. `REQUIRE_EQUIP=0` turns the gate off, and status and audit say so.
 
+**Deferred quality checks.** On a clean checkout the runner looks up the
+unit's `Plan-Unit` commits since the run base and limits the comparison to
+files those commits touched. Explicit `--base` or `--run-head` takes precedence.
+Use a checkout containing those commits. An unresolved deferred unit needs
+an explicit base.
+
+**Go mutation batches.** Set `MUTATION_BATCH_LINES=on` when the test command
+can select the union of tests covering the comma-separated `SHIP_MUTATION_LINES`
+for a baseline. Each mutant still selects tests using its actual diff.
+With `MUTATION_MAX_PER_LINE=1` the first ten sites use fresh test counts when
+available. Remaining sites stay queued and appear as unreached if time runs out.
+Coverage commands can read tab-separated file and line pairs from
+`SHIP_MUTATION_REACH` and write those pairs plus a distinct test count to
+`$SHIP_MUTATION_REACH.counts`. The ranking never excludes a site.
+The runner supplies `SHIP_MUTATION_RUN` to mutation and complexity checks for
+run-scoped profile reuse. Cache only successful profiles, key them on the
+test binary, fixtures and environment, and verify integrity on read.
+
 ## Helpers (`ship-loop/tools/bin/`, bash)
 
 | Command | Use |

@@ -353,10 +353,27 @@ def declared_changes(pg, repo: Path, args, keep_generated: bool = False) -> list
     scope = list(unit["files"])
     if getattr(args, "run_id", None):
         try:
-            scope += pg.own_claimed(pg.load_manifest(args.run_id, touch=False), args.unit)
+            man = pg.load_manifest(args.run_id, touch=False)
+            scope += pg.own_claimed(man, args.unit)
         except pg.Operational:
             pass  # a run id used only to name the result cache has no lock and so no claims
+        else:
+            # Deferred work runs on a committed tree. HEAD vs HEAD silently
+            # skipped every unit in Step 2. Bound the diff to that unit's files.
+            if (not args.base and not args.run_head and man.get("base_head")
+                    and not run_git(repo, "status", "--porcelain")):
+                commits = [r["sha"] for r in pg.commit_records(repo, man["base_head"]) if r["unit"] == args.unit]
+                if commits:
+                    args.base = commits[0] + "^"
+                    args.committed_paths = set()
+                    for sha in commits:
+                        args.committed_paths.update(changed for changed in run_git(
+                            repo, "diff", "--name-only", "-z", sha + "^", sha).split("\0") if changed)
+                elif man.get("unit_state", {}).get(args.unit, {}).get("deferred_quality"):
+                    raise Stop("REFUSED", "deferred unit has no matching commit here, provide its --base")
     paths = [p for p in changed_paths(repo, base_ref(repo, args)) if pg._covered_by_declared(p, scope)]
+    if hasattr(args, "committed_paths"):
+        paths = [p for p in paths if p in args.committed_paths]
     if keep_generated:
         return paths
     globs = generated_globs(pg, repo)
@@ -1305,6 +1322,9 @@ def command_scripts(repo: Path, templates: list) -> dict:
             target = repo / word
             if not word or word.startswith("{") or not target.is_file():
                 continue
+            if not target.is_relative_to(repo):
+                out[str(target)] = path_blob(target)
+                continue
             for sibling in sorted(target.parent.iterdir()):
                 if sibling.is_file():
                     out[str(sibling.relative_to(repo))] = path_blob(sibling)
@@ -1612,7 +1632,38 @@ def killed_by_line(lines: list, only: str, wanted=None) -> dict:
     return out
 
 
-def scan_counts(mutator: str, repo: Path, env: dict, path: str, lines: list) -> dict:
+def representative_lines(lines, text, limit):
+    """Spread a bounded pilot over functions, preferring conditionals to constants."""
+    owners = {n: start for start, end, _ in go_functions(text) for n in range(start, end + 1)}
+    source = text.splitlines()
+    def priority(n):
+        line = source[n - 1] if 0 < n <= len(source) else ""
+        return (not re.search(r"\b(if|case|for|switch)\b|==|!=|<=|>=|&&|\|\||[<>!]", line), n)
+    ranked = sorted(lines, key=priority)
+    seen, first, rest = set(), [], []
+    for n in ranked:
+        owner = owners.get(n, 0)
+        (rest if owner in seen else first).append(n)
+        seen.add(owner)
+    return sorted((first + rest)[:limit])
+
+
+def reach_batches(items, reach, probe, limit=10):
+    """Run the least exercised lines first, grouping calls to share baselines.
+    No count (including an uncovered line) is grounds to drop a site."""
+    ranked = sorted((reach.get((i["path"], n), float("inf")), i["path"], n)
+                    for i in items for n in i["lines"])
+    batches = []
+    for deferred, part in ((False, ranked[:limit]), (probe, ranked[limit:])):
+        grouped = {}
+        for _, path, n in part:
+            grouped.setdefault(path, []).append(n)
+        batches.extend(dict(path=path, lines=sorted(lines), deferred=deferred)
+                       for path, lines in grouped.items())
+    return batches
+
+
+def scan_counts(mutator: str, repo: Path, env: dict, path: str, lines: list, verified=None) -> dict:
     """{line: how many sites the tool finds there}; empty when the scan fails."""
     try:
         proc = subprocess.run([mutator, "--root", str(repo), "--scan", "--lines", ",".join(str(n) for n in lines), path],
@@ -1625,6 +1676,11 @@ def scan_counts(mutator: str, repo: Path, env: dict, path: str, lines: list) -> 
         hit = SCAN_RE.match(row)
         if hit and hit.group(1) == path:
             out[int(hit.group(2))] = out.get(int(hit.group(2)), 0) + 1
+    # Only a complete, parseable scan may remove lines from the baseline.
+    if verified is not None and proc.returncode == 0:
+        header = re.search(r"^Scan: (\d+) mutation sites? in (.+)$", proc.stdout, re.M)
+        if header and header[2] == path and int(header[1]) == sum(out.values()) and set(out) <= set(lines):
+            verified.add(path)
     return out
 
 
@@ -1801,6 +1857,9 @@ def measured_mutation(args) -> int:
             return finish("skipped", "; ".join(reasons), files=[], excluded=unsupported)
         return finish("skipped", "no changed source files in the declared set", files=[])
     env = dict(os.environ, PATH=tool_path(repo), **watch)
+    batch_lines = conf.get("MUTATION_BATCH_LINES") == "on"
+    if args.run_id and not args.no_cache:
+        env["SHIP_MUTATION_RUN"] = args.run_id
     problems = coverage_problems(repo, registry["packages"], env) if source else []
     if problems:
         return finish("skipped", "coverage tooling missing (the runner installs nothing): " + "; ".join(problems), files=source)
@@ -1884,13 +1943,15 @@ def measured_mutation(args) -> int:
     killed, survived, uncovered, unreached = 0, [], [], []
     adapter_totals = {}
     skipped_arid = skipped_cap = 0
-    scanned = {}
+    scanned, verified = {}, set()
     reused_files = {f for files, _r in reused for f in files}
     for path in targets:
         if path in reused_files or not (arid[path] or cap):
             continue
-        counts = scan_counts(str(mutator), repo, env, path, changed[path])
+        counts = scan_counts(str(mutator), repo, env, path, changed[path], verified)
         scanned[path] = counts
+        if batch_lines and path in verified and path.endswith(".go"):
+            todo[path] = [n for n in todo[path] if n in counts]
         skipped_arid += sum(counts.get(n, 0) for n in arid[path])
         skipped_cap += sum(max(0, counts.get(n, 0) - cap) for n in todo[path]) if cap else 0
     for entries in fplan.values():
@@ -1935,12 +1996,15 @@ def measured_mutation(args) -> int:
     batches = []
     for item in items:
         counts = scanned.get(item["path"], {})
-        candidates = sorted(n for n in item["lines"] if args.probe or counts.get(n))
+        candidates = sorted(n for n in item["lines"] if counts.get(n))
+        if args.probe and item["path"] not in verified:
+            candidates = sorted(item["lines"])
         if args.probe and not pilot_left:
             batches.append(dict(item, deferred=True))
             continue
         if cap == 1 and candidates and pilot_left and len(candidates) > pilot_left:
-            sample = candidates[:pilot_left]
+            sample = (representative_lines(candidates, (repo / item["path"]).read_text(errors="replace"), pilot_left)
+                      if counts else candidates[:pilot_left])
             batches.append(dict(item, lines=sample))
             pilot_left -= len(sample)
             rest = sorted(set(item["lines"]) - set(sample))
@@ -1953,10 +2017,13 @@ def measured_mutation(args) -> int:
     items = batches
     stop_reason = None
     save_copies(state, repo, everything)
-    acc = {f: {"pending": sum(1 for i in items if i["path"] == f), "killed": 0, "survived": [], "uncovered": [], "by_line": {}} for f in measured}
     try:
         reuse = set()
         items_to_run = items
+        reach_file = state / "reach.tsv"
+        if batch_lines and cap == 1 and items and all(i["path"] in verified for i in items):
+            reach_file.write_text("".join("%s\t%d\n" % (i["path"], n) for i in items for n in i["lines"]))
+            env["SHIP_MUTATION_REACH"] = str(reach_file)
         # one coverage run per group of files that share a command (all targets, when the flag or the conf
         # gives the command); each per-file mutator call then reads that coverage from disk
         for group in cover_plan["groups"] if measured else []:
@@ -1975,6 +2042,16 @@ def measured_mutation(args) -> int:
                 items_to_run = []
                 break
             reuse.update(group_files)
+        counts_file = state / "reach.tsv.counts"
+        if items_to_run and counts_file.exists():
+            reach = {}
+            for row in counts_file.read_text().splitlines():
+                f, n, count = row.split("\t")
+                reach[f, int(n)] = int(count)
+            if reach:
+                items_to_run = reach_batches(items, reach, args.probe)
+        acc = {f: {"pending": sum(1 for i in (items_to_run or items) if i["path"] == f), "killed": 0,
+                   "survived": [], "uncovered": [], "by_line": {}} for f in measured}
         prepare = conf_setting(conf, PREPARE_KEY).strip()
         real_baseline_ran = False
         for index, item in enumerate(items_to_run):
@@ -2004,12 +2081,19 @@ def measured_mutation(args) -> int:
                 break
             factor_args, record, cached = timeout_factor_args(repo), None, None
             command = prefix + ["--root", str(repo), "--mutate-all", "--max-workers", str(workers)]
+            batch_env = run_env
             if template_for(test_plan, path):
                 test_command = bind_file(template_for(test_plan, path), [path])
+                baseline_key = bkeys.get(path)
+                if batch_lines and path.endswith(".go"):
+                    selected = ",".join(map(str, sorted(item["lines"])))
+                    batch_env = dict(run_env, SHIP_MUTATION_LINES=selected)
+                    if baseline_key:
+                        baseline_key = hashlib.sha256((baseline_key + ":" + selected).encode()).hexdigest()
                 if path in bkeys:
                     # the baseline is cached by content (bkeys[path]): a box on a new HEAD that left this file and its tests alone
                     # does not time it again. A miss runs it, as before, and records it for the next call and box.
-                    hit = cache.get(bkeys[path])
+                    hit = cache.get(baseline_key)
                     cached = hit["seconds"] if isinstance(hit, dict) and isinstance(hit.get("seconds"), (int, float)) and hit["seconds"] > 0 else None
                     if not real_baseline_ran:  # one real baseline per box: the cache key holds no environment, so a database
                         cached = None          # that is down must still fail a baseline instead of reading as every kill
@@ -2027,7 +2111,7 @@ def measured_mutation(args) -> int:
             if path in reuse:
                 command += ["--reuse-coverage"]
             command += ["--lines", ",".join(str(n) for n in item["lines"]), path]
-            run_lines, code, run_elapsed = run_tool(command, repo, run_env, remaining)
+            run_lines, code, run_elapsed = run_tool(command, repo, batch_env, remaining)
             if record is not None:
                 measured_baseline = read_baseline_record(record)
                 record.unlink(missing_ok=True)
@@ -2035,7 +2119,7 @@ def measured_mutation(args) -> int:
                 if cached is not None:
                     seen_before.update(reused=seen_before["reused"] + 1, seconds=round(cached, 1))
                 elif measured_baseline and measured_baseline[0] == 0:  # only a green baseline is kept; a red one stops the leg below
-                    cache.put(bkeys[path], [path], {"seconds": measured_baseline[1]})
+                    cache.put(baseline_key, [path], {"seconds": measured_baseline[1]})
                     seen_before.update(ran=seen_before["ran"] + 1, seconds=round(measured_baseline[1], 1))
             wanted = set(item["lines"])  # the tool prints the file's other sites too (see parse_results)
             k, sv, un, seen = parse_results(run_lines, only=path, wanted=wanted)
@@ -2143,6 +2227,7 @@ def measured_mutation(args) -> int:
                                            "measured": [e["name"] for e in entries if not e["reused"]]}}
     overrun = round(max(0.0, elapsed - budget), 1) if exhausted else 0
     extra = {"files": everything, "max_workers": workers, "changed_lines": changed, "reused_sites": reused_sites,
+             "base": base_ref(repo, args), "verified_scans": sorted(verified),
              "allowed_cores": plan["allowed_cores"], "width_source": plan["width_source"],
              "test_command": plan_summary(test_plan), "coverage_command": plan_summary(cover_plan),
              "cache": cache.summary()}
@@ -2646,8 +2731,8 @@ def dry(args) -> int:
     threshold = args.threshold if args.threshold is not None else pg.dry_threshold(repo)[0]
     if not 0 < threshold <= 1:
         raise Stop("ERROR", "--threshold must be above 0 and at most 1")
-    base = base_ref(repo, args)
     candidates = declared_changes(pg, repo, args)
+    base = base_ref(repo, args)
     if not candidates:
         return finish("skipped", nothing_to_measure(pg, repo, args), files=[])
     tools = tools_dir(args.tools_dir)
@@ -2868,8 +2953,8 @@ def crap(args) -> int:
             extra["restored"] = sorted(set(restored))
         return emit({"ran": "RAN", "skipped": "SKIPPED"}[status], leg(status, reason, data, kind="crap", **extra))
 
-    base = base_ref(repo, args)
     candidates = declared_changes(pg, repo, args)
+    base = base_ref(repo, args)
     if not candidates:
         return finish("skipped", nothing_to_measure(pg, repo, args), files=[])
     tools = tools_dir(args.tools_dir)
@@ -2885,6 +2970,8 @@ def crap(args) -> int:
             return finish("skipped", "unsupported language: %s" % ", ".join(exts), files=[], excluded=unsupported)
         return finish("skipped", "no changed source files in the declared set", files=[])
     env = dict(os.environ, PATH=tool_path(repo))
+    if args.run_id and not args.no_cache:
+        env["SHIP_MUTATION_RUN"] = args.run_id
     problems = coverage_problems(repo, registry["packages"], env)
     cover_plan = leg_plan(repo, conf, "coverage", args.coverage_command, source)
     # crapper takes one coverage command for all its files: the one every file shares, else its own per-language steps
@@ -2920,11 +3007,11 @@ def crap(args) -> int:
     except BaseException:
         restored += restore_from(state, repo)
         shutil.rmtree(str(state), ignore_errors=True)
-        remove_new_artifacts(repo, skip_dirs, before_artifacts)
+        remove_new_artifacts(repo, skip_dirs, before_artifacts, pertest_dir(repo, conf))
         raise
     restored += restore_from(state, repo)
     shutil.rmtree(str(state), ignore_errors=True)
-    remove_new_artifacts(repo, skip_dirs, before_artifacts)
+    remove_new_artifacts(repo, skip_dirs, before_artifacts, pertest_dir(repo, conf))
     after_snapshot = tracked_snapshot(repo, before_snapshot)
     dirty = sorted(p for p in after_snapshot if after_snapshot[p] != before_snapshot.get(p))
     if dirty:
