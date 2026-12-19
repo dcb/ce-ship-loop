@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# ci-status [BRANCH]: the newest finished CI run of a branch on GitHub, as one JSON line
+#   {"state": "green|red|pending|none", "sha": "...", "failed": ["job", ...], "url": "..."}
+# green   every workflow run of the newest finished commit succeeded
+# red     one of them failed (failed: its jobs)
+# pending runs exist and none has finished
+# none    nothing has run on this branch, or every run was cancelled
+# A cancelled run is not a result: a commit whose runs were all cancelled is passed over.
+# Exit 0 with the line; anything else (no gh, no login, detached HEAD) exits 2 with the reason,
+# which the controller reports as CI_UNKNOWN. plan-guard.py calls this when CI_STATUS_COMMAND is unset.
+set -euo pipefail
+branch=${1:-$(git rev-parse --abbrev-ref HEAD)}
+[ "$branch" != HEAD ] || { echo "ci-status: detached HEAD; name the branch: ci-status BRANCH" >&2; exit 2; }
+command -v gh >/dev/null || { echo "ci-status: gh is not installed" >&2; exit 2; }
+runs=$(gh run list --branch "$branch" --limit 40 --json databaseId,status,conclusion,headSha,url,createdAt) \
+  || { echo "ci-status: gh run list failed for $branch" >&2; exit 2; }
+pick=$(RUNS="$runs" python3 - <<'PY'
+import json, os
+runs = sorted(json.loads(os.environ["RUNS"]), key=lambda r: r["createdAt"], reverse=True)
+by_sha, order = {}, []
+for run in runs:
+    if run["headSha"] not in by_sha:
+        order.append(run["headSha"])
+    by_sha.setdefault(run["headSha"], []).append(run)
+waiting = any(r["status"] != "completed" for r in runs)
+state, sha, url, failed_ids = ("pending" if waiting else "none"), "", "", []
+for head in order:
+    group = by_sha[head]
+    if any(r["status"] != "completed" for r in group):
+        continue
+    results = [r for r in group if r["conclusion"] != "cancelled"]
+    if not results:
+        continue
+    bad = [r for r in results if r["conclusion"] not in ("success", "skipped", "neutral")]
+    state, sha = ("red" if bad else "green"), head
+    url = (bad or results)[0]["url"]
+    failed_ids = [str(r["databaseId"]) for r in bad]
+    break
+print(json.dumps({"state": state, "sha": sha, "url": url, "failed_ids": failed_ids}))
+PY
+)
+jobs=
+for id in $(printf '%s' "$pick" | python3 -c 'import json,sys; print(" ".join(json.load(sys.stdin)["failed_ids"]))'); do
+  # the names are a help to the reader; the state does not depend on them
+  jobs+=$(gh run view "$id" --json jobs -q '.jobs[] | select(.conclusion == "failure") | .name' 2>/dev/null || true)$'\n'
+done
+PICK="$pick" JOBS="$jobs" python3 -c '
+import json, os
+out = json.loads(os.environ["PICK"]); out.pop("failed_ids")
+out["failed"] = sorted({line.strip() for line in os.environ["JOBS"].splitlines() if line.strip()})
+print(json.dumps(out))'

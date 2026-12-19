@@ -31,6 +31,8 @@ ERR="$WORK/stderr"
 FINDINGS_FILE="$WORK/skill-vs-controller.txt"
 : >"$FINDINGS_FILE"
 export SHIP_LOOP_RUNS_ROOT="$WORK/runs"
+# The CI and design gates are covered by tests/test_plan_guard_gates.py; the runs locked here do without them.
+export PLAN_GUARD_GATES=none
 export CPU_POOL_DIR="$WORK/cpu-pool"
 # quality-run.py finds its tools venv as a sibling of the skills root; a checkout
 # outside an installed skills folder has none, so look in the Claude Code location.

@@ -202,6 +202,30 @@ EARLY_BUILD_KEY = "EARLY_BUILD"
 # areas that hold one of its plan dependencies (directly or through other units), not for every earlier area.
 # `order` (default) keeps the strict order.
 AREA_GATE_KEY, AREA_GATE_MODES = "AREA_GATE", ("order", "dependencies")
+# The gates a run gets when it is locked. A run locked before a gate existed keeps running
+# without it: a gate that appears under a run in flight halts it in the middle of a unit.
+RUN_GATES = ("ci", "design", "candidate")
+# The self-tests lock runs without the gates they are not about (a comma list, or `none`); the lock
+# reply and `status` name the gates a run has, so a run locked without one is visible.
+GATES_ENV = "PLAN_GUARD_GATES"
+# CI: no unit starts and no area closes while the branch's newest finished CI run is red.
+# CI_STATUS_COMMAND prints one JSON line {"state": green|red|pending|none, "sha", "failed", "url"};
+# unset, tools/bin/ci-status asks GitHub when the repo has workflows. CI_GAP_REASON says why the
+# project has no CI to ask and turns the gate off.
+CI_STATUS_KEY, CI_GAP_KEY, CI_CMD_ENV = "CI_STATUS_COMMAND", "CI_GAP_REASON", "PLAN_GUARD_CI_CMD"
+CI_BEHIND_KEY, DEFAULT_CI_BEHIND = "CI_MAX_UNITS_BEHIND", 2
+CI_STATES = ("green", "red", "pending", "none")
+CI_TIMEOUT_SECONDS = 120
+# Candidate: every commit of the run is checked as the exact tree it will be (CANDIDATE_CHECK_COMMAND,
+# run by ship-commit on a clean checkout). CANDIDATE_GAP_REASON says why a project has no such command.
+CANDIDATE_GAP_KEY = "CANDIDATE_GAP_REASON"
+# Design: reviewers read a unit's design note before any builder writes a file.
+DESIGN_REVIEW_KEY = "DESIGN_REVIEW"
+DESIGN_REVIEWERS_KEY, DEFAULT_DESIGN_REVIEWERS = "DESIGN_REVIEWERS", 2
+# Metrics outlive the run directory, which lives in /tmp.
+METRICS_DIR_ENV, METRICS_DIR_KEY = "SHIP_LOOP_METRICS_DIR", "METRICS_DIR"
+TRIAL_METRICS = ("first_review_per_kloc", "hours_to_clean", "test_minutes")
+DEFAULT_TRIAL_UNITS = 3
 CHECKPOINT_REPORT_MIN_CHARS = 200
 AREA_REPORTS_DIR = "areas"
 IMPLEMENTATION_UNITS_HEADING = "implementation units"
@@ -2599,6 +2623,17 @@ def read_plan_check(args):
     return data, (args.approval or "").strip() or None
 
 
+def lock_gates() -> list:
+    raw = os.environ.get(GATES_ENV)
+    if raw is None:
+        return list(RUN_GATES)
+    names = [n.strip() for n in raw.split(",") if n.strip() and n.strip() != "none"]
+    unknown = [n for n in names if n not in RUN_GATES]
+    if unknown:
+        raise Operational("REFUSED", "%s names no gate: %s (gates: %s)" % (GATES_ENV, ", ".join(unknown), ", ".join(RUN_GATES)))
+    return [g for g in RUN_GATES if g in names]
+
+
 def cmd_lock(args):
     if not RUN_ID_RE.match(args.run_id):
         raise Operational("REFUSED", "invalid --run-id (allowed: A-Za-z0-9._- up to 128)")
@@ -2687,6 +2722,7 @@ def cmd_lock(args):
             "base_head": current_head(repo),
             "unit_state": {},
             "delegation": getattr(args, "delegation", None) or "native",
+            "gates": lock_gates(),
         }
         if plan_check_data is None:
             man["plan_check"] = {"skipped": args.no_plan_check.strip()}
@@ -2729,6 +2765,7 @@ def cmd_lock(args):
         "repo": str(repo),
         "plan_rel": plan_rel,
         "plan_digest": digest,
+        "gates": man.get("gates") or [],
         "base_head": man["base_head"],
         "units": [
             {
@@ -2885,6 +2922,7 @@ def cmd_checkpoint(args):
             % (args.area, ", ".join(open_units)),
             {"area": args.area, "uncommitted": open_units},
         )
+    require_ci(man, "close area %s" % args.area, units=areas[args.area])
     repo = Path(man.get("head_worktree") or man["repo"])
     final = args.area == next(reversed(areas_of(man, scoped=False)))
     require_reaccept(man, repo, area=final or not full_at_run(repo))
@@ -2936,7 +2974,7 @@ def cmd_checkpoint(args):
     if approval:
         append_log(args.run_id, "decision", "area %s accepted by the user: %s" % (args.area, approval))
     return "CHECKPOINT", {"area": args.area, "units": areas[args.area], "report_sha": sha, "approval": approval,
-                          "deferred_owed": owed}
+                          "deferred_owed": owed, "metrics": record_metrics(man)}
 
 
 def register_worktree(man, unit: str, raw: str) -> str:
@@ -2967,6 +3005,120 @@ def register_worktree(man, unit: str, raw: str) -> str:
     if not branch or branch == _git_discovered(main, "symbolic-ref", "--short", "-q", "HEAD").strip():
         refuse("it must be on a branch other than the main checkout's")
     return str(path)
+
+
+def require_candidate(man, what: str) -> None:
+    """A commit nobody ran the project's checks on is found out by CI, a unit later."""
+    if "candidate" not in (man.get("gates") or ()):
+        return
+    repo = Path(man["repo"])
+    if candidate_spec(repo) or read_repo_config(repo).get(CANDIDATE_GAP_KEY, "").strip():
+        return
+    raise Operational(
+        "CANDIDATE_CHECK_MISSING",
+        "cannot %s: %s sets no CANDIDATE_CHECK_COMMAND, so nothing runs the project's own checks "
+        "on the tree a commit will have. Set it to the command CI runs for a push (lint, build, "
+        "the fast tests; under ten minutes), or say why this project has none: %s=<reason>"
+        % (what, repo / CONFIG_REL, CANDIDATE_GAP_KEY),
+    )
+
+
+def ci_status(man):
+    """The newest finished CI run of the run's branch, or None when there is no CI to ask."""
+    repo = Path(man["repo"])
+    conf = read_repo_config(repo)
+    if conf.get(CI_GAP_KEY, "").strip():
+        return None
+    command = os.environ.get(CI_CMD_ENV) or conf.get(CI_STATUS_KEY, "").strip()
+    if not command:
+        if not any((repo / ".github" / "workflows").glob("*.y*ml")):
+            return None
+        command = shlex.quote(str(Path(__file__).resolve().parent.parent / "tools" / "bin" / "ci-status"))
+    fix = (
+        "run it by hand in %s and repair it; a project with no CI says why in %s=<reason> in %s"
+        % (repo, CI_GAP_KEY, CONFIG_REL)
+    )
+    try:
+        proc = subprocess.run(
+            command, shell=True, cwd=str(repo), capture_output=True, text=True, timeout=CI_TIMEOUT_SECONDS
+        )
+    except subprocess.TimeoutExpired:
+        raise Operational("CI_UNKNOWN", "the CI status command gave no answer in %d s (%s); %s"
+                          % (CI_TIMEOUT_SECONDS, command, fix))
+    lines = [line for line in proc.stdout.splitlines() if line.strip()]
+    try:
+        status = json.loads(lines[-1]) if proc.returncode == 0 and lines else None
+    except ValueError:
+        status = None
+    if not isinstance(status, dict) or status.get("state") not in CI_STATES:
+        raise Operational(
+            "CI_UNKNOWN",
+            "the CI status command did not say green, red, pending or none (exit %d: %s); an unknown "
+            "state is not a green one. %s"
+            % (proc.returncode, (proc.stderr or proc.stdout).strip()[-300:] or "no output", fix),
+            {"command": command},
+        )
+    return status
+
+
+def units_after(man, sha) -> list:
+    """Units committed after `sha`; None when this checkout does not have that commit."""
+    repo = Path(man["repo"])
+    known = subprocess.run(["git", "-C", str(repo), "cat-file", "-e", "%s^{commit}" % sha], capture_output=True)
+    if not sha or known.returncode != 0:
+        return None
+    return sorted({rec["unit"] for rec in commit_records(repo, sha, history_ref(man)) if rec["unit"]})
+
+
+def require_ci(man, what: str, units=None):
+    """Refuse `what` on a red branch. With `units` (an area closing), CI must have finished
+    green on a commit that holds every one of them."""
+    if "ci" not in (man.get("gates") or ()):
+        return None
+    status = ci_status(man)
+    if status is None:
+        return None
+    state, sha = status["state"], status.get("sha") or ""
+    body = {"ci": status}
+    if state == "red":
+        raise Operational(
+            "CI_RED",
+            "cannot %s: the newest finished CI run of this branch failed (%s%s). Repair it as a "
+            "driver fix (plan-guard.py fix-commit), push, and wait for a green run. %s"
+            % (what, ", ".join(status.get("failed") or []) or "no job named",
+               " at " + sha[:8] if sha else "", status.get("url") or ""),
+            body,
+        )
+    committed = sorted(committed_units(man))
+    if state == "none" and (committed or units):
+        raise Operational(
+            "CI_NOT_RUN",
+            "cannot %s: %d unit(s) are committed and CI has never finished on this branch. Push the "
+            "branch so CI runs" % (what, len(committed)),
+            body,
+        )
+    behind = units_after(man, sha) if state == "green" else None
+    if units is not None:
+        missing = sorted(set(units) & set(behind)) if behind is not None else sorted(units)
+        if state != "green" or missing:
+            raise Operational(
+                "CI_NOT_GREEN",
+                "cannot %s: CI is %s%s, and an area closes only on a green run that holds all of its "
+                "units (not yet in one: %s). Push and wait for it"
+                % (what, state, " at " + sha[:8] if sha else "", ", ".join(missing) or "none"),
+                body,
+            )
+    elif behind:
+        limit, _ = positive_int_conf(Path(man["repo"]), CI_BEHIND_KEY, DEFAULT_CI_BEHIND)
+        if len(behind) > limit:
+            raise Operational(
+                "CI_STALE",
+                "cannot %s: %d committed unit(s) have never been through CI (%s); the limit is %d "
+                "(%s). Push the branch and wait for the run"
+                % (what, len(behind), ", ".join(behind), limit, CI_BEHIND_KEY),
+                body,
+            )
+    return status
 
 
 def cmd_packet(args):
@@ -3044,6 +3196,9 @@ def cmd_packet(args):
 
     if not early_build(Path(man["repo"])):
         require_earlier_checkpoints(man, args.unit)
+    if unit_stage(prior) == "pending":
+        require_candidate(man, "start %s" % args.unit)
+        require_ci(man, "start %s" % args.unit)
     missing = [name for name in PACKET_SECTIONS if name not in parsed["sections"]]
     parts = [
         "<!-- plan-guard packet: do not edit; regenerate with plan-guard.py packet -->",
@@ -3156,9 +3311,11 @@ def cmd_packet(args):
         add_claim(man, args.unit, path, "declared")
     touch_activity(state)
     save_manifest(man)
+    recorded = record_metrics(man)
 
     body = {
         "unit": args.unit,
+        "metrics": recorded,
         "attempt": attempt,
         "packet_path": str(packet_file),
         "packet_digest": packet_digest,
@@ -3807,9 +3964,13 @@ def cmd_spawn(args):
     """Register one review, repair, takeover or verify agent before it runs."""
     man = load_manifest(args.run_id)
     require_briefed(man, args.unit, "registering an agent for it")
+    if args.role == "design":
+        return spawn_design(man, args)
     require_earlier_checkpoints(man, args.unit)
     state = unit_state(man, args.unit)
     loop, role = loop_state(state), args.role
+    if role == "review":
+        require_design(man, args.unit, state, "be reviewed as code")
     recovery = loop_recovery(args.run_id, args.unit, state)
     if role in ("review", "repair") and loop in LOOP_HALTED:
         raise Operational(
@@ -3934,6 +4095,11 @@ def cmd_submit(args):
     state = unit_state(man, args.unit)
     index, entry = spawn_for_key(state, args.key)
     if entry is None:
+        wanted = sha256_text(args.key or "")
+        for d_index, d_entry in enumerate(state.get("design_spawns") or []):
+            if d_entry.get("key_sha") == wanted:
+                return submit_design(man, args, state, d_index, d_entry)
+    if entry is None:
         raise Operational(
             "REFUSED",
             "no review or verify agent of %s holds this key; the key comes from the SPAWNED "
@@ -4054,6 +4220,168 @@ def check_round_submissions(man, unit: str, state, merged) -> None:
                 % (what, "; ".join(found[:5])),
                 {"code": code, "unit": unit, code: found},
             )
+
+
+def design_review_on(man) -> bool:
+    if "design" not in (man.get("gates") or ()):
+        return False
+    repo = Path(man["repo"])
+    raw = (read_repo_config(repo).get(DESIGN_REVIEW_KEY) or "on").strip().lower()
+    if raw not in BOOLEAN_SPELLINGS:
+        raise Operational(
+            "REFUSED", "%s in %s must be on or off, got %r" % (DESIGN_REVIEW_KEY, repo / CONFIG_REL, raw)
+        )
+    return BOOLEAN_SPELLINGS[raw]
+
+
+def design_is_clear(state) -> bool:
+    checks = state.get("design_checks") or []
+    return bool(checks) and not checks[-1].get("blocking")
+
+
+def require_design(man, unit: str, state, what: str) -> None:
+    """Nothing is built from a design note no reviewer has read: a finding in the note costs a
+    paragraph, the same finding in the code costs a review round."""
+    if not design_review_on(man) or design_is_clear(state):
+        return
+    if (state.get("rigor") or {}).get("level") == "trivial":
+        return
+    checks = state.get("design_checks") or []
+    raise Operational(
+        "DESIGN_NOT_REVIEWED",
+        "%s cannot %s: its design note %s. Register each design reviewer (plan-guard.py spawn "
+        "--run-id %s --unit %s --role design), let them submit their findings on the note, then: "
+        "plan-guard.py design-check --run-id %s --unit %s --note <path>. A trivial unit is exempt "
+        "(plan-guard.py rigor)"
+        % (
+            unit, what,
+            "still has %d blocking finding(s) from design check %d"
+            % (len(checks[-1]["blocking"]), checks[-1]["round"]) if checks else "has not been reviewed",
+            man["run_id"], unit, man["run_id"], unit,
+        ),
+        {"unit": unit, "design_checks": len(checks)},
+    )
+
+
+def spawn_design(man, args):
+    """Register one reviewer of the unit's design note. Kept apart from the code review's
+    spawns, whose order and marks count review rounds."""
+    state = unit_state(man, args.unit)
+    key = secrets.token_hex(16)
+    spawns = state.setdefault("design_spawns", [])
+    spawns.append({"agent": args.agent, "note": args.note, "at": now_ts(),
+                   "key_sha": sha256_text(key), "used_findings": False})
+    touch_activity(state)
+    save_manifest(man)
+    body = {"unit": args.unit, "role": "design", "agent": args.agent, "key": key,
+            "design_reviewers": len(spawns), "design_checks": len(state.get("design_checks") or []),
+            "note": "give this key to the design reviewer in its brief; it submits its own findings with it"}
+    body.update({name: count for name, count in zip(
+        ("reviews", "verifies", "repairs", "takeovers"),
+        (spawn_counts(state)[role] for role in ("review", "verify", "repair", "takeover")))})
+    return "SPAWNED", body
+
+
+def submit_design(man, args, state, index: int, entry):
+    if args.kind != "findings":
+        raise Operational("REFUSED", "a design reviewer submits findings only; the design check is the driver's")
+    if entry.get("used_findings"):
+        raise Operational(
+            "REFUSED",
+            "design reviewer %d of %s has already submitted; a new read of the note needs a new "
+            "spawn: plan-guard.py spawn --run-id %s --unit %s --role design"
+            % (index, args.unit, args.run_id, args.unit),
+        )
+    path = Path(args.file)
+    if not path.is_file():
+        raise Operational("NOT_FOUND", "file does not exist: %s" % path)
+    data = path.read_bytes()
+    try:
+        doc = json.loads(data.decode("utf-8"))
+    except ValueError as exc:
+        raise Operational("REFUSED", "not readable JSON: %s (%s)" % (path, exc))
+    errors = validate_findings(doc, args.unit)
+    if errors:
+        raise Operational("REFUSED", "the submitted findings are rejected; fix the file and submit again",
+                          {"errors": errors})
+    write_secure(submission_path(args.run_id, args.unit, index, "design"), data)
+    entry["findings_sha"] = sha256_bytes(data)
+    entry["used_findings"] = True
+    touch_activity(state)
+    save_manifest(man)
+    append_log(
+        args.run_id, "note", "design reviewer of %s (%d) submitted its findings" % (args.unit, index),
+        unit=args.unit, because="sha256 %s" % entry["findings_sha"][:12],
+    )
+    return "SUBMITTED", {"unit": args.unit, "kind": "findings", "design_reviewer": index}
+
+
+def cmd_design_check(args):
+    """Record what the design reviewers found in a unit's note; building waits for a clear one."""
+    man = load_manifest(args.run_id)
+    require_briefed(man, args.unit, "checking its design note")
+    state = unit_state(man, args.unit)
+    note = Path(args.note)
+    try:
+        data = note.read_bytes()
+    except OSError as exc:
+        raise Operational("NOT_FOUND", "the design note %s is not readable (%s)" % (note, exc))
+    if not data.strip():
+        raise Operational("REFUSED", "the design note %s is empty" % note)
+    spawns = state.get("design_spawns") or []
+    checks = state.setdefault("design_checks", [])
+    mark = checks[-1]["spawn_mark"] if checks else 0
+    fresh = list(range(mark, len(spawns)))
+    again = "plan-guard.py spawn --run-id %s --unit %s --role design" % (args.run_id, args.unit)
+    # The first read is by several reviewers; a corrected note is checked by one.
+    need, _ = positive_int_conf(Path(man["repo"]), DESIGN_REVIEWERS_KEY, DEFAULT_DESIGN_REVIEWERS)
+    need = need if not checks else 1
+    if len(fresh) < need:
+        raise Operational(
+            "REFUSED",
+            "design check %d of %s needs %d reviewer(s) registered since the last check, and has "
+            "%d; register each with: %s" % (len(checks) + 1, args.unit, need, len(fresh), again),
+            {"unit": args.unit, "needed": need, "registered": len(fresh)},
+        )
+    missing = [i for i in fresh if not spawns[i].get("used_findings")]
+    if missing:
+        raise Operational(
+            "REFUSED",
+            "design reviewer(s) %s of %s have not submitted; the reviewer submits its findings, the "
+            "driver does not write them: plan-guard.py submit --run-id %s --unit %s --key <its key> "
+            "--kind findings --file <json>"
+            % (", ".join(str(i) for i in missing), args.unit, args.run_id, args.unit),
+            {"unit": args.unit, "design_reviewers": missing},
+        )
+    blocking, total = [], 0
+    for index in fresh:
+        path = submission_path(args.run_id, args.unit, index, "design")
+        raw = read_secure(path)
+        if sha256_bytes(raw) != spawns[index].get("findings_sha"):
+            raise TrustFailure("the design submission %s no longer matches the hash recorded for it" % path)
+        for item in json.loads(raw.decode("utf-8"))["findings"]:
+            total += 1
+            if finding_is_blocking(item):
+                blocking.append("%s: %s" % (item.get("severity") or "unrated", item["title"]))
+    record = {"round": len(checks) + 1, "note": str(note.resolve()), "digest": sha256_bytes(data),
+              "blocking": blocking, "findings": total, "reviewers": len(fresh),
+              "spawn_mark": len(spawns), "at": now_ts()}
+    checks.append(record)
+    touch_activity(state)
+    save_manifest(man)
+    append_log(
+        args.run_id, "decision",
+        "design check %d of %s: %d blocking of %d finding(s) from %d reviewer(s)"
+        % (record["round"], args.unit, len(blocking), total, len(fresh)),
+        unit=args.unit, because="note %s sha256 %s" % (note, record["digest"][:12]),
+    )
+    body = {"unit": args.unit, "round": record["round"], "blocking": blocking, "findings": total}
+    if blocking:
+        body["next"] = ("correct the note for each blocking finding, then have one reviewer read "
+                        "the corrections (%s) and run design-check again" % again)
+        return "DESIGN_FINDINGS", body
+    body["next"] = "the builder may start; give it the note as it is now"
+    return "DESIGN_CLEAR", body
 
 
 def cmd_design_review(args):
@@ -4655,6 +4983,7 @@ def cmd_claim(args):
             because=reason,
         )
         return "CLAIM_RELEASED", {"unit": args.unit, "released": released, "missing": missing}
+    require_design(man, args.unit, state, "claim files to build in")
     resumed = unpark(man, args.run_id, args.unit)
     taken = take_yielding_claims(man, args.run_id, args.unit, paths)
     conflicts = claim_conflicts(man, args.unit, paths)
@@ -6764,6 +7093,213 @@ def cmd_check_workflow(args):
     return "WORKFLOW_OK", body
 
 
+TRIALS_FILE = "trials.json"
+
+
+def metrics_dir(man) -> Path:
+    """Where a project's measurements are kept across runs."""
+    repo = Path(man["repo"])
+    chosen = os.environ.get(METRICS_DIR_ENV) or read_repo_config(repo).get(METRICS_DIR_KEY, "").strip()
+    if chosen:
+        return Path(chosen).expanduser()
+    # Every worktree of one project shares its record. A runs root someone chose (a test, a
+    # durable disk) keeps its measurements with it.
+    common = Path(git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir").strip())
+    chosen_root = os.environ.get("SHIP_LOOP_RUNS_ROOT")
+    base = Path(chosen_root) / "_metrics" if chosen_root else Path.home() / ".local" / "state" / "ship-loop" / "metrics"
+    return base / common.parent.name
+
+
+def lines_added(repo: Path, shas, generated) -> int:
+    total = 0
+    for sha in shas:
+        proc = subprocess.run(
+            ["git", "-C", str(repo), "show", "--numstat", "--format=", sha], capture_output=True, text=True
+        )
+        for line in proc.stdout.splitlines():
+            parts = line.split("\t")
+            if len(parts) == 3 and parts[0].isdigit() and not is_merge_free(parts[2], generated):
+                total += int(parts[0])
+    return total
+
+
+def run_metrics(man) -> dict:
+    """Per unit: what the first review found for its size, how long it took to come clean,
+    and the test time the controller recorded. Read from the record, never from memory."""
+    repo = Path(man["repo"])
+    # Written lines only: a regenerated file says nothing about how much a reviewer had to read.
+    generated = auto_allow_globs(repo) + [
+        g.strip() for g in (read_repo_config(repo).get("GENERATED_PATHS") or "").split(",") if g.strip()
+    ]
+    shas = {}
+    for rec in commit_records(repo, man.get("base_head"), history_ref(man)):
+        if rec["unit"]:
+            shas.setdefault(rec["unit"], []).append(rec["sha"])
+    started, certified = {}, {}
+    for entry in read_log(man["run_id"]):
+        text = entry.get("text") or ""
+        if text == "stage pending -> building":
+            started.setdefault(entry.get("unit"), entry["ts"])
+        elif text.endswith("-> certified"):
+            # The last one: a reopened unit is clean when it is certified again.
+            certified[entry.get("unit")] = entry["ts"]
+    out = {}
+    for unit in man.get("units") or {}:
+        state = (man.get("unit_state") or {}).get(unit) or {}
+        if unit not in started:
+            continue
+        rounds = state.get("review_rounds") or []
+        checks = state.get("design_checks") or []
+        first = len(round_blocking(rounds[0])) if rounds else None
+        lines = lines_added(repo, shas[unit], generated) if unit in shas else None
+        seconds = [
+            (q.get("summary") or {}).get("seconds") for q in state.get("quality_rounds") or []
+        ]
+        seconds = [x for x in seconds if isinstance(x, (int, float))]
+        done = certified.get(unit)
+        out[unit] = {
+            "title": state.get("title"),
+            "stage": unit_stage(state),
+            "started_at": started[unit],
+            "certified_at": done,
+            "design_blocking": len(checks[0]["blocking"]) if checks else None,
+            "first_review_blocking": first,
+            "review_rounds": len(rounds),
+            "lines": lines,
+            "first_review_per_kloc": round(first * 1000.0 / lines, 1) if first is not None and lines else None,
+            "hours_to_clean": round((ts_epoch(done) - ts_epoch(started[unit])) / 3600.0, 1) if done else None,
+            "test_minutes": round(sum(seconds) / 60.0, 1) if seconds else None,
+        }
+    return out
+
+
+def mean_of(values):
+    values = [v for v in values if v is not None]
+    return round(sum(values) / len(values), 1) if values else None
+
+
+def record_metrics(man, rows=None) -> str:
+    """Write this run's measurements beside the project's earlier runs; the path, or the error."""
+    rows = run_metrics(man) if rows is None else rows
+    try:
+        folder = metrics_dir(man)
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / ("%s.json" % man["run_id"])
+        doc = {"run_id": man["run_id"], "repo": man["repo"], "recorded_at": now_ts(), "units": rows}
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(doc, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(str(tmp), str(path))
+        return str(path)
+    except (OSError, Operational) as exc:
+        return "NOT RECORDED: %s" % exc
+
+
+def measured_units(man, rows) -> list:
+    """Every measured unit of this project, earlier runs first, then this run's."""
+    found = {}
+    folder = metrics_dir(man)
+    for path in sorted(folder.glob("*.json")) if folder.is_dir() else []:
+        if path.name == TRIALS_FILE or path.stem == man["run_id"]:
+            continue
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        for unit, row in (doc.get("units") or {}).items():
+            found[(doc.get("run_id") or path.stem, unit)] = row
+    for unit, row in rows.items():
+        found[(man["run_id"], unit)] = row
+    return list(found.values())
+
+
+def read_trials(man) -> list:
+    path = metrics_dir(man) / TRIALS_FILE
+    if not path.exists():
+        return []
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except ValueError:
+        raise Operational("REFUSED", "%s is not readable JSON; repair or remove it" % path)
+
+
+def trial_verdict(trial, measured) -> dict:
+    """KEEP or REVERT once enough units that started after the change have come clean.
+
+    Before: the last units certified before the change. After: the first units started after
+    it. A unit in flight when the change was made counts on neither side. Lower is better
+    for every metric a trial may name.
+    """
+    metric, wanted, since = trial["metric"], trial["units"], trial["started_at"]
+    before = sorted(
+        (r for r in measured if r.get(metric) is not None and r.get("certified_at") and r["certified_at"] <= since),
+        key=lambda r: r["certified_at"],
+    )[-wanted:]
+    after = sorted(
+        (r for r in measured if r.get(metric) is not None and r.get("certified_at") and r["started_at"] > since),
+        key=lambda r: r["certified_at"],
+    )[:wanted]
+    baseline, result = mean_of(r[metric] for r in before), mean_of(r[metric] for r in after)
+    if len(after) < wanted:
+        word = "RUNNING"
+    elif baseline is None:
+        word = "NO_BASELINE"
+    else:
+        word = "KEEP" if result < baseline else "REVERT"
+    return dict(trial, verdict=word, baseline=baseline, baseline_units=len(before),
+                result=result, measured_units=len(after))
+
+
+def cmd_metrics(args):
+    """The run's three numbers per unit, and the verdict of each process change on trial."""
+    man = load_manifest(args.run_id)
+    rows = run_metrics(man)
+    body = {
+        "units": rows,
+        "averages": {
+            name: mean_of(row[name] for row in rows.values())
+            for name in ("first_review_blocking",) + TRIAL_METRICS
+        },
+        "trials": [trial_verdict(t, measured_units(man, rows)) for t in read_trials(man)],
+    }
+    if args.record:
+        body["recorded"] = record_metrics(man, rows)
+    return "METRICS", body
+
+
+def cmd_trial(args):
+    """Put one process change on trial: it is kept only if the next units measure better."""
+    man = load_manifest(args.run_id)
+    name, change = args.name.strip(), args.change.strip()
+    if not name or not change:
+        raise Operational("REFUSED", "--name and --change must say what was changed")
+    rows = run_metrics(man)
+    measured = measured_units(man, rows)
+    trials = read_trials(man)
+    if any(t["name"] == name for t in trials):
+        raise Operational("REFUSED", "a trial named %r is already on record" % name)
+    running = [t["name"] for t in trials if trial_verdict(t, measured)["verdict"] == "RUNNING"]
+    if len(running) >= 3:
+        raise Operational(
+            "TRIAL_LIMIT",
+            "three process changes are already on trial (%s); more at once and no number says "
+            "which one worked. Wait for a verdict: plan-guard.py metrics --run-id %s"
+            % (", ".join(running), args.run_id),
+            {"running": running},
+        )
+    trial = {"name": name, "change": change, "metric": args.metric, "units": args.units,
+             "started_at": now_ts(), "run_id": args.run_id}
+    folder = metrics_dir(man)
+    folder.mkdir(parents=True, exist_ok=True)
+    record_metrics(man, rows)
+    path = folder / TRIALS_FILE
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(trials + [trial], indent=1) + "\n", encoding="utf-8")
+    os.replace(str(tmp), str(path))
+    append_log(args.run_id, "decision", "process change on trial: %s (%s over the next %d units)"
+               % (name, args.metric, args.units), because=change)
+    return "TRIAL_STARTED", trial_verdict(trial, measured)
+
+
 def cmd_status(args):
     man = load_manifest(args.run_id)
     repo = Path(man.get("head_worktree") or man["repo"])
@@ -6828,6 +7364,7 @@ def cmd_status(args):
         body["in_flight"] = sorted(uid for uid, state in states.items() if is_in_flight(state))
     body["equip"] = equip_view(man)
     body["driver_fixes"] = fix_summaries(man)
+    body["gates"] = man.get("gates") or []
     return "STATUS", body
 
 
@@ -8832,14 +9369,15 @@ def build_parser():
     p.set_defaults(func=cmd_findings)
 
     spawn_help = (
-        "register a review, repair, takeover or verify agent before it runs; prints "
+        "register a review, repair, takeover or verify agent before it runs, or a design "
+        "reviewer before the build (--role design, counted apart); prints "
         "SPAWNED with the counts and the reviews left before the round cap, or refuses "
         "with LOOP_STOPPED / REFUSED and the recovery"
     )
     p = sub.add_parser("spawn", help=spawn_help, description=spawn_help)
     p.add_argument("--run-id", required=True)
     p.add_argument("--unit", required=True)
-    p.add_argument("--role", required=True, choices=SPAWN_ROLES)
+    p.add_argument("--role", required=True, choices=SPAWN_ROLES + ("design",))
     p.add_argument("--agent", help="the spawned agent's id")
     p.add_argument("--step", type=int, help="the step the exceptional role was resolved at; required for a takeover")
     p.add_argument("--note")
@@ -8850,6 +9388,16 @@ def build_parser():
         "LOOP_STOP route escalate, before the takeover is spawned); logs a decision, the "
         "loop stays halted"
     )
+    check_help = (
+        "record what the design reviewers (spawn --role design) submitted on a unit's design note: "
+        "DESIGN_CLEAR opens building, DESIGN_FINDINGS names what the note must settle first"
+    )
+    p = sub.add_parser("design-check", help=check_help, description=check_help)
+    p.add_argument("--run-id", required=True)
+    p.add_argument("--unit", required=True)
+    p.add_argument("--note", required=True, help="the design note the reviewers read")
+    p.set_defaults(func=cmd_design_check)
+
     p = sub.add_parser("design-review", help=design_help, description=design_help)
     p.add_argument("--run-id", required=True)
     p.add_argument("--unit", required=True)
@@ -9035,6 +9583,27 @@ def build_parser():
     )
     p.add_argument("--file", required=True)
     p.set_defaults(func=cmd_check_workflow)
+
+    metrics_help = (
+        "per unit: blocking findings of the first review per 1000 lines, hours from start to "
+        "certified, recorded test minutes; and KEEP, REVERT or RUNNING for each process change on trial"
+    )
+    p = sub.add_parser("metrics", help=metrics_help, description=metrics_help)
+    p.add_argument("--run-id", required=True)
+    p.add_argument("--record", action="store_true", help="also write them to the project's metrics folder")
+    p.set_defaults(func=cmd_metrics)
+
+    trial_help = (
+        "put a process change (a skill, brief, check or config change) on trial: metrics says KEEP "
+        "or REVERT once that many units started after it have come clean"
+    )
+    p = sub.add_parser("trial", help=trial_help, description=trial_help)
+    p.add_argument("--run-id", required=True)
+    p.add_argument("--name", required=True)
+    p.add_argument("--change", required=True, help="what was changed, and where")
+    p.add_argument("--metric", required=True, choices=TRIAL_METRICS)
+    p.add_argument("--units", type=int, default=DEFAULT_TRIAL_UNITS)
+    p.set_defaults(func=cmd_trial)
 
     p = sub.add_parser("status", help="dump run state")
     p.add_argument("--run-id", required=True)

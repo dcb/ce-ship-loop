@@ -1,6 +1,6 @@
 # Run tooling: measure the run, and build the project's own tools
 
-`ship-loop` Step 2 and the between-rounds step read this file. It applies to every project, in any language. The skill ships only the generic helpers in `ship-loop/tools/bin/`: `cpu`, `waitfor`, `show`, `replace`, `mine` and `breakred`, and the driver's tools: `ship-commit`, `reaccept`, `standalone-check`, `review-round`, `quality-legs` and `brief-fill` (section 9). Everything project-specific in this file is something **you build for the project you are in**, in its own tools folder, in its own languages and conventions. The project's rules (languages allowed, host limits, what may be installed) bind these tools like any other code. A new technology that the project's rules say needs the user's yes still needs it.
+`ship-loop` Step 2 and the between-rounds step read this file. It applies to every project, in any language. The skill ships only the generic helpers in `ship-loop/tools/bin/`: `cpu`, `waitfor`, `show`, `replace`, `mine` and `breakred`, and the driver's tools: `ship-commit`, `reaccept`, `standalone-check`, `review-round`, `quality-legs`, `brief-fill` and `ci-status` (section 9). Everything project-specific in this file is something **you build for the project you are in**, in its own tools folder, in its own languages and conventions. The project's rules (languages allowed, host limits, what may be installed) bind these tools like any other code. A new technology that the project's rules say needs the user's yes still needs it.
 
 **Why this file exists.** In a measured run of 785 agents over 19 hours:
 - every tool call re-read about 75 k tokens of context;
@@ -139,7 +139,7 @@ Write every brief to a file, and spawn the agent with one line that names the fi
    - don't edit lint or analysis config to pass a check;
    - run **finish** at the end.
 3. Then the task: the packet path, the claim rule, and the checks to run before reporting (`ship-unit` Step 4).
-4. **The closing line, on every brief template** (builder, repair, review, takeover, verify, scout, unit orchestrator): "Return at most 15 lines; the detail goes in your result/findings file." The driver reads a file only when a summary is not enough. Templates: `references/` (`role-briefs`, `review-brief`, `takeover-brief`, `unit-orchestrator-brief`, `design-note-template`).
+4. **The closing line, on every brief template** (builder, repair, review, takeover, verify, scout, unit orchestrator): "Return at most 15 lines; the detail goes in your result/findings file." The driver reads a file only when a summary is not enough. Templates: `references/` (`role-briefs`, `review-brief`, `design-review-brief`, `takeover-brief`, `unit-orchestrator-brief`, `design-note-template`).
 
 The same table and rules go into review and repair briefs. A reviewer that has a lookup tool reads the code in fewer calls than one that greps.
 
@@ -180,6 +180,7 @@ Each is a bash script in `ship-loop/tools/bin/`; each prints a usage text with `
 | `standalone-check` | `standalone-check --units "U1 U2" [--rev HEAD] [--times FILE --prev FILE]` | the clean-worktree check after a commit, and the CI timing at an area check: a detached worktree, the configured steps with seconds, the restore always run, the worktree removed |
 | `review-round` | `review-round --run-id R --unit U --round N --lens L [--lens L...] [--model-note TEXT]` | the unit's diff (generated paths left out), the interdiff from round 2, and one keyed brief per lens from `references/review-brief.md` (placing the Test discipline from `ship-unit` and each lens's key in its own brief only) |
 | `brief-fill` | `brief-fill TEMPLATE --out FILE [--role builder --run-id R --unit U] [--set N=V] [--file N=PATH] [--list N=GLOB] [--flag F]` | fills placeholders, `@@if` blocks and file lists. Give the role (`builder` or `repair`), run and unit for checklist rows. Missing values and unused options refuse the brief. |
+| `ci-status` | `ci-status [BRANCH]` | the `gh run list` and `gh run view` calls that say whether the branch is green: one JSON line for the newest commit whose runs have all finished, with the failed job names |
 | `quality-legs` | `quality-legs --run-id R --unit U --rigor L [--equivalents FILE] [--width N] [--legs LIST]` | the four quality-run commands, each leg's `.out` and `.json`, and `quality.json`. It does not record: `plan-guard.py quality` is one round per call, so the driver records once per real round |
 
 Keys in `.plan-guard.conf` default to empty and may use one pair of quotes. The environment
@@ -189,6 +190,13 @@ wins except for candidate and reaccept commands, which the controller reads dire
 |---|---|
 | `GENERATED_PATHS` | comma-separated globs of generated files (fnmatch: `*` crosses `/`; a glob ending in `/` is a directory). `review-round` leaves them out of the diff; `quality-run.py` leaves them out of mutation, dry and crap, so a language whose only changed files are generated is not "missing coverage tooling". When unset, `AUTO_ALLOW_GENERATED` is used. |
 | `REVIEW_CHECKLIST` | Repo-relative file, one row per line. Include untagged rows and rows whose `(applies: src/**, web/*.ts)` globs match a declared or claimed path from the repo root. Only `**` crosses directories. A missing configured file blocks brief generation. |
+| `CANDIDATE_GAP_REASON` | Why this project has no `CANDIDATE_CHECK_COMMAND`. Without the command or this reason, a run locked with the `candidate` gate starts no unit. |
+| `CI_STATUS_COMMAND` | Prints one JSON line, `{"state": "green"\|"red"\|"pending"\|"none", "sha", "failed": [job names], "url"}`, for the newest commit of the branch whose CI runs have all finished. Unset, `tools/bin/ci-status` asks GitHub when the repo has `.github/workflows`. Any other answer, a failure or 120 s of silence is `CI_UNKNOWN`, never green. |
+| `CI_GAP_REASON` | Why this run has no CI to ask (no service, or the user said no pushes). Turns the `ci` gate off. |
+| `CI_MAX_UNITS_BEHIND` | How many committed units may wait for their first CI run before `packet` starts no new one (default 2). |
+| `DESIGN_REVIEW` | `on` by default: nothing is claimed or reviewed as code until `design-check` is clear. `off` for a project whose units have no design to review. |
+| `DESIGN_REVIEWERS` | Reviewers the first design check of a unit needs (default 2); a corrected note needs one. |
+| `METRICS_DIR` | Where `metrics` and `trial` keep a project's numbers across runs (default `~/.local/state/ship-loop/metrics/<project>`; the environment's `SHIP_LOOP_METRICS_DIR` wins). |
 | `CANDIDATE_SETUP` | Optional `sh -c` before the check, e.g. `cp "$CANDIDATE_SOURCE/.test-env" .` for ignored inputs. Use only disposable resources. A failure stops the commit. |
 | `CANDIDATE_CHECK_COMMAND` | Run via `sh -c` at a clean detached candidate's root under `SCRATCH_DIR`. Both steps get `CANDIDATE_BASE`, `CANDIDATE_COMMIT`, `CANDIDATE_TREE` and the original checkout `CANDIDATE_SOURCE`. Only exit 0 passes. The hook requires the same unit, parent, tree, command and config. For driver fixes, `ship-commit --unit FIX-<n>` takes only the recorded paths. Exceptions are overrides and emergency `fix-commit --no-candidate "<why>"`, logged and audited. |
 | `REACCEPT_LIST_COMMAND` | From the repo root, print one affected entry per line for `REACCEPT_BASE..REACCEPT_REV`. Empty base requests the full list. A failed command or empty full list blocks progress. Set both reaccept keys or neither. |

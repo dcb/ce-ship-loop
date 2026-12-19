@@ -253,13 +253,23 @@ writes the unit's brief by copying the plan verbatim. **Read the packet from dis
 even if you think you know the unit: a remembered spec is the drift. Refusals print their
 recovery: `BLOCKED` (unmet dependency; `allow-dependency` only for a deliberate order,
 audited), `CHECKPOINT_NEEDED` (the previous area has not been tested end to end yet, `ship-loop` Step 5),
-`ESCALATE` (drift budget spent: take the unit over, or it is a blocker).
+`ESCALATE` (drift budget spent: take the unit over, or it is a blocker), `CI_RED`, `CI_NOT_RUN`,
+`CI_STALE` and `CANDIDATE_CHECK_MISSING` (`ship-loop` Step 2 item 5: the branch's CI is repaired or
+caught up, and the commit check is set, before a new unit starts; report them to the driver).
 
 Then the **design note** (`ship-loop` Step 3, from
 `ship-loop/references/design-note-template.md`: data, states, edges, stated business rules,
 and the traps checklist answered for this unit), unless the unit is trivial. You write it in
-standalone mode and for a critical unit. Restate in one line what the
-unit ships and which files it touches, and continue.
+standalone mode and for a critical unit.
+
+Then **have the note reviewed before anything is built** (`ship-loop` Step 3): two design
+reviewers (`data`, `failure`; `usability` too when a person sees the result), each registered
+with `plan-guard.py spawn --run-id <id> --unit <U> --role design` and briefed from
+`ship-loop/references/design-review-brief.md`; they submit their findings;
+`plan-guard.py design-check --run-id <id> --unit <U> --note <path>`. Correct the note for each
+blocking finding and have one new reviewer read the corrections, until `DESIGN_CLEAR`. `claim`
+answers `DESIGN_NOT_REVIEWED` before that. Restate in one line what the unit ships and which
+files it touches, and continue.
 
 # Step 4: build
 
@@ -561,7 +571,8 @@ driver).
 
    A missing token goes back to Step 6, never `--no-verify`. A deliberate exception to
    verdict and candidate checks uses `plan-guard.py override --run-id <id> --unit <U> --reason "<why>"`,
-   which the audit reports. **Never push or create a remote** unless the user says so.
+   which the audit reports. **Never push or create a remote** unless the user says so; when
+   they did, push after the commit, because the CI gate counts the units CI has not seen.
    Never touch the plan file; a scope change is `relock --acknowledge`.
 
 # Step 9: close out

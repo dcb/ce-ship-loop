@@ -23,6 +23,7 @@ driver's. Repo {{REPO}}, run dir {{RUN_DIR}}, skills {{SHIP_LOOP}}.
 
 ## You own (judgment)
 Write critical notes yourself from `references/design-note-template.md`. Before building,
+have the note reviewed until `design-check` answers `DESIGN_CLEAR` (ship-unit Step 3), and
 check each note's traps and query inventory. For each risky write verify the competing
 event, lock and connection order on both paths and older-server behaviour. Trace every
 refusal from error number through web mapping to exact text and next action.

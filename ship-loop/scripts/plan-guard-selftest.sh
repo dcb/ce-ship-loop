@@ -2,6 +2,8 @@
 # End-to-end test for plan-guard.py. Creates throwaway git repos under $TMPDIR and
 # asserts the status word and exit code of every gate, including every refusal.
 set -eu
+# The CI and design gates are covered by tests/test_plan_guard_gates.py; the runs locked here do without them.
+export PLAN_GUARD_GATES=none
 
 GUARD="$(cd "$(dirname "$0")" && pwd)/plan-guard.py"
 # Where a synced CE tree actually is, resolved the same way the controller
@@ -4101,10 +4103,10 @@ PLAN_GUARD_NOW=yesterday expect REFUSED 1 -- "$PY" "$GUARD" status --run-id ord-
 expect RELEASED 0 -- "$PY" "$GUARD" release --all --repo "$ORD"
 
 # --help of the new commands
-for c in spawn design-review claim claims; do
+for c in spawn design-review design-check metrics trial claim claims; do
   "$PY" "$GUARD" "$c" --help >"$WORK/help-$c.txt" 2>&1 || fail "help: $c --help failed"
 done
-grep -q -- "--role {review,repair,takeover,verify}" "$WORK/help-spawn.txt" || fail "help: spawn lists its roles"
+grep -q -- "--role {review,repair,takeover,verify,design}" "$WORK/help-spawn.txt" || fail "help: spawn lists its roles"
 grep -q -- "--release" "$WORK/help-claim.txt" || fail "help: claim shows --release"
 "$PY" "$GUARD" status --help | grep -q -- "--order" || fail "help: status shows --order"
 "$PY" "$GUARD" findings --help | grep -q "LOOP_STOP" || fail "help: findings names LOOP_STOP"

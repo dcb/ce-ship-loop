@@ -220,7 +220,9 @@ wrote themselves or a one-unit change; it is logged and shown in the audit.
    area of more than `AREA_MAX_UNITS` units (default 12): split it in the plan (an
    `**Area:**` field per unit, or `## ` headings under `## Implementation Units`) so each
    area is small enough to finish and test end to end before the next one builds on it.
-   A large plan is many areas, not large areas.
+   A large plan is many areas, not large areas. The reply lists the run's **gates**
+   (`ci`, `design`, `candidate`): item 5 sets up what the first and the last need, Step 3
+   is the second. A run locked before a gate existed runs without it.
 3. **What is shipped** comes from git (`Plan-Unit:` trailers, `plan-guard.py audit`),
    never from the plan body. Skip shipped units. The plan file is read-only during the
    run: progress lives in commits; a scope change goes through `relock`.
@@ -235,9 +237,21 @@ wrote themselves or a one-unit change; it is logged and shown in the audit.
      and passes on correct code) before any unit relies on it;
    - the project tools of section 2 (lookup, impact-aware test runner, finish, throwaway
      databases), built by a `builder` and reviewed by you;
+   - **the commit check** (`CANDIDATE_CHECK_COMMAND`): the command CI runs for a push
+     (lint, build, the fast tests; under ten minutes). `ship-commit` runs it on a clean
+     checkout of the exact tree before every commit. Without it no unit starts
+     (`CANDIDATE_CHECK_MISSING`); a project with nothing to run says why in
+     `CANDIDATE_GAP_REASON`;
+   - **CI**: ask the user once, with the plan check, whether the run may push its branch.
+     Yes: push after every commit, and before the first unit when the branch is new. No:
+     `CI_GAP_REASON=<their words>`. `packet` starts no new unit while the branch's newest
+     finished CI run is red (`CI_RED`), while units are committed and CI never ran
+     (`CI_NOT_RUN`), or while more than `CI_MAX_UNITS_BEHIND` (2) committed units have
+     not been through it (`CI_STALE`). A red run is repaired before any other work, as a
+     driver fix. State comes from `tools/bin/ci-status` (GitHub) or `CI_STATUS_COMMAND`;
    - `plan-guard.py equip-check --run-id <id> --sample <a file the plan changes> --measure`;
    - the brief template of section 7, as a file every brief starts from, and the
-     templates in `references/` (`review-brief`, `takeover-brief`,
+     templates in `references/` (`review-brief`, `design-review-brief`, `takeover-brief`,
      `unit-orchestrator-brief`, `role-briefs`, `design-note-template`), filled by
      `review-round` and `tools/bin/brief-fill`; each ends with "Return at most 15 lines; the
      detail goes in your result/findings file.";
@@ -271,6 +285,23 @@ migrations, anything that deletes) get rigor `critical`; the unit orchestrator w
 the `orchestrator` model and reads every line of their diff. Other units' notes may be
 drafted by a `builder` from the plan; the unit orchestrator checks them before the build starts. A builder
 that finds the note cannot be built as written stops and reports; it does not choose.
+
+**The note is reviewed before anything is built from it.** A finding in a note costs a
+paragraph; the same finding in code costs a review round, a repair and a re-test.
+
+1. Two reviewers in clean contexts read the note and the code it builds on: `data` (the
+   statements, keys, concurrent writers, migrations) and `failure` (states, retries,
+   crashes, refusals, who may reach what). A unit with anything a person sees adds
+   `usability`. Register each with `plan-guard.py spawn --run-id <id> --unit <U> --role design`
+   and put the key it prints in a brief from `references/design-review-brief.md`. Each
+   reviewer submits its own findings.
+2. `plan-guard.py design-check --run-id <id> --unit <U> --note <path>`. `DESIGN_FINDINGS`:
+   the note's author corrects the note for each blocking finding (the note, never code),
+   one new reviewer reads the corrections, and the check runs again. `DESIGN_CLEAR`: the
+   builder starts, from the note as it is now.
+3. Until the check is clear, `claim` and the code review's `spawn` answer
+   `DESIGN_NOT_REVIEWED`. Trivial units are exempt. `DESIGN_REVIEW=off` turns the gate off
+   for a project; log why.
 
 ## Step 4: ship each unit through `ship-unit`
 
@@ -340,7 +371,9 @@ What stays yours:
 
 ## Step 5: area check, then go on
 
-When the last unit of an area is committed:
+When the last unit of an area is committed, push (when the run may) and wait for CI with
+`waitfor`: the checkpoint is refused until a green CI run holds every unit of the area
+(`CI_NOT_GREEN`). Then:
 
 1. **Test the area yourself.** In a clean worktree of `HEAD`, run the acceptance command
    for the scheduled checks. With `REACCEPT_FULL_AT=run`, intermediate checkpoints
@@ -439,7 +472,21 @@ read, not a way to get green.
 
 ## Between rounds: measure and improve the run
 
-After each round of reports, `run-tooling.md` section 1: run `tools/bin/mine` on the
+**Three numbers per unit are the target**: blocking findings in the first code review per
+1,000 lines added, hours from start to certified, and test minutes. The controller keeps
+them from its own record: `plan-guard.py metrics --run-id <id>`, written to the project's
+metrics folder at every `packet` and checkpoint, so they outlive the run and the next run
+starts with a baseline. Read them once per round; report them at each area check.
+
+**A process change is a trial, and a trial that does not measure better is undone.** Before
+you change a skill's text, a brief, a check, the checklist or the config during a run:
+`plan-guard.py trial --run-id <id> --name "<short>" --change "<what, where>" --metric <first_review_per_kloc|hours_to_clean|test_minutes> [--units 3]`.
+`metrics` compares the units started after the change with the last ones certified before
+it. `KEEP`: it stays. `REVERT`: undo it in the same round and log that; a change that did
+not move its number is cost. At most three trials run at once (`TRIAL_LIMIT`): more, and no
+number says which one worked. A change you cannot name a number for waits until the run ends.
+
+For the cost of the run itself, `run-tooling.md` section 1: run `tools/bin/mine` on the
 round's transcripts with `--compare`; it also writes the report's **Cost** section (tokens,
 turns, median context and an estimated cost per model and per agent, and your share of the
 total). Act on each proposal (a tool, a brief line, a hook rewrite, a background wait) and on
@@ -492,6 +539,8 @@ between two steps); a test that uses a shared login, database or state.
      provider, model and effort it ran on (or "same-provider: no second provider here"),
      whether the design was the cause, and its verify result; findings accepted without a fix and why;
    - acceptance results per unit and area: what was measured, on what data;
+   - `plan-guard.py metrics --run-id <id> --record`: the three numbers per unit and their
+     averages, and each process change on trial with its verdict and what you did about it;
    - failing tests or checks, reported as failing, with their output;
    - what could not be verified and why; whether the run was local-only.
 

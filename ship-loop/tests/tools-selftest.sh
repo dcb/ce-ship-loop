@@ -6,6 +6,8 @@
 # TOOLS_BIN points the test at another copy of the commands (used to check
 # that every case can fail: break a copy, run the test against it).
 set -u
+# The CI and design gates are covered by tests/test_plan_guard_gates.py; the runs locked here do without them.
+export PLAN_GUARD_GATES=none
 here=$(cd "$(dirname "$0")" && pwd)
 BIN="${TOOLS_BIN:-$here/../tools/bin}"
 BIN=$(cd "$BIN" && pwd)

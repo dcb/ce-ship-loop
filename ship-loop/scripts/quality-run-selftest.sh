@@ -6,6 +6,8 @@
 #   quality-run-selftest.sh            the offline selftest
 #   quality-run-selftest.sh --smoke    run the real tools if installed, else say skipped
 set -eu
+# The CI and design gates are covered by tests/test_plan_guard_gates.py; the runs locked here do without them.
+export PLAN_GUARD_GATES=none
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 RUNNER="$HERE/quality-run.py"

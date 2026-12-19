@@ -107,6 +107,8 @@ class Harness(unittest.TestCase):
                 "SHIP_LOOP_RUNS_ROOT": str(self.runs),
                 # status --order reads a CPU pool: our own, never a live build's.
                 "CPU_POOL_DIR": str(self.tmp / "cpu-pool"),
+                # the CI and design gates have their own module (test_plan_guard_gates)
+                "PLAN_GUARD_GATES": "none",
             }
         )
         for name in ("GIT_DIR", "PLAN_GUARD_NOW", "PLAN_GUARD_CPU_CMD", "PLAN_GUARD_QUALITY_CMD", "CPU_AFFINITY"):
@@ -119,6 +121,7 @@ class Harness(unittest.TestCase):
         if self.base_conf:
             self.write(".plan-guard.conf", self.base_conf)
         self.commit("base")
+        self.before_lock()
         proc = self.guard(
             "lock", "--run-id", RUN, "--plan", "docs/plan.md", "--repo", str(self.repo), *self.plan_check_args()
         )
@@ -127,6 +130,9 @@ class Harness(unittest.TestCase):
         self.assertEqual(proc[0], "PREPARED", proc)
 
     # ------------------------------------------------------------ plumbing
+
+    def before_lock(self):
+        """For a subclass whose run is locked differently (its gates, its clock)."""
 
     def plan_check_args(self):
         """A plan check the user approved, outside the repo, as `lock` wants it."""
