@@ -83,6 +83,22 @@ class Planning(GatesHarness):
         bad = PLAN.replace("Dependencies:** U1", "Dependencies:** U1–U7")
         self.assertIn("list dependencies", str(self.preflight(bad)[1]["problems"]))
 
+    def test_test_plan_preserves_parallel_and_exclusive_work(self):
+        record = {"units": {uid: dict(fast="rule", integration="db", basis="fixture",
+                                      critical=False, fast_s=2, integration_s=20, mutation_s=310)
+                            for uid in ("U1", "U2")},
+                  "exit": [dict(name=lane, lane=lane, seconds=n) for lane, n in
+                           (("database", 900), ("browser", 200), ("exclusive", 60))]}
+        def check():
+            return self.preflight(PLAN, "--test-plan", self.reviews(record)[1])
+        report = check()[1]["test_forecast"]
+        self.assertEqual((report["parallel_exit_seconds"], report["serial_exit_seconds"]), (960, 1160))
+        self.assertEqual(len(report["warnings"]), 2)
+        record["units"]["U1"]["mutation_s"] = 0
+        self.assertIn("mutation_gap", check()[3])
+        del record["units"]["U1"]
+        self.assertIn("missing or obsolete", check()[3])
+
     def test_lock_resume_and_changed_relock(self):
         record = self.evidence()
         lock = ["lock", "--plan", "docs/new.md", "--run-id", "second", *self.plan_check_args()]

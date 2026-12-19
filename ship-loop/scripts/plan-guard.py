@@ -2909,6 +2909,57 @@ def planning_report(repo, plan, text, parsed):
     return {"problems": problems, "coverage": coverage, "areas": areas}
 
 
+def test_template(parsed):
+    return {"units": {uid: dict(fast="", integration="", basis="", critical=None,
+                                fast_s=None, integration_s=None, mutation_s=None)
+                      for uid in parsed["units"]},
+            "exit": [{"name": "", "lane": "", "seconds": None}]}
+
+
+def test_forecast(parsed, spec):
+    def require(ok, message):
+        if not ok:
+            raise Operational("REFUSED", "test plan: " + message)
+
+    def seconds(n):
+        return type(n) is int and n >= 0
+
+    def named(s):
+        return isinstance(s, str) and bool(s.strip())
+
+    require(isinstance(spec, dict) and isinstance(spec.get("units"), dict), "expected units object")
+    units = spec["units"]
+    diff = sorted(set(units) ^ set(parsed["units"]))
+    require(not diff, "missing or obsolete units " + ", ".join(diff))
+    totals, warnings = {}, []
+    for uid, row in units.items():
+        require(isinstance(row, dict) and all(named(row.get(k)) for k in ("fast", "integration", "basis")),
+                uid + " needs fast, integration and basis")
+        require(type(row.get("critical")) is bool, uid + " needs critical true or false")
+        keys = ("fast_s", "integration_s", "mutation_s")
+        require(all(seconds(row.get(k)) for k in keys) and row["fast_s"] > 0, uid + " invalid seconds")
+        require(row["mutation_s"] or named(row.get("mutation_gap")), uid + " needs mutation_gap")
+        limit = 900 if row["critical"] else 300
+        if row["mutation_s"] > limit:
+            warnings.append("%s mutation exceeds %ds" % (uid, limit))
+        totals[uid] = sum(row[k] for k in keys)
+    lanes = dict.fromkeys(("database", "browser", "static", "deploy", "exclusive"), 0)
+    require(isinstance(spec.get("exit"), list) and spec["exit"], "list final checks")
+    names = set()
+    for check in spec["exit"]:
+        require(isinstance(check, dict) and named(check.get("name")) and check["name"] not in names,
+                "missing or duplicate final check")
+        names.add(check["name"])
+        require(named(check.get("lane")) and check["lane"] in lanes and seconds(check.get("seconds"))
+                and check["seconds"] > 0, "invalid lane or seconds for " + check["name"])
+        lanes[check["lane"]] += check["seconds"]
+    wait = lanes["exclusive"] + max(v for k, v in lanes.items() if k != "exclusive")
+    if wait >= 1800:
+        warnings.append("final wait reaches 30 minutes")
+    return dict(unit_seconds=totals, mutation_seconds=sum(row["mutation_s"] for row in units.values()),
+                lanes=lanes, serial_exit_seconds=sum(lanes.values()), parallel_exit_seconds=wait, warnings=warnings)
+
+
 def cmd_preflight(args):
     plan = Path(args.plan).resolve()
     if not plan.is_file():
@@ -2917,7 +2968,12 @@ def cmd_preflight(args):
     data = plan.read_bytes()
     text = data.decode("utf-8")
     parsed = parse_plan(text)
+    if args.test_template:
+        print(json.dumps(test_template(parsed), indent=2))
+        return 0
     report = planning_report(repo, plan, text, parsed)
+    if args.test_plan:
+        report["test_forecast"] = test_forecast(parsed, read_json_file(Path(args.test_plan)))
     limit = unit_max_lines(repo)
     report["plan_digest"] = sha256_bytes(data)
     report["limit"] = limit
@@ -9823,6 +9879,8 @@ def build_parser():
     p = sub.add_parser("preflight", help="read-only plan checks, coverage and cuts before review")
     p.add_argument("--plan", required=True)
     p.add_argument("--reviews", help="validate final review evidence without starting a build")
+    p.add_argument("--test-template", action="store_true", help="print empty test plan JSON")
+    p.add_argument("--test-plan", help="validate test design and forecast final wait from JSON")
     p.set_defaults(func=cmd_preflight)
 
     p = sub.add_parser("lock", help="hash and lock a plan for a run")

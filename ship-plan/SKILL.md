@@ -12,6 +12,38 @@ unless the user authorizes editing the original. For read-only requests report e
 Keep the original plan directory so relative links resolve. Never lock, build, push,
 change a spec or grant permission. Stop on a spec gap and propose the decision separately.
 
+## Test design and cost
+
+On a rerun use the latest proposal, including its existing check and reviews.
+If closure already ran, always perform this test planning pass first, then report
+the outstanding IDs and stop. Never reopen reviews, rewrite evidence, edit the
+reviewed plan or change its digest for this pass. If asked only for test planning,
+stop after this pass. For a new plan run this after slicing, before review.
+
+For multi-unit work create or update `<plan-slug>-tests.json` beside the plan.
+Run `python3 ../ship-loop/scripts/plan-guard.py preflight --plan <absolute-path> --test-template`
+from this skill directory to print a starter JSON document.
+Preserve estimates for unchanged units. Give each unit:
+
+- `fast` naming a cheap deterministic test, the fault it catches and the logic
+  separated from storage, clocks or remote calls. Include the failing case first.
+- `integration` naming the real boundary, isolation and fixture reset. State why
+  if inapplicable. Keep transaction, permission and race proofs on real infrastructure.
+- `basis` citing measured comparable tests or an explicit assumption to calibrate.
+  Never invent timings. Specify tooling and a representative ten-site mutation sample.
+- Estimate seconds for fast checks, integration and mutation including setup.
+  Mark critical units explicitly. Give a `mutation_gap` reason for zero mutation seconds.
+  Target 300 seconds for normal mutation and 900 for critical. Keep expensive
+  survivors visible. Split or flag excess cost without dropping required tests.
+
+List final checks once under `exit` with name, seconds and lane. Allowed lanes
+are database, browser, static, deploy and exclusive. Count performance tests as
+exclusive. Keep shared fixtures in one lane. Forecast the final wait as longest
+parallel lane plus exclusive work. Aim below 1,800 seconds. Report contention
+and deferred mutation separately. Include prerequisites in the check names.
+Validate with the same command replacing `--test-template` with `--test-plan <absolute-json-path>`. Report overruns,
+assumptions, the slowest units and suggested cuts. This is a forecast only.
+
 ## 1. Recover existing work
 
 Use `<plan-slug>-check.md` and `<plan-slug>-reviews.json` alongside the plan, or
@@ -46,7 +78,8 @@ dependency explicitly, including other steps as `S2U4`. For parallel work put on
 errors. Make every consumer depend on it. Keep serial areas serial.
 Put cheap fixtures and budget checks before their first consumer. Move detailed host
 procedures, rollback and commands to linked unit design notes. Keep prerequisites,
-ownership and observable acceptance in the plan. Re-run preflight until structural
+ownership and observable acceptance in the plan. Complete Test design and cost.
+Re-run preflight until structural
 errors are resolved. Escalate unresolved decisions together.
 
 ## 3. Bound the review
