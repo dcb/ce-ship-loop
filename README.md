@@ -172,3 +172,17 @@ bash ship-models/scripts/ship-models-selftest.sh
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+### Reusing Go mutation baselines
+
+With batch lines and a capped runner, set `MUTATION_PACKAGE_BASELINES=on`
+only for a test command that supports exact package selections. The first
+baseline in each box refreshes the selected packages. Later green selections
+can be reused in the same run with matching compiled dependencies, stack and
+test settings. The command appends the measured seconds for each hit to
+`SHIP_BASELINE_CREDIT` for timeout calibration. If that path is absent, run
+the tests. Mutants always execute tests. Coverage runs cannot certify an
+uninstrumented baseline. Use `--no-cache` to force fresh measurements.
+
+Plan preflight reports historical high-reach lines and missing Go maps under
+`mutation_reach` when `MUTATION_PERTEST_MAP` is configured.

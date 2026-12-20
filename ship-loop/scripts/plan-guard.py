@@ -2869,6 +2869,61 @@ def section_problems(repo, plan, text):
             yield "missing section: %s#%s" % (name, anchor)
 
 
+def mutation_reach(repo, units):
+    """Planning hints only. Old maps are never proof that a test passed."""
+    template = read_repo_config(repo).get("MUTATION_PERTEST_MAP")
+    if not template:
+        return {}
+    report = {}
+    for unit, info in units.items():
+        broad, unknown = [], []
+        for path in info["files"]:
+            if not path.endswith(".go") or path.endswith("_test.go"):
+                continue
+            name = template.replace("{file_sha256}", hashlib.sha256(path.encode()).hexdigest()).replace("{file}", path)
+            try:
+                doc = json.loads((repo / name).read_text())
+                if not isinstance(doc, dict) or doc.get("file", path) != path:
+                    raise ValueError()
+                hits = Counter()
+                for test in doc["tests"].values():
+                    lines = test["lines"]
+                    if not isinstance(lines, list) or not all(type(n) is int and n > 0 for n in lines):
+                        raise ValueError()
+                    hits.update(set(lines))
+                if not hits:
+                    raise ValueError()
+            except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                unknown.append(path)
+                continue
+            # A common constructor must not hide a second hot branch in another function.
+            try:
+                source = (repo / path).read_text().splitlines()
+            except (OSError, UnicodeError):
+                source = []
+            functions = {}
+            name = ""
+            for line, text in enumerate(source, 1):
+                match = re.match(r"^func (?:\([^)]*\) )?(\w+)", text)
+                if match:
+                    name = match[1]
+                functions[line] = name
+            reported = set()
+            for line, count in hits.most_common():
+                if count < 50 or len(reported) >= 5:
+                    break
+                function = functions.get(line, "")
+                if function not in reported:
+                    reported.add(function)
+                    hint = dict(file=path, line=line, historical_tests=count)
+                    if function:
+                        hint["function"] = function
+                    broad.append(hint)
+        if broad or unknown:
+            report[unit] = dict(broad=broad, unmeasured=unknown)
+    return report
+
+
 def planning_report(repo, plan, text, parsed):
     problems = decision_conflicts(repo, text) + list(section_problems(repo, plan, text))
     units = parsed["units"]
@@ -2972,6 +3027,7 @@ def cmd_preflight(args):
         print(json.dumps(test_template(parsed), indent=2))
         return 0
     report = planning_report(repo, plan, text, parsed)
+    report["mutation_reach"] = mutation_reach(repo, parsed["units"])
     if args.test_plan:
         report["test_forecast"] = test_forecast(parsed, read_json_file(Path(args.test_plan)))
     limit = unit_max_lines(repo)

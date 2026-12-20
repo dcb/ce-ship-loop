@@ -36,6 +36,13 @@ Preserve estimates for unchanged units. Give each unit:
   Target 300 seconds for normal mutation and 900 for critical. Keep expensive
   survivors visible. Split or flag excess cost without dropping required tests.
 
+Read preflight’s `mutation_reach` before finalizing estimates. For each broad
+line (at least 50 tests in a historical coverage map), identify the shared
+function, name a focused test that detects a changed branch, and include a
+high-reach site in the sample. Account for the clean baseline separately.
+For unmeasured or new paths, check shared entry points and importers and mark
+the estimate uncertain. Keep real boundary checks. Treat old counts as hints.
+
 List final checks once under `exit` with name, seconds and lane. Allowed lanes
 are database, browser, static, deploy and exclusive. Count performance tests as
 exclusive. Keep shared fixtures in one lane. Forecast the final wait as longest

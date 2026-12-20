@@ -2090,7 +2090,13 @@ def measured_mutation(args) -> int:
                     batch_env = dict(run_env, SHIP_MUTATION_LINES=selected)
                     if baseline_key:
                         baseline_key = hashlib.sha256((baseline_key + ":" + selected).encode()).hexdigest()
-                if path in bkeys:
+                package_baselines = (cap and batch_lines and path.endswith(".go") and args.run_id
+                                     and cache.lookup and conf.get("MUTATION_PACKAGE_BASELINES") == "on")
+                if package_baselines:
+                    # Use exact package selections instead of whole-file timings. Always start live.
+                    batch_env = dict(batch_env, SHIP_PACKAGE_BASELINES="reuse" if real_baseline_ran else "refresh")
+                    real_baseline_ran = True
+                elif path in bkeys:
                     # the baseline is cached by content (bkeys[path]): a box on a new HEAD that left this file and its tests alone
                     # does not time it again. A miss runs it, as before, and records it for the next call and box.
                     hit = cache.get(baseline_key)
