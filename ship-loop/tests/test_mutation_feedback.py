@@ -48,3 +48,28 @@ class PackageBaseline(speed.Repo):
         word, leg = self.run_leg("--no-cache", "--test-command", "tools/example {file}")
         self.assertEqual(word, "RAN", leg)
         self.assertEqual(modes(), ["mode=", "mode="])
+
+
+class Inconclusive(unittest.TestCase):
+    def test_infrastructure_failure_is_never_a_kill(self):
+        from dataclasses import dataclass
+        import contextlib
+        import io
+        from types import SimpleNamespace
+        @dataclass
+        class Verdict:
+            timed_out: bool
+            code: int
+            output: str
+
+        def execute(*args):
+            return args[5].run(None, None, 1)
+        for timed, message, code in [(True, "", 0), (False, "MUTATION_INCONCLUSIVE timeout TestX", 0),
+                                     (False, "--- FAIL: TestX", 1)]:
+            runner = SimpleNamespace(run=lambda *_: Verdict(timed, 1, message))
+            site = SimpleNamespace(line=3, description="> -> >=")
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                result = capped.checked_execute(execute, None, site, None, None, None, runner, None, None, 1, "x.go")
+            self.assertEqual(result.code, code)
+            self.assertFalse(result.timed_out)
+            self.assertEqual("SHIP_UNRESOLVED" in out.getvalue(), code == 0)

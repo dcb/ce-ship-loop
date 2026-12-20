@@ -186,3 +186,13 @@ uninstrumented baseline. Use `--no-cache` to force fresh measurements.
 
 Plan preflight reports historical high-reach lines and missing Go maps under
 `mutation_reach` when `MUTATION_PERTEST_MAP` is configured.
+
+For independent Go tests, enable `MUTATION_TEST_TIMING=on` together with
+`MUTATION_PACKAGE_BASELINES=on`, batch lines and one mutant per line. This
+requires a test command that supports `SHIP_TEST_TIMING=1`. Reserve CPU
+width for compilation separately from test lanes. A width of 16 permits up
+to eight mutation workers with two build threads each. The Mates adapter
+limits concurrent test groups independently using the stack slot count.
+It keeps successful individual baseline times for this run. Mutation
+timeouts remain open in `data.survived` and appear in `data.unresolved`.
+Review those separately before interpreting the score.

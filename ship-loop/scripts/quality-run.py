@@ -1930,7 +1930,13 @@ def measured_mutation(args) -> int:
     budget = args.budget_seconds if args.budget_seconds else pg.mutation_budget(repo)[0]
     plan = width_plan(pg, repo, args)
     workers = plan["workers"]
+    timed_tests = (cap == 1 and batch_lines and args.run_id and cache.lookup and
+                   conf.get("MUTATION_PACKAGE_BASELINES") == "on" and conf.get("MUTATION_TEST_TIMING") == "on")
+    build_threads = 2 if timed_tests and workers >= 2 else 1
+    workers //= build_threads
     env = inner_env(env, workers)
+    if timed_tests:
+        env.update(SHIP_GO_BUILD_THREADS=str(build_threads), SHIP_TEST_LANES=str(max(1, workers // 4)))
     # the pinned tool, or the wrapper that keeps at most `cap` mutants per line (its CLI selects whole lines only)
     prefix = [str(tools / "venv" / "bin" / "python"), str(HERE / "mutator_capped.py")] if cap else [str(mutator)]
     run_env = dict(env, QUALITY_RUN_MAX_PER_LINE=str(cap)) if cap else env
@@ -1970,6 +1976,7 @@ def measured_mutation(args) -> int:
     spent = {"seconds": 0.0, "mutants": 0, "prepare_seconds": 0.0}  # the mutator's own time (baselines included) and the mutants it measured
     started = args.started
     measured = [f for f in targets if f not in done]
+    unresolved = []
     reused_sites, completed_sites = 0, []
     def site_key_for(path, n):
         return hashlib.sha256(("site-v1:%s:%s" % (site_keys[path], n)).encode()).hexdigest()
@@ -2093,8 +2100,10 @@ def measured_mutation(args) -> int:
                 package_baselines = (cap and batch_lines and path.endswith(".go") and args.run_id
                                      and cache.lookup and conf.get("MUTATION_PACKAGE_BASELINES") == "on")
                 if package_baselines:
-                    # Use exact package selections instead of whole-file timings. Always start live.
-                    batch_env = dict(batch_env, SHIP_PACKAGE_BASELINES="reuse" if real_baseline_ran else "refresh")
+                    if timed_tests:
+                        batch_env = dict(batch_env, SHIP_TEST_TIMING="1")
+                    # The timed adapter checks each test. The older adapter refreshes its first selection.
+                    batch_env = dict(batch_env, SHIP_PACKAGE_BASELINES="reuse" if real_baseline_ran or timed_tests else "refresh")
                     real_baseline_ran = True
                 elif path in bkeys:
                     # the baseline is cached by content (bkeys[path]): a box on a new HEAD that left this file and its tests alone
@@ -2128,6 +2137,8 @@ def measured_mutation(args) -> int:
                     cache.put(baseline_key, [path], {"seconds": measured_baseline[1]})
                     seen_before.update(ran=seen_before["ran"] + 1, seconds=round(measured_baseline[1], 1))
             wanted = set(item["lines"])  # the tool prints the file's other sites too (see parse_results)
+            unresolved.extend(json.loads(row[len("SHIP_UNRESOLVED "):]) for row in run_lines
+                              if row.startswith("SHIP_UNRESOLVED "))
             k, sv, un, seen = parse_results(run_lines, only=path, wanted=wanted)
             spent["seconds"] += run_elapsed or 0
             spent["mutants"] += k + len(sv)
@@ -2206,7 +2217,10 @@ def measured_mutation(args) -> int:
     dirty = sorted(p for p in after_snapshot if after_snapshot[p] != before_snapshot.get(p))
     if dirty:
         raise Stop("ERROR", "tool-modified-source: %s (a tool, or an agent editing during the run: the result is void either way)" % "; ".join(dirty))
+    uncertain = {row["file"] for row in unresolved}
     for key, path, result in completed_sites:
+        if path in uncertain:
+            continue
         cache.put(key, [path], result)
     if bad_run:
         code, lines, why = bad_run
@@ -2217,13 +2231,15 @@ def measured_mutation(args) -> int:
         failed = [l for l in lines if re.search(r"(^|\s)(FAIL|×|✗)\s|Error:|AssertionError|Test Files .*failed|Tests .*failed", l)][:12]
         raise Stop("ERROR", "%s: %s" % (why, " | ".join(failed + lines[-5:])))
     for files, result in fresh if cache.folder and not reused_sites else []:
+        if uncertain.intersection(files):
+            continue
         cache.put(keys[files[0]] if len(files) == 1 else bundle_key(keys, files), files, result)
     for path, key in keys.items():
         cache.files[path] = {"cached": path in done, "key": key}
     for path, entries in fplan.items():
         a = acc.get(path)
         for e in entries:
-            if not reused_sites and not e["reused"] and e["covered"] and a and a["pending"] == 0 and cache.folder:
+            if path not in uncertain and not reused_sites and not e["reused"] and e["covered"] and a and a["pending"] == 0 and cache.folder:
                 cache.put(e["key"], [path], {"killed": sum(a["by_line"].get(n, 0) for n in e["lines"]),
                                              "survived": [x for x in a["survived"] if x["line"] in e["lines"]],
                                              "uncovered": [x for x in a["uncovered"] if x["line"] in e["lines"]]})
@@ -2260,6 +2276,8 @@ def measured_mutation(args) -> int:
             "timing": {"mutator_seconds": round(spent["seconds"], 1), "mutants_measured": spent["mutants"],
                        "prepare_seconds": round(spent["prepare_seconds"], 1), "elapsed_seconds": round(elapsed, 1)},
             **adapter_totals, **skips}
+    if unresolved:
+        data["unresolved"] = unresolved  # also in survived until positively resolved
     record_cost(costs, spent, workers, exhausted)
     if exhausted:
         return finish("partial", stop_reason or partial_reason(budget, len(unreached), spent, workers), data, **extra)
