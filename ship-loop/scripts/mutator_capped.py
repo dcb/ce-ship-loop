@@ -2,8 +2,8 @@
 """mutator with at most QUALITY_RUN_MAX_PER_LINE mutants per source line.
 
 mutator's CLI selects whole lines (--lines), never one site of a line, so quality-run starts the pinned
-tool through this file when MUTATION_MAX_PER_LINE is set. It only filters the site list the tool's engine
-reads (read-only use of its modules; the installed files are untouched). Run with the tool venv's python.
+tool through this file when MUTATION_MAX_PER_LINE is set. It adapts site selection and timed test verdicts
+without changing the installed tool. Run with the tool venv's python.
 """
 import math
 import json
@@ -32,6 +32,57 @@ def keep_sites(sites: list, cap: int) -> list:
     return [s for s in sites if id(s) in keep]
 
 
+def go_additions(source, sites):
+    """Use a separator fault for proven string joins, and subtraction for numeric addition."""
+    import re
+    from dataclasses import replace
+    from mutator.functions import mutation_id
+    from mutator.crapper_link import ensure_crapper
+
+    if not any(s.original == "+" and s.mutant == "-" for s in sites):
+        return sites
+    _, tree = ensure_crapper().languages.treesitter.parse(source, "go")
+    root = tree.root_node
+    literals = {"interpreted_string_literal", "raw_string_literal"}
+    constants = set()
+    for declaration in root.named_children:
+        if declaration.type != "const_declaration":
+            continue
+        for spec in declaration.named_children:
+            name = spec.child_by_field_name("name")
+            value = spec.child_by_field_name("value")
+            if name and value and value.named_child_count == 1 and value.named_children[0].type in literals:
+                constants.add(name.text)
+
+    def is_string(node):
+        while node and node.type == "parenthesized_expression":
+            node = node.named_children[0]
+        if not node:
+            return False
+        if node.type in literals:
+            return True
+        if node.type != "identifier" or node.text not in constants:
+            return False
+        # Avoid applying a package constant's type to a locally shadowed identifier.
+        owner = node.parent
+        while owner and owner.type not in ("function_declaration", "method_declaration"):
+            owner = owner.parent
+        return bool(owner and len(re.findall(rb"\b" + re.escape(node.text) + rb"\b", owner.text)) == 1)
+
+    result = []
+    for site in sites:
+        if site.original == "+" and site.mutant == "-":
+            expr = root.descendant_for_byte_range(site.start, site.end).parent
+            if expr and expr.type == "binary_expression" and any(
+                    is_string(expr.child_by_field_name(side)) for side in ("left", "right")):
+                replacement = '+ "!" +'
+                site = replace(site, mutant=replacement, category="string",
+                               mutation_id=mutation_id(site.file, site.namespace, site.form_id, site.start,
+                                                       site.end, site.original, replacement))
+        result.append(site)
+    return result
+
+
 def time_baseline(original, baselines, cache_key, runner, command, cwd):
     """Credit reused green packages for timeout calibration only, never wall-time accounting."""
     if cache_key in baselines:
@@ -51,11 +102,20 @@ def time_baseline(original, baselines, cache_key, runner, command, cwd):
             baselines[cache_key] = (passed, seconds + sum(credits), tail)
 
 
+def outer_timeout(seconds):
+    """Allow compilation and one watchdog interval per wave of queued timed Go tests."""
+    workers = max(1, int(os.environ.get("SHIP_CPU_WIDTH", "1")))
+    lanes = max(1, int(os.environ.get("SHIP_TEST_LANES", "1")))
+    # The timed adapter allows 60s for an unmeasured test. Keep its own
+    # watchdog and the enclosing quality-run wall budget independent.
+    return max(seconds, 30 + 60 * math.ceil(workers / lanes))
+
+
 def checked_execute(original, directory, site, root, relative, source, runner, command, cwd, timeout, file_key):
     """The pinned engine treats every nonzero exit as a kill. Keep timeouts unresolved."""
     class CheckedRunner:
         def run(self, cmd, workdir, seconds):
-            result = runner.run(cmd, workdir, seconds)
+            result = runner.run(cmd, workdir, outer_timeout(seconds))
             reason = None
             if result.timed_out:
                 reason = "outer timeout"
@@ -85,7 +145,11 @@ def main() -> int:
         from mutator import workers
         workers._execute = partial(checked_execute, workers._execute)
     original = engine.sites_in_file
-    engine.sites_in_file = lambda *a, **k: keep_sites(original(*a, **k), cap)
+    def select(source, path, root, file_key):
+        sites = keep_sites(original(source, path, root, file_key), cap)
+        return go_additions(source, sites) if path.suffix == ".go" else sites
+
+    engine.sites_in_file = select
     sys.argv[0] = "mutator"
     return cli.main()
 

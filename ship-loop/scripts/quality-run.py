@@ -1568,7 +1568,7 @@ def max_per_line(conf: dict):
 def policy_digest(conf: dict, cap) -> str:
     """What decides which sites a run measures: a change must not reuse results measured under another policy."""
     table = json.dumps(ARID_TABLE, sort_keys=True) + conf_setting(conf, ARID_PATTERNS_KEY)
-    return hashlib.sha256((table + "|%s" % cap).encode("utf-8")).hexdigest()
+    return hashlib.sha256((table + "|go-joins-v1|%s" % cap).encode("utf-8")).hexdigest()
 
 
 def read_pertest_map(repo: Path, conf: dict, path: str, notes: list):

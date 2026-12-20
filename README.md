@@ -193,6 +193,14 @@ requires a test command that supports `SHIP_TEST_TIMING=1`. Reserve CPU
 width for compilation separately from test lanes. A width of 16 permits up
 to eight mutation workers with two build threads each. The Mates adapter
 limits concurrent test groups independently using the stack slot count.
-It keeps successful individual baseline times for this run. Mutation
-timeouts remain open in `data.survived` and appear in `data.unresolved`.
+It keeps successful individual baseline times for this run. The outer
+timeout allows at least 30 seconds for compilation plus 60 seconds per
+wave of workers sharing the configured test lanes. The adapter still
+enforces individual test limits and the overall run budget still applies.
+Mutation timeouts remain open in `data.survived` and appear in `data.unresolved`.
 Review those separately before interpreting the score.
+
+With a per-line cap, the Go mutator inserts a separator into string joins
+identified by literal operands or an unambiguous same-file string constant.
+Other additions still use subtraction. Joins between variables with unknown
+types can still produce compile errors.

@@ -1,5 +1,7 @@
 import test_mutation_speed as speed
+import importlib.util
 import os
+from unittest.mock import patch
 import tempfile
 import unittest
 from pathlib import Path
@@ -7,6 +9,37 @@ from test_mutation_speed import capped, qr
 
 
 class Feedback(unittest.TestCase):
+    @patch.dict(os.environ, SHIP_CPU_WIDTH="8", SHIP_TEST_LANES="2")
+    def test_outer_deadline_accounts_for_lanes(self):
+        self.assertEqual(capped.outer_timeout(2), 270)
+        self.assertEqual(capped.outer_timeout(350), 350)
+        os.environ["SHIP_CPU_WIDTH"] = "3"
+        self.assertEqual(capped.outer_timeout(1), 150)
+
+    @unittest.skipUnless(importlib.util.find_spec("mutator"), "requires pinned mutator venv")
+    def test_go_additions(self):
+        from mutator.functions import sites_in_file
+        source = """package sample
+const prefix = "é"
+func join(x string) string {
+    return prefix + x
+}
+func suffix(x string) string {
+    return x + (`!`)
+}
+func add(prefix int) int {
+    return prefix + 2
+}
+"""
+        path = Path("sample.go")
+        sites = [s for s in sites_in_file(source, path, Path.cwd(), str(path)) if s.original == "+"]
+        fixed = capped.go_additions(source, sites)
+        self.assertEqual([s.mutant for s in fixed], ['+ "!" +', '+ "!" +', '-'])
+        self.assertEqual(fixed[-1], sites[-1])
+        for before, after in zip(sites[:2], fixed[:2]):
+            self.assertNotEqual(before.mutation_id, after.mutation_id)
+            self.assertEqual(source.encode()[after.start:after.end], b"+")
+
     def test_baseline_credit_only_on_green(self):
         for green in (True, False):
             def baseline(results, key, *_):

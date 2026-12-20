@@ -43,6 +43,11 @@ high-reach site in the sample. Account for the clean baseline separately.
 For unmeasured or new paths, check shared entry points and importers and mark
 the estimate uncertain. Keep real boundary checks. Treat old counts as hints.
 
+For polling, streaming and lock acquisition, name the progress assertion that
+will fail if a branch stops making progress. Use deterministic fixtures where
+possible, bound waits and release resources even on failure. A watchdog expiry
+alone leaves a mutation unresolved.
+
 List final checks once under `exit` with name, seconds and lane. Allowed lanes
 are database, browser, static, deploy and exclusive. Count performance tests as
 exclusive. Keep shared fixtures in one lane. Forecast the final wait as longest

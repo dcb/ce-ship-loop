@@ -112,6 +112,9 @@ Every builder and reviewer brief quotes this section verbatim.
   setup) lives in the project's shared fixtures, not in a copy per area.
 - **R8.** Show the target assertion fail before the fix or with its guard removed, then
   pass after restoration. Use `breakred` with `--ran` and `--assert` for a deliberate break.
+  For polls, streams and locks, assert observable progress (such as an advancing
+  cursor), bound waits and guarantee cleanup on failure. Compilation errors and
+  watchdog timeouts leave a mutation unresolved and cannot prove an assertion.
 - **R9.** Tests on tiny data do not prove data access. Volume, data read and time are
   proven by the acceptance check on realistic data (Step 7), never by a unit test.
 
