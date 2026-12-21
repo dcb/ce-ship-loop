@@ -300,13 +300,13 @@ class Run:
     def postponed(self, area=None):
         """Checks of commits on the branch whose postponed tests have not run since: of an area and the lead, or all of them."""
         covered = {seq for e in self.of("check_run", ok=True) for seq in e.get("covers", [])}
-        committed = {c["tree"] for c in self.commits}
+        committed = {(c["parent"], c["tree"]) for c in self.commits}  # a revert brings an earlier tree back
         in_area = {None, *self.plan.areas().get(area, [])}  # a lead commit has no unit, so the next area check takes it
         owed = {}
         for e in self.of("check_run", ok=True):
-            if e["scope"] in ("unit", "contract", "lead") and e["tree"] in committed and (area is None or e.get("unit") in in_area):
-                owed[e["tree"]] = e  # a repeated check of the same tree replaces the earlier one
-        return [e for e in owed.values() if e["postponed"] and e["seq"] not in covered]
+            if e["scope"] in ("unit", "contract", "lead") and (area is None or e.get("unit") in in_area):
+                owed[e["parent"], e["tree"]] = e  # a repeated check for the same commit replaces the earlier one
+        return [e for commit, e in owed.items() if commit in committed and e["postponed"] and e["seq"] not in covered]
 
     def minutes(self, unit=None):
         """Minutes of recorded checks, of one unit or all."""
@@ -346,7 +346,7 @@ class Run:
 
     def prepare_checkout(self, purpose, log, retry):
         """A new checkout at the branch tip with the project's setup done, for a unit or a `check`."""
-        name = "%s-%s-%s" % (self.id, purpose, secrets.token_hex(4))
+        name = "%s-%s-%s" % (self.id, purpose, secrets.token_hex(8))
         path = Path(self.repo, self.settings["checkouts"]).resolve() / name
         self.record({"event": "checkout_added", "checkout": str(path), "for": purpose})
         try:

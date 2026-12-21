@@ -71,14 +71,14 @@ def test_postponed_tests_go_to_the_area_check_and_then_leave_the_list(project):
 
     def finish(unit, *lines):
         project.finish(unit)
-        project.checked(project.tree(), "replaced by the next check", unit=unit)
-        project.checked(project.tree(), *lines, unit=unit)
+        project.checked(project.tree(), "replaced by the next check", unit=unit, parent="HEAD~")
+        project.checked(project.tree(), *lines, unit=unit, parent="HEAD~")
 
     project.checked("f" * 40, "of a tree that was never committed", unit="U1")
     finish("U1", "slow orders", "shared")
     finish("U4", "slow menu")
     project.commit("lead", {"notes": "x"})
-    project.checked(project.tree(), "lead's own", scope="lead")
+    project.checked(project.tree(), "lead's own", scope="lead", parent="HEAD~")
     assert project.ship("status")["postponed"] == ["slow orders", "shared", "slow menu", "lead's own"]
     assert project.ship("area", "orders")["postponed"] == ["slow orders", "shared", "lead's own"]
     assert seen.read_text().splitlines() == ["slow orders", "shared", "lead's own", first]
@@ -100,6 +100,27 @@ def test_an_area_check_does_not_settle_tests_of_a_later_commit(project):
     assert project.ship("status")["postponed"] == ["slow"]
     assert project.ship("area", "orders")["postponed"] == ["slow"]
     assert project.ship("status")["postponed"] == []
+
+
+def test_commits_with_the_same_tree_owe_their_own_tests(project):
+    project.start()
+    for text, lines in (("a", ["slow 1"]), ("b", []), ("a", ["slow 2"]), ("b", []), ("a", [])):
+        (project.repo / "notes").write_text(text)
+        project.checked(project.tree(), *lines, scope="lead")
+        project.commit("lead")
+    assert project.ship("status")["postponed"] == ["slow 1", "slow 2"]
+
+
+def test_an_area_check_does_not_settle_tests_of_a_coming_revert(project):
+    project.start()
+    project.finish("U1")
+    for text in "ab":
+        project.commit("lead", {"notes": text})
+    (project.repo / "notes").write_text("a")
+    project.checked(project.tree(), "slow", scope="lead")
+    assert project.ship("area", "orders")["postponed"] == []
+    project.commit("revert")
+    assert project.ship("status")["postponed"] == ["slow"]
 
 
 def test_a_check_is_one_event_so_a_crash_cannot_forget_half_of_it(project):
@@ -155,7 +176,7 @@ def test_postponed_tests_of_a_unit_gone_from_the_plan_are_still_owed(project):
     project.start()
     finish_everything(project)
     project.finish("U4")
-    project.checked(project.tree(), "slow", unit="U4")
+    project.checked(project.tree(), "slow", unit="U4", parent="HEAD~")
     without(project, "U4")
     assert project.ship("status")["postponed"] == ["slow"]
     project.ship("area", "--step")
@@ -273,7 +294,7 @@ def test_several_runs_in_one_repository_must_be_named(project):
     refused = project.ship("status", code=2)
     assert refused["next"] is None and len(refused["commands"]) == 2
     for command, run in zip(refused["commands"], sorted([first, second])):
-        assert command in refused["message"]
+        assert "\n  %s\n" % command in refused["message"] + "\n"  # on a line of its own, to copy
         assert project.ship(*[w for w in shlex.split(command)[1:] if w != "--json"])["run"] == run
     assert project.ship("--run", second, "status")["branch"] == "other"
     project.ship("--run", second, "status", "--close", "a trial")
@@ -333,3 +354,11 @@ def test_a_missing_version_names_the_commands_that_help(project):
     project.append({"event": "upgraded", "from": "dev", "to": "v1"})
     refused = project.ship("status", code=2)
     assert "\n  ship --run %s upgrade v2" % project.run in refused["message"] and refused["next"] is None
+    project.append({"event": "unit_opened", "unit": "U1", "checkout": "gone", "base": "HEAD"})
+    assert project.ship("status", code=2)["message"].endswith("Install it.")  # an open unit rules out an upgrade
+
+
+def test_a_run_name_never_reads_as_an_option(project):
+    project.git("branch", "+test")
+    run = project.start("--branch", "+test")
+    assert run.startswith("test-") and project.ship("--run", run, "status")["run"] == run

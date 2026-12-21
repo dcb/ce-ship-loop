@@ -111,10 +111,10 @@ class Project:
         self.git("add", "-A")
         return self.git("write-tree")
 
-    def checked(self, tree, *lines, unit=None, scope="unit", ok=True):
-        """What the second half records when a commit check passed and postponed tests."""
-        check = {"event": "check_run", "scope": scope, "tree": tree, "ok": ok, "seconds": 90, "postponed": list(lines), "log": "l"}
-        self.append(check | ({"unit": unit} if unit else {}))
+    def checked(self, tree, *lines, unit=None, scope="unit", ok=True, parent="HEAD"):
+        """What the second half records when a commit check passed and postponed tests. `HEAD~`: the commit is already there."""
+        check = {"event": "check_run", "scope": scope, "parent": self.git("rev-parse", parent), "tree": tree, "ok": ok}
+        self.append(check | {"seconds": 90, "postponed": list(lines), "log": "l"} | ({"unit": unit} if unit else {}))
 
     def append(self, *events):
         import record

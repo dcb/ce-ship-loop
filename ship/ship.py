@@ -45,7 +45,7 @@ def choose_run(args):
         raise Refused("No run is open in this repository. Open one with `ship start` and the path of the plan.", code=BROKEN)
     if len(runs) > 1:
         commands = [run.command(*args.argv) for run in runs]
-        listed = "".join("\n  %s   (branch %s, in %s)" % (c, run.branch, run.repo) for c, run in zip(commands, runs))
+        listed = "".join("\nBranch %s, in %s:\n  %s" % (run.branch, run.repo, c) for c, run in zip(commands, runs))
         raise Refused("Several runs are open in this repository. Use the line of yours:" + listed, code=BROKEN, commands=commands)
     return runs[0]
 
@@ -55,7 +55,7 @@ def current_run(args, run=None):
     run = Run(run.id) if run else choose_run(args)
     if run.version != own_version() and args.function is not cmd_upgrade:
         if run.version not in installed():
-            others = "".join("\n  " + run.command("upgrade", v) for v in installed())
+            others = "" if run.open else "".join("\n  " + run.command("upgrade", v) for v in installed())
             cure = "Install it, or move the run:" + others if others else "Install it."
             raise Refused("Run %s uses version %s, which is not installed. %s" % (run.id, run.version, cure), code=BROKEN)
         os.execv(sys.executable, [sys.executable, str(versions_dir() / run.version / "ship/ship.py"), *sys.argv[1:]])
@@ -149,7 +149,7 @@ def cmd_start(args):
                 raise Refused("%s is not committed on %s. Commit it there, then start again." % (path, branch), code=BROKEN)
         read_settings(checked["ship.toml"])
         require_order(plans.parse(checked[plan_path]), plan_path, command_line("plan", value=args.plan))
-        name = "%s-%s" % (re.sub(r"[^\w.-]+", "-", branch), datetime.now(timezone.utc).strftime("%Y%m%d"))
+        name = "%s-%s" % (re.sub(r"[^\w.-]+", "-", branch).strip("-") or "run", datetime.now(timezone.utc).strftime("%Y%m%d"))
         run_id = next(n for n in [name] + ["%s-%d" % (name, i) for i in range(2, 1000)] if not (runs / n).exists())
         event = {"event": "run_started", "version": own_version(), "repo": str(repo), "branch": branch, "base": base, "plan": plan_path}
         append(private_dir(runs / run_id) / "record.jsonl", event)
