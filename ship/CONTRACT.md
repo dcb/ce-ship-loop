@@ -16,22 +16,27 @@ stops and lists them.
 | `ship start PLAN [--branch B] [--base COMMIT]` | lead | Open a run. `--base` is the run's start commit, default the branch tip |
 | `ship next [UNIT]` | lead | Without a unit: what can start, and why the rest cannot. With one: make its checkout, run setup, print its plan text and the requirements it cites |
 | `ship review UNIT [--contract] [--replace ROLE]` | lead | Write the briefs for the review the unit needs now and print one key per reviewer. The tool decides which review that is |
-| `ship review UNIT --exit cut\|change\|builder\|set-aside --reason R` | lead | Choose the way out when both fix checks are used and a blocking finding is open |
+| `ship review UNIT --exit cut\|change\|builder\|set-aside --reason R` | lead | Choose the way out when both fix checks are used and a blocking finding is open. `set-aside` is also there for an open unit that is no longer in the plan |
 | `ship submit --key KEY FILE` | reviewer | Hand in a result (section 4) |
 | `ship commit UNIT --message-file F [--contract]` | builder | Rebase, check, commit. `--contract` commits only the unit's contract and does not finish the unit |
 | `ship commit --lead --reason R --message-file F PATH...` | lead | Commit named plan, status or process files |
-| `ship area AREA` / `ship area --step` | lead | Run and record an area check or the end-of-step check. A step check that passes closes the run |
+| `ship area AREA` / `ship area --step` | lead | Run and record an area check or the end-of-step check. A step check that passes closes the run, unless something was committed or changed meanwhile |
 | `ship status [--close REASON]` | anyone | Progress, open findings, test minutes, postponed tests. `--close` ends a run that will not be finished |
 | `ship upgrade VERSION` | lead | Move the run to another installed version while no unit is open |
 
 Exit codes: `0` done, `1` refused, `2` wrong use or a broken environment, `3` a project check failed. Every refusal is one or two
-sentences: what is missing, then `Next:` and the exact command that moves on. With `--json`, stdout is one JSON object with
+sentences: what is missing, then `Next:` and a command that works as printed. Where no command can help, the sentence says what to do
+and `next` is `null`. With `--json`, stdout is one JSON object with
 `ok`, `code`, `message`, `next` and the command's own fields.
 
 `ship` refuses only these: a plan it cannot build in order; a unit whose dependencies are not committed or whose area check
 failed; a unit's code without a finished review; a commit whose required checks did not pass on that exact code. An `upgrade`
 with a unit open is refused because it would change the rules halfway through a unit, and a unit beyond `open_units` waits for one
-of the open ones to finish.
+of the open ones to finish. The step check is refused until every unit is committed and every area has passed its check since its last
+commit, because it closes the run.
+
+Opening a unit, closing and upgrading a run happen one at a time. Each looks at the run again once it is its turn. A setup or check
+that outlives a killed `ship` keeps its place until it ends.
 
 A run uses the version it started with: a call made with another version hands itself over to `~/.local/share/ship/<version>/ship/ship.py`.
 
@@ -55,10 +60,15 @@ security = ["auth/**"]
 ```
 
 The settings and the plan are read from the tip of the run's branch, never from a checkout, so a unit cannot change its own checks.
-`checkouts` is relative to the checkout the run was started from, and defaults to `../checkouts`. `tmp` reaches every command as `TMPDIR`.
+`checkouts` and `tmp` are relative to the checkout the run was started from. `checkouts` defaults to `../checkouts`. `tmp` reaches every
+command as `TMPDIR`.
 
 `setup` runs at the root of the new checkout with `SHIP_SOURCE`, the checkout the run was started from. Files that are not in git, such
 as the settings of that build's own database server, are copied from there. It must be safe to run again after a failure.
+
+Every attempt to make a checkout gets a new path, recorded before it is made. `ship` removes only checkouts its own record names. One
+that was given to a builder goes after the unit's commit, and only when it has no uncommitted files and no commits of its own. Files
+that git ignores do not count and are deleted with it, because builds and setup leave many. One that no builder was given goes at once.
 
 An area or step check gets a checkout of its own at the tip of the branch, made and set up like a unit's and removed afterwards, so
 units can commit meanwhile. The other checks run in the unit's or the lead's checkout. Check commands run at the root of the checkout
@@ -77,22 +87,29 @@ Exit `0` means everything required passed. A postponed check never makes `check`
 
 ## 3. The run record
 
-`${SHIP_STATE:-~/.local/state/ship}/runs/<run>/record.jsonl`: one JSON object per line, only ever appended to, each with `seq`,
+`${SHIP_STATE:-~/.local/state/ship}/runs/<run>/record.jsonl` (use an absolute path for `SHIP_STATE`): one JSON object per line, only ever appended to, each with `seq`,
 `at` (UTC) and `event`. Progress is computed from it and from the `Plan-Unit:` trailers of commits after the run's base. A last
 line cut short by a crash is ignored. Briefs, submitted results and check logs are files beside it, named in the events.
 
 | `event` | Fields besides the unit |
 |---|---|
 | `run_started` | `version`, `repo`, `branch`, `base`, `plan` |
-| `unit_opened` | `checkout`, `base` |
+| `checkout_added` | `checkout`, `for` (the unit, or `check`); written before the checkout is made |
+| `unit_opened` | `checkout`, `base`; written when setup is done |
 | `review_asked` | `review` (number), `kind`, `change`, `reviewers`: `[{role, key_sha256, brief}]`, `replaces` |
 | `review_submitted` | `review`, `role`, `result` (file), `blocking` (count) |
 | `exit_chosen` | `exit`, `reason` |
-| `check_run` | `scope` (`unit`, `contract`, `lead`, `area`, `step`), `tree`, `ok`, `seconds`, `postponed` (list of lines), `log`; for an area or step also `covers`: the `seq` of each `check_run` whose postponed lines it was given |
+| `check_run` | `scope` (`unit`, `contract`, `lead`, `area`, `step`), `tree`, `ok`, `seconds`, `postponed` (list of lines), `log`; for an area also `area`; for an area or step also `commit` (the commit checked) and `covers`: the `seq` of each `check_run` whose postponed lines it was given |
 | `contract_committed`, `unit_committed`, `lead_committed` | `commit`; for a unit also `written_lines`, `reviews`, `minutes` |
-| `area_checked`, `step_checked` | `area`, `ok`, `seconds`, `commit` (the commit checked) |
 | `upgraded` | `from`, `to` |
 | `run_closed` | `reason` |
+
+One check is one event, and it alone says whether an area or the step passed. The check of a unit, contract or lead commit runs before
+the commit exists, so `tree` ties them together: it must be the tree of the resulting commit. Postponed lines are owed once a commit
+with that tree is on the branch, and an area or step check covers only those whose commit is in what it checked.
+
+What is open and what is owed comes from the record, not from the plan's present units. An open unit that is gone from the plan stays
+open until it is back in the plan and committed, or set aside. An area whose check failed stays failed when it is gone from the plan.
 
 Review `kind`: `design` (before the build, one pass, only for a unit whose plan names its own design review), `full`, `fix`, `edit` (code changed after a clean review), `contract`, `last` (after an exit was chosen). Only `fix`
 counts towards the two fix checks. `change` identifies the unit's own change and stays the same through a clean rebase.
@@ -118,7 +135,7 @@ recorded and never reopens a review. `earlier` is required for `fix`, `edit` and
 
 A unit is a heading `### U<number>. Title`. Below it, `**Area:**`, `**Dependencies:**` and `**Size:**` lines are read, with or
 without a leading list dash; `**Kind:** contract` marks a contract unit and `**Design review:**` a unit that keeps its own.
-`S<step>U<number>` names a unit of an earlier step and counts as done. A unit heading the reader does not understand, such as
+A field that `ship` reads may stand only once in a unit. `S<step>U<number>` names a unit of an earlier step and counts as done. A unit heading the reader does not understand, such as
 `U8a`, is refused by name.
 
 A commit belongs to a unit through its trailer `Plan-Unit: U12`, on a line of its own anywhere in the message. A contract commit carries `Plan-Contract: U12` instead, a lead
