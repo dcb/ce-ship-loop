@@ -45,20 +45,23 @@ def write_file(path, text):
 
 
 @contextlib.contextmanager
-def locked(path, busy, wait=True):
-    """Hold a lock that ends with this process, however it ends. `busy` says what the other command is doing."""
+def locked(path, busy, instead=None):
+    """Hold a lock that ends with this process, however it ends. `busy` says what the other command is doing.
+
+    With `instead`, a command to give, a held lock is refused. Without it, it is waited for."""
     with open(path, "a") as handle:
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            if not wait:
-                raise Refused(busy, "ship status", BROKEN) from None
+            if instead:
+                raise Refused(busy, instead, BROKEN) from None
             print(busy + " Waiting for it.", file=sys.stderr, flush=True)
             fcntl.flock(handle, fcntl.LOCK_EX)
         yield
 
 
 def in_use(path):
+    # shortcut: for a moment this holds the lock itself, so a check started then is refused once. Repeating it works.
     if not path.exists():
         return False
     with open(path) as handle:

@@ -1,3 +1,4 @@
+import shutil
 import signal
 import subprocess
 import time
@@ -149,3 +150,17 @@ def test_calls_from_a_git_hook_use_the_right_repository(project):
     project.start()
     project.env["GIT_DIR"] = str(project.root / "elsewhere")
     assert project.ship("next")["can_start"] == ["U1", "U4"]
+
+
+def test_a_unit_set_aside_without_work_gets_a_new_checkout(project):
+    project.start()
+    path = Path(project.ship("next", "U1")["checkout"])
+    project.append({"event": "exit_chosen", "unit": "U1", "exit": "set-aside", "reason": "no flour"})
+    assert project.ship("next", "U1")["checkout"] == str(path) and (path / "plan.md").exists()
+
+
+def test_a_checkout_deleted_by_hand_is_made_again(project):
+    project.start()
+    path = Path(project.ship("next", "U1")["checkout"])
+    shutil.rmtree(path)
+    assert project.ship("next", "U1")["checkout"] == str(path) and (path / "plan.md").exists()

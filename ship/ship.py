@@ -57,6 +57,17 @@ def require_order(plan, path, fixed):
         raise Refused("%s cannot be built in order. %s" % (path, " ".join(plan.problems)), fixed, REFUSED, problems=plan.problems)
 
 
+def check_plan(run):
+    return shlex.join(["ship", "plan", str(Path(run.repo) / run.plan_path)])
+
+
+def buildable_run(name):
+    run = choose_run(name)
+    require_open(run)
+    require_order(run.plan, run.plan_path, check_plan(run))
+    return run
+
+
 # ship plan
 
 
@@ -143,9 +154,7 @@ def cmd_start(args):
 
 
 def cmd_next(args):
-    run = choose_run(args.run)
-    require_open(run)
-    require_order(run.plan, run.plan_path, shlex.join(["ship", "plan", str(Path(run.repo) / run.plan_path)]))
+    run = buildable_run(args.run)
     return open_unit(run, args.unit) if args.unit else list_units(run)
 
 
@@ -183,8 +192,6 @@ def open_unit(run, unit):
         require_open(run)
         if unit in run.done:
             raise Refused("%s is already committed (%s)." % (unit, run.done[unit][:10]), run.command("next"), BROKEN)
-        last = next(reversed(run.of("unit_opened", unit=unit)), None)
-        kept = last and is_checkout(run.repo, last["checkout"]) and Path(last["checkout"]).is_dir()
         if unit not in run.open:
             why = run.why_not(unit)
             if why:
@@ -193,14 +200,12 @@ def open_unit(run, unit):
                 listed = ", ".join(run.open)
                 raise Refused("%d units are open, the most ship.toml allows: %s." % (len(run.open), listed), run.command("status"))
             remove_finished(run)
-        if not kept or unit not in run.open:
-            if kept:  # it was set aside with this checkout
-                path, base = last["checkout"], last["base"]
-            else:
-                log = run.new_file("logs", "setup-" + unit, ".log")
-                path, base = str(run.prepare_checkout(unit, log, run.command("next", unit))), run.tip
-            run.record({"event": "unit_opened", "unit": unit, "checkout": path, "base": base})
-            last = run.events[-1]
+        last = next(reversed(run.of("unit_opened", unit=unit)), None)
+        if not last or not is_checkout(run.repo, last["checkout"]) or not Path(last["checkout"]).is_dir():
+            log = run.new_file("logs", "setup-" + unit, ".log")
+            last = {"checkout": str(run.prepare_checkout(unit, log, run.command("next", unit))), "base": run.tip}
+        if last != run.open.get(unit):  # new, made again, or back from being set aside with its work
+            run.record({"event": "unit_opened", "unit": unit, "checkout": last["checkout"], "base": last["base"]})
     return result(
         "%s is open in %s." % (unit, last["checkout"]),
         "cd %s" % shlex.quote(last["checkout"]),
@@ -253,10 +258,8 @@ def stale_plan(run):
 def cmd_area(args):
     if bool(args.area) == args.step:
         raise Refused("Name one area, or give --step for the end of the step.", "ship area --help", BROKEN)
-    run = choose_run(args.run)
-    require_open(run)
-    require_order(run.plan, run.plan_path, shlex.join(["ship", "plan", str(Path(run.repo) / run.plan_path)]))
-    with locked(run.dir / "check.lock", "An area or step check of this run is already running.", wait=False):
+    run = buildable_run(args.run)
+    with locked(run.dir / "check.lock", "An area or step check of this run is already running.", run.command("status")):
         run = Run(run.id)
         require_open(run)
         return run_check(run, None if args.step else args.area)
@@ -291,7 +294,8 @@ def run_check(run, area):
         tree = git(run.repo, "rev-parse", run.tip + "^{tree}")
         check = {"event": "check_run", "scope": "area" if area else "step", "tree": tree, "ok": ok, "seconds": seconds}
         check |= {"postponed": lines, "covers": [c["seq"] for c in checks], "log": log}
-        closing = [{"event": "run_closed", "reason": "the step check passed"}] if ok and area is None else []
+        overtaken = Run(run.id).tip != run.tip
+        closing = [{"event": "run_closed", "reason": "the step check passed"}] if ok and not area and not overtaken else []
         run.record(check, {**event, "ok": ok, "seconds": seconds, "commit": run.tip}, *closing)
     finally:
         try:
@@ -303,11 +307,11 @@ def run_check(run, area):
         fix = "Add a unit%s to the plan that fixes it, commit it, then check again." % (" in " + name if area else "")
         wait = " Units outside the area that depend on it wait." if area else ""
         return result("The check of %s failed.%s %s" % (name, wait, fix), again, [run.tail(log)], CHECK_FAILED, **fields)
-    if area is None:
-        run.closed = closing[0]["reason"]
+    if closing:
         kept = remove_finished(run)
         return result("The check of the step passed and run %s is closed." % run.id, None, kept_lines(kept), kept=kept, **fields)
-    return result("The check of %s passed." % name, run.command("status"), **fields)
+    late = " Commits landed while it ran, so the run stays open for another step check." if area is None else ""
+    return result("The check of %s passed.%s" % (name, late), run.command("status"), **fields)
 
 
 def kept_lines(kept):
@@ -382,7 +386,7 @@ def what_next(run, states):
     if run.closed is not None:
         return []
     if run.plan.problems:
-        return [(problem, shlex.join(["ship", "plan", str(Path(run.repo) / run.plan_path)])) for problem in run.plan.problems]
+        return [(problem, check_plan(run)) for problem in run.plan.problems]
     steps, checking = [], in_use(run.dir / "check.lock")
     if checking:
         steps.append(("An area or step check is running. Wait for it", None))
@@ -398,9 +402,9 @@ def what_next(run, states):
         steps.append(("Start up to %d of: %s" % (room, ", ".join(can_start)), run.command("next", can_start[0])))
     for unit in run.open:
         steps.append(("%s is open. If its builder is gone, give a new one this text" % unit, run.command("next", unit)))
-    for event in run.of("unit_opened"):
-        if event["unit"] in run.done and Path(event["checkout"]).exists():
-            steps.append(("%s is committed but its checkout still exists: %s" % (event["unit"], event["checkout"]), None))
+    for unit, path in {e["unit"]: e["checkout"] for e in run.of("unit_opened")}.items():
+        if unit in run.done and Path(path).exists():
+            steps.append(("%s is committed but its checkout still exists. Opening the next unit removes it if it holds no work: %s" % (unit, path), None))
     if len(run.done) == len(run.plan.units) and not checking:
         log = run.unrepaired()
         if log:

@@ -214,3 +214,14 @@ def test_wrong_use_is_answered_in_json_and_in_words(project):
     project.start()
     done = subprocess.run(project.command("next", "U9"), cwd=project.repo, env=project.env, capture_output=True, text=True)
     assert (done.returncode, done.stdout) == (2, "") and done.stderr.splitlines()[-1] == "Next: ship --run %s next" % project.run
+
+
+def test_a_step_check_overtaken_by_a_commit_does_not_close_the_run(project):
+    project.settings(check_step='git -C "%s" commit -q --allow-empty -m late' % project.repo)
+    project.commit("settings")
+    project.start()
+    for unit in ("U1", "U2", "U3", "U4"):
+        project.finish(unit)
+    assert "stays open" in project.ship("area", "--step")["message"]
+    assert project.events("run_closed") == []
+    assert project.ship("status")["to_do"][-1]["command"].endswith("area --step")
