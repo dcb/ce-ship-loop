@@ -44,7 +44,8 @@ run dir {{RUN_DIR}}. Take the tool table and the output rules from {{RUN_DIR}}/b
    **If it is not:** fix each remaining finding at its cause, one change per cause.
 3. **Prove each changed row red, then green** (R8): with the project's break-to-red helper
    (`breakred ... --copy`) or before the fix; a test with no source row is not written (R1).
-   Run the affected tests, the acceptance command for the unit and the project's finish tool.
+   Run affected tests, the changed real path and finish. Step 7 owns full acceptance.
+   Run it early too if required, implicated in the fix or essential for this proof.
 4. Keep to the unit's files and claims (`plan-guard.py claim` before you write); a file
    outside them is reported as `scope_expansion`. Never invent a business rule: stop and
    ask. Do not spawn sub-agents. Never push or commit.

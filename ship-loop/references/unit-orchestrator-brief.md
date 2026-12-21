@@ -47,9 +47,8 @@ commit and release the shared test stack. The driver runs `reaccept --run-id R` 
 the driver before committing. A `scout` or `builder` helper can record results and merge findings.
 
 ## Target every check: proportion, not repetition (owner, 2026-12-15)
-You are expected to judge what each check can still tell you. Before any step that takes more than
-a few minutes, ask "what could this find that I do not already know?"; if nothing, skip it and log
-why. Quality is held by aiming checks at what changed, never by re-running everything.
+Step 7 owns full acceptance after review. Keep mandatory checks. Target earlier runs at
+changed behaviour per ship-unit Step 4. Log why an extra full run was needed.
 - **The builder checks itself before review.** Its brief says: before reporting, run the mutation leg
   scoped to the files it changed, 300 s at every rigor (the final quality leg runs the full box and reuses
   each file the cache already measured), kill each survivor with a
@@ -60,10 +59,11 @@ why. Quality is held by aiming checks at what changed, never by re-running every
   or external input changed; human factors only if a person sees it. Name the reason for each lens.
 - **Rounds 2 and later**: one lens per finding class, scoped to the fix diff (the class that found it:
   logic to correctness, an attack to adversarial, a statement to data access). Never all lenses again.
-- **Reruns cover only what the change can affect.** After a test-only change: mutation on the source
-  files those tests cover, nothing else; reuse acceptance, dry and CRAP (mark them reused, from which
-  sha). After a production change: the legs on the changed files, and the acceptance of the units
-  whose paths include them. The mutation cache reuses unchanged files: never pass `--no-cache` unasked.
+- **Rerun affected checks**, including mutation for sources covered by changed tests.
+  Reuse a formal pass only through supported tooling proving identical inputs (code,
+  tests, fixtures, configuration, runner, dependencies) with no later failure or outstanding
+  obligation. Record its origin. HEAD alone proves too little. When uncertain, rerun.
+  Keep the mutation cache enabled unless asked.
 - **Equivalents in the controller's site format** (`file:line`, as the mutation leg prints it), so a
   recorded equivalent is never counted again as a survivor.
 - **A small fix after the last review round** (a comment, a typo) waits for the driver's FIX commit

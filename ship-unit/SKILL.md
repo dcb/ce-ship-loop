@@ -306,9 +306,12 @@ final check. Report DESIGN_STOPPED to the owner. Never waive a code review.
   `breakred FILE --old X --new Y --copy --ran LINE --assert TEXT -- CMD`. Record the guard removed, exact failed
   assertion and restored pass. For races record the competing operation, observed wait
   at the intended lock and committed results in both orders;
-- **before reporting**: the affected tests through the project's impact-aware runner, the
-  acceptance command for this unit and the project's finish tool. Return their output and
-  the measured query inventory (design note §1) in the result's evidence;
+- **before reporting**: run affected tests through the impact-aware runner, exercise the
+  changed real boundary and run the project's finish tool. Step 7 owns full acceptance.
+  Run it early too when required by the plan or project, when changing or diagnosing
+  acceptance itself, or when the necessary proof cannot run separately. Count checks
+  inside finish once. Return commands, scope, timings, failures and the measured query
+  inventory (design note §1) in the result's evidence;
 - the closing line: "Return at most 15 lines; the detail goes in your result/findings file."
   (every brief you write ends with it: builder, repair, review, takeover, verify, scout);
 - the return shape: `ce-work/references/implementation-result-schema.json`, enforced by
@@ -442,8 +445,8 @@ after its guard exists means the guard is wrong: fix the guard.
 **Verify in proportion.** Each round: build, the affected tests, and a red-before-green
 check (R8) for every test added or whose target changed. Report the guard removed or fault
 restored, failed assertion and restored pass as in Step 4. For races show the observed wait
-and committed result in both orders. Once, before the verdict: the
-full affected suite, lint and types against the run's base, and the acceptance check.
+and committed result in both orders. Before verdict ensure the full affected suite,
+lint and types cover the final changes against the run's base. Step 7 runs acceptance.
 
 **The loop ends by rule, and there is no fourth review.** Review is sampling: a fresh
 reviewer always finds another edge, and each repair widens the surface. A unit that keeps
@@ -498,7 +501,9 @@ round is kept under `struck_rounds`, any loop move it made is undone, and the re
 
 # Step 7: acceptance and quality legs
 
-After the last review round has no blocking finding, and before the verdict.
+Once review has no blocking findings, run formal acceptance on the reviewed candidate
+before verdict. Earlier diagnostics earn no credit. Keep all required clean-checkout,
+replay, checkpoint and exit checks.
 
 1. **Rigor**: `plan-guard.py rigor --run-id <id> --unit <U> --level critical|normal|trivial --reason "<why>"`.
    `critical` for the code the Delegation section names; `trivial` for documentation or

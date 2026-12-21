@@ -18,7 +18,8 @@ on the combined change. Report contradictions and exhausted allocations to the d
 Give the packet path and verbatim contents, design note and checklist paths, ship-unit's
 Scope and Test discipline verbatim, and the claim rule. Build exactly the design note.
 Stop and report if it cannot be built as written. Do not spawn sub-agents. Run impact-aware
-tests, the acceptance command and the finish tool before reporting.
+tests, the changed real path and finish before reporting. Step 7 owns full acceptance.
+Include ship-unit's early-run exceptions in builder and repair briefs.
 Write `results/<UNIT>-<attempt>.json` using the implementation result schema. Its evidence
 must include the list and a query inventory for every changed access (caller, columns used,
 expected rows, calls per request, limiting index, measured work on realistic data). Include
