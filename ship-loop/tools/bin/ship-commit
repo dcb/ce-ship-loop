@@ -38,12 +38,14 @@ command -v jq >/dev/null || { echo "ship-commit: jq is required" >&2; exit 1; }
 top=$(git rev-parse --show-toplevel 2>/dev/null) || { echo "ship-commit: not in a git repository" >&2; exit 1; }
 cd "$top" || exit 1
 
-tok_out=$(plan_guard commit-token --run-id "$run" --unit "$unit" 2>&1) \
+# The guard writes its two-line reply to stdout. Replay tools can also
+# report budget diagnostics on stderr, even when the check succeeds.
+tok_out=$(plan_guard commit-token --run-id "$run" --unit "$unit") \
   || { printf '%s\n' "$tok_out" >&2; exit 1; }
 token=$(printf '%s\n' "$tok_out" | sed -n 2p | jq -r '.commit_token // empty')
-[ -n "$token" ] || { printf 'ship-commit: no commit token for %s:\n%s\n' "$unit" "$tok_out" >&2; exit 1; }
+[ -n "$token" ] || { printf 'ship-commit: no commit token for %s\n' "$unit" >&2; exit 1; }
 
-cov_out=$(plan_guard claims --run-id "$run" --unit "$unit" 2>&1) \
+cov_out=$(plan_guard claims --run-id "$run" --unit "$unit") \
   || { printf '%s\n' "$cov_out" >&2; exit 1; }
 mapfile -t covered < <(printf '%s\n' "$cov_out" | sed -n 2p | jq -r '.covered[]?')
 

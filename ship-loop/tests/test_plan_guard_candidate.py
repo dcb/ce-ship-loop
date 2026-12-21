@@ -4,7 +4,7 @@ import subprocess
 from test_plan_guard_review import Harness, RUN, SCRIPT, UNIT
 
 
-class Candidate(Harness):
+class CandidateFixture(Harness):
     base_conf = Harness.base_conf + (
         "CANDIDATE_SETUP=touch prepared\n"
         "CANDIDATE_CHECK_COMMAND=sh \"$PROBE\"\n"
@@ -58,6 +58,23 @@ if grep -q broken pkg/foo.go; then echo 'candidate failed here'; exit 7; fi
         self.assertIn("candidate_pass", self.manifest()["unit_state"][UNIT], attempt.stderr)
         hook.unlink()
 
+
+class ReplayDiagnostic(CandidateFixture):
+    base_conf = CandidateFixture.base_conf + (
+        "REACCEPT_LIST_COMMAND=echo 'budget notice' >&2 && echo slow\n"
+        "REACCEPT_COMMAND=true\nREACCEPT_AREA_ENTRIES=slow\n"
+    )
+
+    def test_replay_diagnostic_does_not_displace_controller_reply(self):
+        result = self.ship()
+        self.assertIn("budget notice", result.stderr)
+        self.assertEqual(result.returncode, 0)
+        self.assertRegex(result.stdout, r"^[0-9a-f]{12} 1 files\n$")
+        self.assertEqual(len(self.marker.read_text().splitlines()), 1)
+        self.assertEqual(self.git("rev-parse", "HEAD^"), self.parent)
+
+
+class Candidate(CandidateFixture):
     def test_missing_pass(self):
         result = self.manual()
         self.assertNotEqual(result.returncode, 0)
