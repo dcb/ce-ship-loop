@@ -169,8 +169,8 @@ may type it, from that note.
 so in the accounting; recovery is `/ship-models`.
 
 **Resolve, then spawn.** In native Claude Code the harness is `claude`. In T3 follow the T3
-delegation reference: save the `orchestrator_capabilities` output once per round to the run
-directory, run `ship-models.py resolve --harness t3 --role <role> --roster <file>` and pass the
+delegation reference. Resolve each dispatch against the current catalog with
+`ship-models.py resolve --harness t3 --role <role> --roster <file>` and pass the
 returned `target` to `delegate_task`. The cross-provider rule stays: for `alternate-reviewer`,
 takeover and verify, if that target is the author's provider use `t3-review-target.py`. In native
 Codex or Antigravity use the host tool instructions above.
@@ -291,10 +291,8 @@ final check. Report DESIGN_STOPPED to the owner. Never waive a code review.
   from brief to brief and in each result until closed. For every held patch, missing route,
   unallocated number or outside dependency give owner, required approval or allocation,
   exact closing check and disposition. Write “none” if empty;
-- "Build exactly the design note. If it cannot be built as written (a column that does not
-  exist, a statement that cannot use the named key, two rules that contradict), stop and
-  report with the evidence. Where the brief is silent on a business rule, stop and ask.
-  Do not spawn sub-agents; use Edit and Write yourself.";
+- "Follow the packet and cleared note. Stop on contradictions or missing business
+  rules with evidence. Implement directly without subagents.";
 - **claim before you write**: `plan-guard.py claim --run-id <id> --unit <U> --file <path>`
   before creating or changing a file. Claims of parked units and of later areas give way by
   themselves (`taken` in the answer). A `CLAIM_CONFLICT` that remains means a working unit owns
@@ -319,23 +317,24 @@ final check. Report DESIGN_STOPPED to the owner. Never waive a code review.
   `plan-guard.py result`. Files outside the declared ones are reported as
   `scope_expansion`, never committed quietly.
 
-**Check each slice as it lands.** When the design note builds the unit in slices, after each
-slice's builder reports, run one quick correctness reviewer (the `alternate-reviewer` model, the
-correctness lens of `references/review-brief.md` in `ship-loop`, no key: this check is advisory and
-records no verdict) on that slice's diff alone, and send its findings back to the builder before the
-next slice starts. Findings caught here cost one builder pass; the same findings at Step 5 cost a
-review round, and past `MAX_REVIEW_ROUNDS` a takeover. Step 5 still reviews the whole unit.
+**Slices.** After each slice, get one advisory correctness check of its diff from
+the alternate reviewer (review-brief, no key or verdict). Resolve findings before
+continuing. Step 5 still covers the full unit.
 
 **Park while you wait.** When the unit cannot go on until another unit commits, run
 `plan-guard.py park --run-id <id> --unit <U> --reason "<what it waits on>"` before ending your turn,
 so its claims give way to the units still working. Its next claim or result resumes it; it merges
 onto whatever took its files.
 
-Write the builder's report to the result file yourself and run
-`plan-guard.py result --run-id <id> --unit <U> --file <json>`. Then inspect the tree
-(`git status`, `git diff` against the reported paths): where the report and the tree
-disagree, the tree wins. Before review reconcile the inventory with every changed access
-and run the open items' closing checks on the combined change. A required gap blocks review.
+Record the result with `plan-guard.py result --run-id R --unit U --file FILE`.
+Check actual paths, reuse, prior defects, access inventory and open items on the combined diff.
+Resolve gaps before review. Run `plan-guard.py builder-check --run-id R --unit U` for IDs
+and row formats. Submit one combined JSON via the same command with `--file FILE`.
+Use `checks` rows for each requirement, decision and case including unnamed variants.
+Group IDs only for identical evidence. Give `reuse` and `regressions` as specific
+observations or reasons inapplicable. Use `equipment` rows for approved inseparable
+runner changes, otherwise []. Include `--lens ci` when required. Recheck affected rows in
+repair results. The controller checks references, reviewers check behaviour.
 A new test or fixture beside a declared file, and files matching
 `AUTO_ALLOW_GENERATED`, are accepted and listed by the audit; an edit to an existing test
 never is. **`SCOPE_EXPANSION` halts the unit**: authorize it with a logged decision, or

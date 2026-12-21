@@ -49,11 +49,9 @@ the driver before committing. A `scout` or `builder` helper can record results a
 ## Target every check: proportion, not repetition (owner, 2026-12-15)
 Step 7 owns full acceptance after review. Keep mandatory checks. Target earlier runs at
 changed behaviour per ship-unit Step 4. Log why an extra full run was needed.
-- **The builder checks itself before review.** Its brief says: before reporting, run the mutation leg
-  scoped to the files it changed, 300 s at every rigor (the final quality leg runs the full box and reuses
-  each file the cache already measured), kill each survivor with a
-  test or list it as an equivalent with the reason, and show every new refusal red with `breakred`.
-  Review is for design and behaviour, not for test gaps a tool finds unaided.
+- Check the combined diff against every obligation before round 1. Follow ship-unit
+  Step 4 `builder-check`. Require both controls and an independent CI lens for
+  inseparable shared tooling. Keep all mutation, refusal and race proofs.
 - **Round 1 lenses follow the diff**: correctness always; adversarial for critical; data access only
   if a statement or store access changed; security only if authentication, a trust boundary, secrets
   or external input changed; human factors only if a person sees it. Name the reason for each lens.

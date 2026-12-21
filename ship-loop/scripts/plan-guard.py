@@ -3976,6 +3976,8 @@ def cmd_packet(args):
         state["worktree"] = worktree
         touch_active_run(Path(worktree), args.run_id, create=True)
     if unit_stage(state) == "pending":
+        if reviewed_plan(man) and design_review_on(man):
+            state["builder_check_required"] = True
         transition(man, args.unit, "building", "packet attempt %d" % attempt)
     # The declared files are claimed, but never refused: the plan may sequence
     # two units over one file. One already held by another open unit is
@@ -4227,6 +4229,128 @@ def result_shape_hint() -> str:
         return "expected shape: {%s}" % ", ".join(parts)
     except (Operational, OSError, ValueError, AttributeError):
         return "expected shape: see the schema file"
+
+
+def builder_ids(body, note):
+    """Only enumerate defined rows. References in examples or earlier findings aren't decisions."""
+    requirements = parse_fields(body.splitlines()[1:]).get("Requirements", "")
+    ids = set(re.findall(r"\bR\d+\b", requirements))
+    for start, end in re.findall(r"\bR(\d+)\s*(?:[-–—]|to)\s*R?(\d+)\b", requirements):
+        if not 0 <= int(end) - int(start) < 10000:
+            raise Operational("REFUSED", "invalid builder requirement range")
+        ids.update("R%d" % n for n in range(int(start), int(end) + 1))
+    ids.update(re.findall(r"(?m)^[ \t]*(?:#+\s+|[-*|]\s+)?[*`]*([DFI]\d+[a-z]?)\b", note))
+    # Use stable line anchors for unnumbered rows in the reviewed failure table.
+    failure_table = False
+    for number, line in enumerate(note.splitlines(), 1):
+        if line.startswith("#"):
+            failure_table = bool(re.search(r"\bfailure (?:cases|table)\b", line, re.I))
+            rows = False
+        elif failure_table and line.strip().startswith("|"):
+            if re.match(r"^\s*\|\s*:?-{2,}", line):
+                rows = True
+            elif rows and not re.match(r"^\s*\|\s*[*`]*[DFI]\d+[a-z]?\b", line):
+                ids.add("L%d" % number)
+        else:
+            rows = False
+    return sorted(ids or {"unit"})
+
+
+def builder_inputs(man, unit, state):
+    packet = Path(state["packet_path"])
+    if not packet.is_file() or sha256_bytes(packet.read_bytes()) != state["packet_digest"]:
+        raise Operational("REFUSED", "the original packet changed")
+    checks = state.get("design_checks") or []
+    prior = (state.get("design_scope") or {}).get("prior")
+    design = (checks[-1] if checks else prior) or {}
+    note = Path(design["note"]) if design.get("note") else None
+    if note and (not note.is_file() or sha256_bytes(note.read_bytes()) != design["digest"]):
+        raise Operational("REFUSED", "the reviewed note changed")
+    return dict(packet=state["packet_digest"], design=design.get("digest"),
+                ids=builder_ids(man["units"][unit]["body"], note.read_text() if note else ""))
+
+
+def validate_builder_proof(repo, proof, ids):
+    """Validate locations and coverage, never infer test success from a citation."""
+    def require(ok, message):
+        if not ok:
+            raise Operational("BUILDER_GAP", message)
+
+    def detail(value):
+        return isinstance(value, str) and value.strip().lower() not in ("", "-", "todo", "pending", "n/a", "pass", "ok")
+
+    sources = {}
+    def locate(location):
+        path, _, number = location.rpartition(":")
+        require(path and re.fullmatch(r"[1-9]\d{0,7}", number) and not Path(path).is_absolute()
+                and ".." not in Path(path).parts and ".git" not in Path(path).parts,
+                "expected repo-relative path:line")
+        if path not in sources:
+            source = repo / path
+            try:
+                require(source.is_file() and source.resolve() == repo.resolve() / path, "invalid source: " + path)
+                sources[path] = source.read_bytes().splitlines()
+            except (OSError, RuntimeError, ValueError):
+                raise Operational("BUILDER_GAP", "unreadable evidence location")
+        lines = sources[path]
+        require(int(number) <= len(lines) and lines[int(number)-1].strip(), "missing or blank line: " + location)
+
+    require(isinstance(proof, dict) and all(detail(proof.get(k)) for k in ("reuse", "regressions")),
+            "describe required reuse and prior failure checks, or explain why absent")
+    rows, tooling = proof.get("checks"), proof.get("equipment")
+    require(isinstance(rows, list) and isinstance(tooling, list), "checks and equipment must be lists")
+    covered = set()
+    for row in rows + tooling:
+        require(isinstance(row, list) and len(row) == 4 and all(map(detail, row)),
+                "expected four populated fields per evidence row")
+        label, code, test, outcome = row
+        locate(code)
+        locate(test)
+        require(code != test, "cite a distinct assertion or verification line")
+    for label, *_ in rows:
+        covered.update(label.split())
+    missing = sorted(set(ids) - covered)
+    require(not missing, "missing implementation and assertion for " + ", ".join(missing))
+    return sha256_text(canonical({path: sha256_bytes(b"\n".join(lines)) for path, lines in sources.items()}))
+
+
+def cmd_builder_check(args):
+    man = load_manifest(args.run_id)
+    unit = args.unit
+    require_briefed(man, unit, "checking builder evidence")
+    state = unit_state(man, unit)
+    require_design(man, unit, state, "check builder evidence")
+    inputs = builder_inputs(man, unit, state)
+    if not args.file:
+        return "BUILDER_INPUTS", dict(inputs, checks=["IDs separated by spaces", "implementation:line",
+            "assertion:line", "observed behaviour"], equipment=["approval and reason inseparable",
+            "valid control:line", "fault control:line", "observed pass and refusal"])
+    if state.get("review_rounds") or any(s["role"] == "review" and not s.get("retired") for s in state.get("spawns", [])):
+        raise Operational("REFUSED", "preserve first-review evidence, report repairs in the existing result")
+    proof = read_json_file(Path(args.file))
+    citations = validate_builder_proof(unit_repo(man, unit), proof, inputs["ids"])
+    path = run_dir(args.run_id) / "results" / (unit + "-builder-check.json")
+    data = (canonical(proof) + "\n").encode()
+    write_secure(path, data)
+    state["builder_check"] = dict(inputs, sha=sha256_bytes(data), content=unit_content_fingerprint(man, unit),
+                                  citations=citations, ci=bool(proof["equipment"]))
+    save_manifest(man)
+    return "BUILDER_CHECKED", dict(path=str(path), ids=inputs["ids"], ci=bool(proof["equipment"]))
+
+
+def require_builder_check(man, unit, state):
+    if state.get("review_rounds"):
+        return
+    record = state.get("builder_check")
+    if not record and not state.get("builder_check_required"):
+        return
+    path = run_dir(man["run_id"]) / "results" / (unit + "-builder-check.json")
+    if (not record or not path.is_file() or record["sha"] != sha256_bytes(path.read_bytes())
+            or any(record[k] != v for k, v in builder_inputs(man, unit, state).items())
+            or record["citations"] != validate_builder_proof(unit_repo(man, unit), read_json_file(path), record["ids"])
+            or record["content"] != unit_content_fingerprint(man, unit)):
+        raise Operational("BUILDER_GAP", "missing or stale evidence, run builder-check --run-id %s --unit %s --file FILE"
+                          % (man["run_id"], unit))
 
 
 def cmd_result(args):
@@ -4661,6 +4785,7 @@ def cmd_spawn(args):
     if role == "review":
         require_design(man, args.unit, state, "be reviewed as code")
         require_unit_size(man, args.unit, state)
+        require_builder_check(man, args.unit, state)
     recovery = loop_recovery(args.run_id, args.unit, state)
     if role in ("review", "repair") and loop in LOOP_HALTED:
         raise Operational(
@@ -5366,7 +5491,13 @@ def cmd_findings(args):
         )
 
     state = unit_state(man, args.unit)
+    require_builder_check(man, args.unit, state)
     check_round_submissions(man, args.unit, state, doc["findings"])
+    if not state.get("review_rounds") and (state.get("builder_check") or {}).get("ci"):
+        submitted = {s.get("note") for s in state.get("spawns", []) if s.get("role") == "review"
+                     and s.get("used_findings") and not s.get("retired")}
+        if not {"review-round correctness", "review-round ci"} <= submitted:
+            raise Operational("BUILDER_GAP", "inseparable tooling requires separate correctness and ci submissions")
     reviewed_sha = args.sha
     if state.get("assignment_id"):
         reviewed_sha = require_candidate_sha(man, state, args.unit, args.sha, "findings")
@@ -8190,6 +8321,9 @@ def register_trial(man, args):
     if not name or not change:
         raise Operational("REFUSED", "--name and --change must say what was changed")
     reason = args.fourth_reason
+    fifth_reason = args.fifth_reason
+    if fifth_reason is not None and (not fifth_reason.strip() or reason is not None):
+        raise Operational("REFUSED", "give only the explicit owner decision for this fifth trial")
     if reason is not None and not reason.strip():
         raise Operational("REFUSED", "state the owner decision for a fourth trial")
     rows = run_metrics(man)
@@ -8202,6 +8336,7 @@ def register_trial(man, args):
                 or existing["run_id"] == args.run_id or existing["metric"] != args.metric
                 or existing["units"] != args.units or existing["change"] != change
                 or existing.get("fourth_reason") != reason
+                or existing.get("fifth_reason") != fifth_reason
                 or not skill_changes(man)
                 or existing.get("skill_update") != skill_update(man, files)):
             raise Operational("REFUSED", "join requires the same active project trial and exact skill update")
@@ -8216,7 +8351,10 @@ def register_trial(man, args):
     running = [t["name"] for t in active]
     fourth = (len(active) == 3 and reason and args.units >= DEFAULT_TRIAL_UNITS
               and all(t["metric"] != args.metric and not t.get("fourth_reason") for t in active))
-    if len(active) >= 3 and not fourth:
+    fifth = (len(active) == 4 and fifth_reason and args.units >= DEFAULT_TRIAL_UNITS
+             and args.metric == "first_review_per_kloc" and any(t.get("fourth_reason") for t in active)
+             and all(t["metric"] != args.metric and not t.get("fifth_reason") for t in active))
+    if len(active) >= 3 and not (fourth or fifth):
         raise Operational(
             "TRIAL_LIMIT",
             "process trial limit reached (%s). Wait for a verdict: plan-guard.py metrics --run-id %s"
@@ -8229,6 +8367,10 @@ def register_trial(man, args):
         if not fourth:
             raise Operational("REFUSED", "--fourth-reason applies only to a fourth trial")
         trial["fourth_reason"] = reason
+    if fifth_reason is not None:
+        if not fifth:
+            raise Operational("REFUSED", "--fifth-reason applies only to a fifth trial")
+        trial["fifth_reason"] = fifth_reason
     changed = skill_changes(man)
     if changed:
         # The trial is what lets a changed skill go on: from here the run is held to the new one.
@@ -8245,7 +8387,7 @@ def register_trial(man, args):
     tmp.write_text(json.dumps(trials + [trial], indent=1) + "\n", encoding="utf-8")
     os.replace(str(tmp), str(path))
     append_log(args.run_id, "decision", "process change on trial: %s (%s over the next %d units)"
-               % (name, args.metric, args.units), because=change + (" Owner decision: " + reason if reason else ""))
+               % (name, args.metric, args.units), because=change + (" Owner decision: " + (reason or fifth_reason) if reason or fifth_reason else ""))
     return "TRIAL_STARTED", trial_verdict(trial, measured)
 
 
@@ -10475,6 +10617,12 @@ def build_parser():
     p.add_argument("--acknowledge", required=True)
     p.set_defaults(func=cmd_relock)
 
+    p = sub.add_parser("builder-check", help="list builder obligations or validate the combined evidence before review")
+    p.add_argument("--run-id", required=True)
+    p.add_argument("--unit", required=True)
+    p.add_argument("--file", help="JSON with checks, reuse, regressions and equipment")
+    p.set_defaults(func=cmd_builder_check)
+
     p = sub.add_parser("result", help="validate a worker's implementation result")
     p.add_argument("--run-id", required=True)
     p.add_argument("--unit", required=True)
@@ -10593,6 +10741,7 @@ def build_parser():
     )
     p = sub.add_parser("trial", help=trial_help, description=trial_help)
     p.add_argument("--fourth-reason", help="owner decision for one extra trial on a distinct metric, minimum three units")
+    p.add_argument("--fifth-reason", help="explicit owner decision for a distinct first_review_per_kloc trial over 3+ units")
     p.add_argument("--join", action="store_true", help="apply the same project trial to another frozen run")
     p.add_argument("--run-id", required=True)
     p.add_argument("--name", required=True)

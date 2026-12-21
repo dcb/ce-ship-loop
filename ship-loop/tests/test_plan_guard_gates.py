@@ -555,6 +555,31 @@ class Freeze(GatesHarness):
         self.assertEqual(self.guard(*join, *reason)[0], "TRIAL_JOINED")
         self.assertEqual(len(self.guard("metrics", "--run-id", "r2")[1]["trials"]), 4)
 
+    def test_fifth_requires_fresh_authority_independent_metric_and_exact_join(self):
+        self.assertEqual(self.lock(PLAN3)[0], "LOCKED")
+        start = ("trial", "--run-id", RUN)
+        why = ("--fifth-reason", "approve one builder trial")
+        args = ("--name", "builder", "--change", "evidence", "--metric", "first_review_per_kloc")
+        self.assertEqual(self.guard(*start, *args, *why)[0], "REFUSED")
+        for name in ("a", "b", "c"):
+            self.assertEqual(self.trial(name=name)[0], "TRIAL_STARTED")
+        fourth = ("--fourth-reason", "one timing trial")
+        self.assertEqual(self.guard(*start, "--name", "d", "--change", "dispatch",
+                                    "--metric", "test_minutes", *fourth)[0], "TRIAL_STARTED")
+        (self.skill / "ship-loop/SKILL.md").write_text("builder checks")
+        for extra in ((), (*why, "--units", "2"), (*why, "--metric", "hours_to_clean")):
+            self.assertEqual(self.guard(*start, *args, *extra)[0], "TRIAL_LIMIT")
+        for extra in (("--fifth-reason", " "), (*fourth, *why)):
+            self.assertEqual(self.guard(*start, *args, *extra)[0], "REFUSED")
+        word, trial, _, err = self.guard(*start, *args, *why)
+        self.assertEqual(word, "TRIAL_STARTED", err)
+        self.assertEqual(trial["fifth_reason"], why[1])
+        self.assertEqual(self.guard(*start, *args, "--name", "sixth", *why)[0], "TRIAL_LIMIT")
+        join = ("trial", "--run-id", "r2", "--join", *args)
+        self.assertEqual(self.guard(*join)[0], "REFUSED")
+        self.assertEqual(self.guard(*join, *why)[0], "TRIAL_JOINED")
+        self.assertEqual(len(self.guard("metrics", "--run-id", "r2")[1]["trials"]), 5)
+
     def test_a_change_between_runs_is_a_trial_in_the_next_run(self):
         self.assertEqual(self.start()[0], "PREPARED")          # records what r1 ran with
         (self.skill / "ship-unit/SKILL.md").write_text("changed between the runs\n")

@@ -15,8 +15,10 @@ provider entries as the allowed targets. Share that snapshot with each
 provider change. For an explicitly requested model omitted from a short
 catalog, use the tool's search parameter.
 
-Save the capabilities output to a file in the run directory once per round. Resolve each role
-from it with `ship-models.py resolve --harness t3 --role <role> [--step N] --roster <file>`:
+Keep the current catalog in the run directory. Resolve each role at dispatch, including
+repairs. Choose the latest available release of the configured alias. Never reuse
+a previous assignment's version. Exact IDs belong only in calls and execution records.
+Limit the catalog to allowed accounts before running `ship-models.py resolve --harness t3 --role <role> [--step N] --roster <file>`:
 the answer's `target` (`providerInstanceId`, `model`, `options`) is what `delegate_task` takes.
 A `NO_MATCH` names the alias to pass as `search` to `orchestrator_capabilities`; save that
 output and resolve again. Roles are set with `ship-models.py set --harness t3 --role <r> --model

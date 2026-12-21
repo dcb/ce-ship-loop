@@ -19,7 +19,7 @@ Repo {{REPO}}, branch {{BRANCH}}, shared checkout, {{UNIT}} uncommitted. Run {{R
 
 ## Read, from disk
 - The unit's spec: {{PACKET}} (the plan section, verbatim) and the design note {{NOTE}} (if it has a "Revised" section, that wins). The build was to the note.
-- The builder's report, if any: {{RUN_DIR}}/results/{{UNIT}}-*.json. These are claims, not evidence.
+- Check `{{RUN_DIR}}/results/{{UNIT}}-*.json` against the diff. Verify reuse, missing cases and each cited assertion. For repairs check affected rows only.
 - The driver's rulings and decisions for the unit: `python3 {{GUARD}} log --run-id {{RUN_ID}} --render | grep -B1 -A3 {{UNIT}}`. A ruling there is the owner's to veto, not yours to re-open.
 - The diff: {{DIFF}}. Generated paths are left out ({{GENERATED}}); check generated code only through the project's codegen check.
 @@if interdiff
@@ -68,7 +68,7 @@ Security. Authentication, trust boundaries, secrets, data isolation, external in
 Human factors. For a person in a hurry on a bad day: every message is true in every state; a refusal keeps what was typed and says what to do next; a destructive action can be undone or is confirmed; nothing relies on the person remembering or noticing; the failure is recoverable.
 @@end
 @@if round1,lens=ci
-CI. Every CI step proves something and nothing passes vacuously: a check that reports green when its tool errored, a path filter that skips what it should run, a cache keyed on too little or too much, an action not pinned to a full commit SHA, permissions wider than the job needs, a secret exposed to a fork, a step that cannot fail. Show each claim by a planted fault where you can.
+CI. Prove valid operation and planted failure through the actual caller. Check selection, empty assertions, error reporting, caching, deadlines, charging, cleanup, immutable action pins, permissions and secret isolation. Check other units keep their policy.
 @@end
 @@if later
 1. For each previous finding: is it fixed at its cause? Does its proving test or gate row fail without the fix? Break it in a scratch copy, never in the tree. What other state reaches the changed lines?

@@ -56,12 +56,70 @@ class DesignScope(GatesHarness):
     def check(self):
         return self.action("design-check", "--note", str(self.note))[0]
 
+    def proof(self, **fields):
+        data = dict(checks=[["R1", "pkg/foo.go:1", "pkg/existing_test.go:1", "wrong address refused"]],
+                    reuse="existing address validator", regressions="invalid input fails before opening", equipment=[])
+        path = self.tmp / "builder.json"
+        path.write_text(json.dumps({**data, **fields}))
+        return self.action("builder-check", "--file", str(path))
+
+    def test_builder_check_missing_decision_and_changed_code_stop_before_registration(self):
+        self.rigor("normal")
+        self.assertEqual(self.scope(mode="focus"), "DESIGN_FOCUS")
+        self.note.write_text("**D4. Use input.**\n| F8 | narrow |\nI3 validate\nSee F9 in the prior discussion.")
+        self.assertEqual(self.submit(self.spawn()[1]["key"], []), "SUBMITTED")
+        self.assertEqual(self.check(), "DESIGN_CLEAR")
+        self.assertEqual(self.action("builder-check")[1]["ids"], ["D4", "F8", "I3", "R1"])
+        self.assertEqual(self.proof()[0], "BUILDER_GAP")
+        self.assertEqual(self.action("spawn", "--role", "review")[0], "BUILDER_GAP")
+        self.assertFalse(self.manifest()["unit_state"][UNIT].get("spawns"))
+        self.assertEqual(self.proof(checks=[["D4 F8 I3 R1", "pkg/foo.go:1",
+                          "pkg/existing_test.go:1", "invalid address refused"]])[0], "BUILDER_CHECKED")
+        self.write("pkg/foo.go", "package pkg\n// changed\n")
+        self.assertEqual(self.action("spawn", "--role", "review")[0], "BUILDER_GAP")
+
+    def test_unnumbered_failure_rows_and_uncited_changes(self):
+        self.rigor("normal")
+        self.assertEqual(self.scope(mode="focus"), "DESIGN_FOCUS")
+        self.note.write_text("## Failure cases\n| state | next |\n|---|---|\n| open | retry |\n| F1 | stop |")
+        self.assertEqual(self.submit(self.spawn()[1]["key"], []), "SUBMITTED")
+        self.assertEqual(self.check(), "DESIGN_CLEAR")
+        self.assertEqual(self.action("builder-check")[1]["ids"], ["F1", "L4", "R1"])
+        self.assertEqual(self.proof(checks=[["L4 F1 R1", "pkg/foo.go:1",
+                          "pkg/existing_test.go:1", "retry once"]])[0], "BUILDER_CHECKED")
+        self.write("pkg/existing_test.go", "other test\n")
+        self.assertEqual(self.action("spawn", "--role", "review")[0], "BUILDER_GAP")
+
+    def test_builder_check_bad_anchors_or_empty_self_check(self):
+        self.rigor("normal")
+        self.assertEqual(self.scope(), "DESIGN_COVERED")
+        for location in ("pkg/foo.go:1", "absent.go:1", "../note.md:1", "pkg/existing_test.go:3"):
+            self.assertEqual(self.proof(checks=[["R1", "pkg/foo.go:1", location, "refused invalid input"]])[0], "BUILDER_GAP")
+        self.assertEqual(self.proof(reuse="pending")[0], "BUILDER_GAP")
+        self.assertEqual(self.proof(regressions="")[0], "BUILDER_GAP")
+        self.assertEqual(self.proof(equipment=[["runner"]])[0], "BUILDER_GAP")
+
+    def test_shared_runner_requires_a_separate_submitted_ci_lens(self):
+        self.rigor("normal")
+        self.assertEqual(self.scope(), "DESIGN_COVERED")
+        self.write("pkg/existing_test.go", "valid command\nfail on timeout\n")
+        self.assertTrue(self.proof(equipment=[["driver approved inseparable timer", "pkg/existing_test.go:1",
+                            "pkg/existing_test.go:2", "normal pass and timeout refused"]])[1]["ci"])
+        self.assertEqual(self.action("spawn", "--role", "review", "--note", "review-round correctness")[0], "SPAWNED")
+        self.assertEqual(self.submit(self.keys[(UNIT, 0)], []), "SUBMITTED")
+        path = str(self.tmp / "findings.json")
+        self.assertEqual(self.action("findings", "--file", path)[0], "BUILDER_GAP")
+        self.assertEqual(self.action("spawn", "--role", "review", "--note", "review-round ci")[0], "SPAWNED")
+        self.assertEqual(self.submit(self.keys[(UNIT, 1)], []), "SUBMITTED")
+        self.assertEqual(self.action("findings", "--file", path)[0], "FINDINGS_CLEAR")
+
     def test_covered_is_explicit_and_never_credits_code_review(self):
         self.assertEqual(self.scope(), "REFUSED")
         self.rigor("normal")
         self.assertEqual(self.scope(anchor="not in the unit"), "REFUSED")
         self.assertEqual(self.scope(), "DESIGN_COVERED")
         self.assertEqual(self.claim(), "CLAIMED")
+        self.assertEqual(self.proof()[0], "BUILDER_CHECKED")
         self.assertEqual(self.action("spawn", "--role", "review")[1]["reviews"], 1)
         self.assertFalse(self.manifest()["unit_state"][UNIT].get("design_checks"))
         self.rigor("critical")

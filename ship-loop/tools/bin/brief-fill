@@ -76,21 +76,24 @@ rc=$?
 if [ $rc -ne 0 ]; then
   { echo "brief-fill: refused, nothing written:"; sed 's/^/  /' "$tmp.err"; } >&2; rm -f "$tmp.err"; exit 1
 fi
+checklist=
 if [ -n "${REVIEW_CHECKLIST:-}" ]; then
   checklist=$REVIEW_CHECKLIST
   if [[ $checklist != /* ]]; then checklist="$(git rev-parse --show-toplevel)/$checklist"; fi
   [ -f "$checklist" ] || { echo "brief-fill: missing REVIEW_CHECKLIST: $checklist" >&2; exit 1; }
-  # Also recognize the usual U1-builder-... and U1-repair-... filenames.
-  if [[ ${out##*/} =~ ^(U[0-9]+)-(builder|repair)([-.]|$) ]]; then
-    role=${role:-${BASH_REMATCH[2]}}
-    unit=${unit:-${BASH_REMATCH[1]}}
-  fi
-  if [ -n "$role" ]; then
-    run=${run:-${BF_RUN_ID:-}}
-    unit=${unit:-${BF_UNIT:-}}
-    [ -n "$unit" ] && [ -n "$run" ] || { echo "brief-fill: checklist needs --run-id and --unit" >&2; exit 1; }
+fi
+if [[ ${out##*/} =~ ^(U[0-9]+)-(builder|repair)([-.]|$) ]]; then
+  role=${role:-${BASH_REMATCH[2]}}
+  unit=${unit:-${BASH_REMATCH[1]}}
+fi
+if [ -n "$role" ]; then
+  run=${run:-${BF_RUN_ID:-}}
+  unit=${unit:-${BF_UNIT:-}}
+  [ -n "$unit" ] && [ -n "$run" ] || { echo "brief-fill: role needs --run-id and --unit" >&2; exit 1; }
+  if [ -n "${REVIEW_CHECKLIST:-}" ]; then
     plan_guard claims --run-id "$run" --unit "$unit" >"$tmp.claims" || exit 1
-    python3 - "$tmp" "$checklist" <<'PY' || exit 1
+  fi
+  python3 - "$tmp" "${checklist:-}" "$role" <<'PYTHON' || exit 1
 import fnmatch
 import json
 import re
@@ -105,20 +108,29 @@ def matches(path, pattern):
         return matches(path, pattern[1:]) or (bool(path) and matches(path[1:], pattern))
     return bool(path) and fnmatch.fnmatchcase(path[0], pattern[0]) and matches(path[1:], pattern[1:])
 
-brief, checklist = map(Path, sys.argv[1:])
-claims = json.loads(Path(str(brief) + ".claims").read_text().splitlines()[1])
-files = claims["declared"] + [claim["path"] for claim in claims["claims"]]
-paths = [path.rstrip("/").split("/") for path in files]
+brief = Path(sys.argv[1])
 rows = []
-for line in checklist.read_text().splitlines():
-    tag = re.search(r"\(applies:\s*([^)]+)\)", line)
-    if not tag or any(matches(path, glob.strip().split("/")) for glob in tag[1].split(",") for path in paths):
-        rows.append(line)
+if sys.argv[2]:
+    claims = json.loads(Path(str(brief) + ".claims").read_text().splitlines()[1])
+    files = claims["declared"] + [claim["path"] for claim in claims["claims"]]
+    paths = [path.rstrip("/").split("/") for path in files]
+    for line in Path(sys.argv[2]).read_text().splitlines():
+        tag = re.search(r"\(applies:\s*([^)]+)\)", line)
+        if not tag or any(matches(path, glob.strip().split("/")) for glob in tag[1].split(",") for path in paths):
+            rows.append(line)
+rows.extend([
+    "Check the actual diff for required reuse, conflicting defaults and prior failure classes.",
+    "Map each mandatory clause, decision and case (including variants) to implementation path:line, "
+    "assertion path:line and observed effect. Include unnumbered cases. Totals prove no individual case.",
+    "Report gaps. Route shared runner changes separately. For approved inseparable tooling give "
+    "distinct valid and planted-fault evidence at the real entry point for independent CI review.",
+    "Update only affected evidence in this repair." if sys.argv[3] == "repair" else
+    "Give the orchestrator your rows for builder-check with the existing result. No extra full run."
+])
 lines = brief.read_text().splitlines()
 end = next((i for i in reversed(range(len(lines))) if lines[i].startswith("Return at most 15 lines")), len(lines))
 lines[end:end] = ["", *rows, ""]
 brief.write_text("\n".join(lines) + "\n")
-PY
-  fi
+PYTHON
 fi
 mkdir -p "$(dirname "$out")" && cp "$tmp" "$out" && chmod 600 "$out" && printf '%s\n' "$out"

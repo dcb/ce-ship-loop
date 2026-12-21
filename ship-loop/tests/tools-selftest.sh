@@ -802,8 +802,12 @@ ROWS
     done
     ok "brief-fill: $role drops unrelated rows" lacks "$(cat "lessons/$role.md" 2>/dev/null)" unrelated
     ok "brief-fill: $role anchors single stars to a path segment" lacks "$(cat "lessons/$role.md" 2>/dev/null)" 'only direct children'
+    ok "brief-fill: $role checks conformance" grep -q "assertion path:line" "lessons/$role.md"
+    ok "brief-fill: $role separates tooling" grep -q "independent CI review" "lessons/$role.md"
     ok "brief-fill: $role preserves closing line" eq "$(tail -1 "lessons/$role.md" 2>/dev/null)" "Return at most 15 lines."
   done
+  (cd bf && brief-fill ../lessons/t.md --out proof.md --role builder --run-id fixture --unit U1 >/dev/null)
+  ok "brief-fill: proof with no checklist" grep -q 'builder-check' bf/proof.md
   rm lessons/checks.md
   out=$(fill_role repair 2>&1); rc=$?
   ok "brief-fill: missing checklist refused and named" eq "$rc:$(grep -c 'checks.md' <<<"$out")" "1:1"

@@ -240,8 +240,9 @@ wrote themselves or a one-unit change; it is logged and shown in the audit.
      configured launchers, existing tests and section 2 of `run-tooling.md`. Reuse the
      existing checks. Prove acceptance on realistic data, including a planted fault.
      For missing coverage add the smallest adapter. Independently review and commit
-     shared tooling separately under its approved unit or authorised driver fix. Include
-     any inseparable tooling in the consumer's size, tests and review; never exclude it;
+     shared tooling separately under an approved unit or authorised driver fix before
+     relying on it. If inseparable, record approval, count its size, prove a valid
+     case and planted refusal through the caller, and require independent CI review.
    - **the commit check** (`CANDIDATE_CHECK_COMMAND`): the command CI runs for a push
      (lint, build, the fast tests; under ten minutes). `ship-commit` runs it on a clean
      checkout of the exact tree before every commit. Without it no unit starts
@@ -327,14 +328,12 @@ and `status --order` at handoff. The driver owns the following decisions.
   If over estimate, log why and separate unrelated work before it grows. The first
   review refuses more than 1.5 times `UNIT_MAX_LINES`. Plan changes need approval and
   relock. Use `size-accept --reason` only for an indivisible operation.
-- **Every agent is recorded** with `plan-guard.py spawn` before it starts (the unit
-  orchestrator does this for its unit's agents). Review and verify spawns return a key: it goes
-  in that reviewer's brief and nowhere else.
-- **The unit orchestrator reads its unit's final diff** and records it:
-  `plan-guard.py read --run-id <id> --unit <U> --note "<what you checked>"`. The note says
-  what it looked at: the data each statement reads, the states handled, what it would
-  refuse. The verdict is refused without a read of the current content. You read a diff
-  yourself only when a summary or the audit gives a reason.
+- Register every worker with `plan-guard.py spawn` before dispatch. Only the assigned
+  reviewer or verifier receives its key. Never display keyed briefs.
+- The orchestrator checks `builder-check` against the combined diff before review.
+  Before verdict it reads the final content and records `plan-guard.py read --run-id R
+  --unit U --note "..."` covering data reads, states and refusals. The driver
+  reopens the diff only for a specific audit or summary concern.
 - **After each commit, compound the unit** before the next unit's design note is written.
   Group the unit's blocking findings into defect classes and compare them with the earlier
   units' (`reviews/` in the run dir). A class seen in an earlier unit is a repeat: the guard
@@ -494,7 +493,9 @@ you change a skill's text, a brief, a check, the checklist or the config during 
 it. `KEEP`: it stays. `REVERT`: undo it in the same round and log that; a change that did
 not move its number is cost. Three trials may run at once. Only on explicit owner direction,
 record `--fourth-reason "<owner decision>"` for one extra trial on a different metric
-over at least three units. Include it on joins. Report overlap and avoid causal claims.
+over at least three units. With four running, a separate explicit owner decision
+(`--fifth-reason`) allows one fifth for an unused `first_review_per_kloc` metric over
+at least three units. Repeat the exact reason on joins. Report overlap without causal claims.
 
 **The skill is frozen while a run is going.** For an explicit owner-approved rollout,
 hold new units, test separately, register one trial and use the same arguments with
