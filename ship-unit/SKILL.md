@@ -110,8 +110,15 @@ Every builder and reviewer brief quotes this section verbatim.
   state-table row, or a surviving mutant in critical code.
 - **R7.** Test support used by more than one area (rigs, factories, seed rows, database
   setup) lives in the project's shared fixtures, not in a copy per area.
-- **R8.** Show the target assertion fail before the fix or with its guard removed, then
-  pass after restoration. Use `breakred` with `--ran` and `--assert` for a deliberate break.
+- **R8.** On edits run affected logic/component tests and focused real checks for changed
+  boundaries (browser focus, layout, accessibility, storage, concurrency). Expand on uncertain
+  impact. Run the full browser/accessibility matrix at feature completion and regression
+  before release. Earlier explicit requirements always stand.
+  Test ordinary behaviours directly, including negative cases. Require failure proof per
+  distinct critical safeguard (authority, privacy, integrity, recovery, safety, test gates)
+  and wherever explicitly required. Prefer the actual pre-fix assertion failure then pass.
+  Otherwise break only that safeguard at its enforcing layer. Never multiply one proof by
+  variant or reviewer. Keep required independent checks and mutation.
   For polls, streams and locks, assert observable progress (such as an advancing
   cursor), bound waits and guarantee cleanup on failure. Compilation errors and
   watchdog timeouts leave a mutation unresolved and cannot prove an assertion.
@@ -297,13 +304,13 @@ final check. Report DESIGN_STOPPED to the owner. Never waive a code review.
   before creating or changing a file. Claims of parked units and of later areas give way by
   themselves (`taken` in the answer). A `CLAIM_CONFLICT` that remains means a working unit owns
   it: write that change as a patch in the run dir, report it, and go on with what is not blocked;
-- **where to work**: its own worktree when units run in parallel; break code to see a test
-  red only through the break-to-red helper or in a copy;
+- **where to work**: a separate worktree for parallel units;
 - **self-check before review**: the mutation leg scoped to the files it changed (300 s at
   every rigor; the final quality leg runs the full box and reuses what the cache measured); kill each survivor with a test or list it as an equivalent in
-  the controller's `file:line` format with why. For each new refusal use
-  `breakred FILE --old X --new Y --copy --ran LINE --assert TEXT -- CMD`. Record the guard removed, exact failed
-  assertion and restored pass. For races record the competing operation, observed wait
+  the controller's `file:line` format with why. For R8 deliberate probes use
+  `breakred FILE --old X --new Y --copy --ran LINE --assert TEXT -- CMD`.
+  Check existing output for the exact target and absence of the failure message first.
+  Record safeguard, failing assertion and restored pass. For races record competing operation, observed wait
   at the intended lock and committed results in both orders;
 - **before reporting**: run affected tests through the impact-aware runner, exercise the
   changed real boundary and run the project's finish tool. Step 7 owns full acceptance.
@@ -442,11 +449,9 @@ earlier units' (`<run dir>/reviews/`): a class seen before gets a guard that fai
 the driver, and a row in the design note's failure or lifetimes table. A class that returns
 after its guard exists means the guard is wrong: fix the guard.
 
-**Verify in proportion.** Each round: build, the affected tests, and a red-before-green
-check (R8) for every test added or whose target changed. Report the guard removed or fault
-restored, failed assertion and restored pass as in Step 4. For races show the observed wait
-and committed result in both orders. Before verdict ensure the full affected suite,
-lint and types cover the final changes against the run's base. Step 7 runs acceptance.
+**Repairs.** Build, run affected tests and apply R8 to changed safeguards. Report evidence
+as in Step 4. Before verdict ensure the full affected suite, lint and types cover final
+changes against the run's base. Step 7 runs acceptance.
 
 **The loop ends by rule, and there is no fourth review.** Review is sampling: a fresh
 reviewer always finds another edge, and each repair widens the surface. A unit that keeps
@@ -478,7 +483,7 @@ refuses another review or repair spawn until a takeover is recorded.
    `plan-guard.py design-review`; it is input for the takeover, never instead of it). Its task:
    judge whether the design is the cause (yes: redesign the weak part as ONE change, with the
    state table it writes; no: fix the remaining findings at their cause), prove each changed
-   row red then green, and return a result like a builder. Do not review the unit yourself
+   row per R8, and return a result like a builder. Do not review the unit yourself
    before it, and do not write the fix yourself.
 4. **Verify**: one `spawn --role verify` review scoped to the takeover's change and table, by a
    provider different from the takeover's (the same T3 check on its `--note`). It uses the verify

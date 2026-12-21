@@ -47,8 +47,9 @@ commit and release the shared test stack. The driver runs `reaccept --run-id R` 
 the driver before committing. A `scout` or `builder` helper can record results and merge findings.
 
 ## Target every check: proportion, not repetition (owner, 2026-12-15)
-Step 7 owns full acceptance after review. Keep mandatory checks. Target earlier runs at
-changed behaviour per ship-unit Step 4. Log why an extra full run was needed.
+Apply ship-unit R8. Target edits, run unit acceptance in Step 7, full browser and
+accessibility at feature completion and regression before release. Keep earlier mandatory
+checks. Log extra runs and charge copies to the unit.
 - Check the combined diff against every obligation before round 1. Follow ship-unit
   Step 4 `builder-check`. Require both controls and an independent CI lens for
   inseparable shared tooling. Keep all mutation, refusal and race proofs.

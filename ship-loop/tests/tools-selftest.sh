@@ -674,6 +674,7 @@ if sel reviewround; then
   ok "review-round: the interdiff names the file that changed between rounds" grep -q '^=== gen/x.go' "$d/reviews/U1-r1-to-r2.interdiff"
   ok "review-round: the interdiff leaves out files that did not change" eq "$(grep -c '^=== src/a.txt' "$d/reviews/U1-r1-to-r2.interdiff")" 0
   ok "review-round: a round 2 brief verifies the fixes" grep -q 'verifies the fixes' "$d/briefs/U1-r2-correctness.md"
+  ok "review-round: independently inspect existing R8 proof" grep -q 'Inspect R8 evidence' "$d/briefs/U1-r2-correctness.md"
   ok "review-round: a round 2 brief points at the interdiff" grep -q 'U1-r1-to-r2.interdiff' "$d/briefs/U1-r2-correctness.md"
   (cd rr && review-round --run-id $R --unit U1 --round 3 --lens nonsense >/dev/null 2>&1); ok "review-round: an unknown lens is a usage error" eq "$?" 64
   (cd rr && review-round --run-id no-such --unit U1 --round 1 --lens ci >/dev/null 2>&1); ok "review-round: an unknown run is refused" eq "$?" 1
@@ -779,6 +780,7 @@ if sel brieffill; then
   ok "brief-fill: the takeover brief has no verify part" lacks "$(cat bf/tk.md)" 'verify review of the takeover'
   brief-fill "$R/takeover-brief.md" --out bf/vf.md --flag verify --set UNIT=U1 --set RUN_ID=r --set RUN_DIR=/rd --set REPO=/x --set PACKET=p --set NOTE=n --set GUARD=g --set DIFF=d --set KEY=k --set FINDINGS_FILE=f --list "HISTORY=$tmp/bf/*.txt" >/dev/null
   ok "brief-fill: the verify brief fills" grep -q 'verify review of the takeover' bf/vf.md
+  ok "brief-fill: verify independently checks R8 evidence" grep -q 'Check R8 evidence' bf/vf.md
   brief-fill "$R/unit-orchestrator-brief.md" --out bf/uo.md --set UNIT=U1 --set RUN_ID=r --set RUN_DIR=/rd --set REPO=/x --set SHIP_UNIT=/s/ship-unit/SKILL.md --set SHIP_LOOP=/s/ship-loop >/dev/null
   for f in tk vf uo; do ok "brief-fill: the $f brief ends with the closing line" eq "$(tail -n 4 bf/$f.md | grep -c 'Return at most 15 lines')" 1; done
   ok "brief-fill: the review template ends with the closing line" grep -q '^Return at most 15 lines' "$R/review-brief.md"
@@ -803,6 +805,8 @@ ROWS
     ok "brief-fill: $role drops unrelated rows" lacks "$(cat "lessons/$role.md" 2>/dev/null)" unrelated
     ok "brief-fill: $role anchors single stars to a path segment" lacks "$(cat "lessons/$role.md" 2>/dev/null)" 'only direct children'
     ok "brief-fill: $role checks conformance" grep -q "assertion path:line" "lessons/$role.md"
+    ok "brief-fill: $role targets distinct safeguards" grep -q "distinct critical safeguards" "lessons/$role.md"
+    ok "brief-fill: $role budgets copies" grep -q "Charge all copies" "lessons/$role.md"
     ok "brief-fill: $role separates tooling" grep -q "independent CI review" "lessons/$role.md"
     ok "brief-fill: $role preserves closing line" eq "$(tail -1 "lessons/$role.md" 2>/dev/null)" "Return at most 15 lines."
   done

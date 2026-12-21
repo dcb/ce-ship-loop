@@ -61,9 +61,8 @@ code against these answers; a missing answer is a finding.
 2. **Connection-pooler memory per login.** What each distinct login, database or
    pool-mode combination costs the pooler (server connections, prepared statements, memory
    per client) and the bound on how many exist; what happens at the bound.
-3. **Checks that can pass while checking nothing.** For every guard, assertion, selftest
-   and gate the unit adds: the planted fault that turns it red, and that the check fails
-   when its own tool errors, finds no files, or reads an empty set.
+3. **Vacuous passes.** Name failure proofs for critical safeguards and explicit requirements
+   (R8). New gates must reject planted faults, tool errors, no matches and empty inputs.
 4. **Privilege and trust boundaries.** Who can write what a privileged process later
    reads (a table, a file, a queue, an environment variable, a config); what a caller
    with the lowest role can make the privileged side do; advisory locks, lock names and

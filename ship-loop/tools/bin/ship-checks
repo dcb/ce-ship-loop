@@ -5,10 +5,16 @@ Example checks.json (one or more rows):
 [{"units":["U1"], "inputs":["src/books/*","tests/books/*"],
   "argv":["make","test-books"], "expect":"books tests passed"}]
 
-Run ship-checks checks.json unit U1, related FILE..., since FULL_COMMIT, or all.
+Run ship-checks checks.json unit U1, related FILE..., since FULL_COMMIT, edit FULL_COMMIT, or all.
 Paths use fnmatch from the root, * includes slashes. Declare shared inputs
 on every affected row. An unmapped file or a change to the map runs all rows.
 Supply --explain to inspect selection without running any tests.
+
+For quick feedback only, edit selects affected logic, component and targeted
+boundary checks. Set "tier":"feature" or "tier":"release" on broad suites
+and assign them to their completion units. Default "tier":"edit". If any
+changed input lacks focused coverage, include its affected broad suites.
+All formal modes ignore tier. Never bind edit to acceptance or replay.
 
 Optional per row: "setup":{"files":["lock","fixture.py"],"argv":["python3",
 "fixture.py"],"expect":"ready"}. List every immutable input file. Write pure
@@ -56,8 +62,10 @@ def validate(rows):
         raise ValueError("expected a nonempty array of checks")
     required = {"units", "inputs", "argv", "expect"}
     for i, row in enumerate(rows, 1):
-        if not isinstance(row, dict) or set(row) - {"setup", "timing_group"} != required:
+        if not isinstance(row, dict) or set(row) - {"setup", "timing_group", "tier"} != required:
             raise ValueError(f"check {i} needs units, inputs, argv, expect")
+        if row.get("tier", "edit") not in ("edit", "feature", "release"):
+            raise ValueError(f"check {i} has an invalid tier")
         if not strings(row["units"]) or not all(re.fullmatch(r"U[0-9]+", u) for u in row["units"]):
             raise ValueError(f"check {i} has an invalid unit")
         if not strings(row["inputs"]) or not all(map(relative, row["inputs"])):
@@ -98,7 +106,7 @@ def select(rows, args):
         if matches:
             return matches
         raise ValueError("unknown unit")
-    if args.mode == "since" and len(args.keys) == 1:
+    if args.mode in ("since", "edit") and len(args.keys) == 1:
         paths = changes(args.keys[0])
         if not paths:
             print("ship-checks: empty delta, running all checks", file=sys.stderr)
@@ -106,7 +114,7 @@ def select(rows, args):
     elif args.mode == "related" and args.keys:
         paths = args.keys
     else:
-        raise ValueError("use all, unit U<number>, related FILE... or since FULL_COMMIT")
+        raise ValueError("use all, unit U<number>, related FILE..., edit or since FULL_COMMIT")
     selected = set()
     for path in paths:
         if not relative(path):
@@ -117,6 +125,9 @@ def select(rows, args):
         if not hits or Path(path).resolve() == args.map.resolve():
             print("ship-checks: full selection for changed map or unknown input", file=sys.stderr)
             return rows
+        if args.mode == "edit":
+            focused = {i for i in hits if rows[i].get("tier", "edit") == "edit"}
+            hits = focused or hits
         selected.update(hits)
     return [row for i, row in enumerate(rows) if i in selected]
 
@@ -273,7 +284,7 @@ def main():
         return forecast()
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("map", type=Path)
-    parser.add_argument("mode", choices=["all", "unit", "related", "since"])
+    parser.add_argument("mode", choices=["all", "unit", "related", "since", "edit"])
     parser.add_argument("keys", nargs="*")
     parser.add_argument("--explain", action="store_true")
     parser.add_argument("--budget-seconds", type=seconds)
@@ -282,6 +293,8 @@ def main():
         rows = json.loads(args.map.read_text(encoding="utf-8"))
         validate(rows)
         selected = select(rows, args)
+        if args.mode == "edit":
+            print("ship-checks: diagnostic only, %d of %d checks" % (len(selected), len(rows)), file=sys.stderr)
         if args.explain:
             for row in selected:
                 print(json.dumps({"units": row["units"], "expect": row["expect"]}))

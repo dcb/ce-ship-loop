@@ -8316,6 +8316,55 @@ def cmd_trial(args):
         return register_trial(man, args)
 
 
+def save_trials(man, trials):
+    path = metrics_dir(man) / TRIALS_FILE
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(trials, indent=1) + "\n", encoding="utf-8")
+    os.replace(str(tmp), str(path))
+
+
+def amend_testing(man, args, trials, trial, rows, measured):
+    """One explicit update before any result, keeping the original cohort and baseline."""
+    reason = args.amend_test_reason.strip()
+    changed = skill_changes(man)
+    if (len(reason) < 20 or args.fourth_reason or args.fifth_reason or not trial
+            or args.metric != "test_minutes" or trial["metric"] != args.metric
+            or args.units != trial["units"] or args.units < DEFAULT_TRIAL_UNITS
+            or not trial.get("skill_update") or not changed):
+        raise Operational("REFUSED", "identify the frozen testing trial, same sample and explicit owner decision")
+    allowed = {"ship-loop/scripts/plan-guard.py", "ship-loop/tools/bin/ship-checks",
+               "ship-loop/tools/bin/brief-fill", "ship-loop/SKILL.md", "ship-unit/SKILL.md",
+               "ship-plan/SKILL.md"}
+    if any(p not in allowed and not (p.startswith("ship-loop/references/") and p.endswith(".md"))
+           for p in changed):
+        raise Operational("REFUSED", "testing amendment includes unrelated files")
+    files = skill_files()
+    if files.keys() != man["skill"]["files"].keys():
+        raise Operational("REFUSED", "testing amendment cannot add or remove skill files")
+    update = skill_update(man, files)
+    amendment = trial.get("amendment")
+    details = dict(reason=reason, change=args.change.strip(), skill_update=update)
+    verdict = trial_verdict(trial, measured)
+    if args.join:
+        if (not amendment or amendment["run_id"] == args.run_id or verdict["verdict"] != "RUNNING"
+                or any(amendment[k] != v for k, v in details.items())):
+            raise Operational("REFUSED", "join requires the exact active testing amendment")
+    else:
+        if (amendment or trial["run_id"] != args.run_id or verdict["measured_units"]
+                or any(r.get("certified_at") and r.get("started_at", "") > trial["started_at"] for r in measured)):
+            raise Operational("REFUSED", "only the originating run may amend once before any eligible certification")
+        trial["amendment"] = dict(details, run_id=args.run_id, recorded_at=now_ts(),
+                                  skill_files=changed)
+        save_trials(man, trials)
+    man["skill"] = {"files": files, "since": None}
+    save_manifest(man)
+    record_metrics(man, rows)
+    action = "joined" if args.join else "recorded"
+    append_log(args.run_id, "decision", action + " testing amendment: " + trial["name"],
+               because=details["change"] + " Owner decision: " + reason)
+    return ("TRIAL_JOINED" if args.join else "TRIAL_AMENDED"), trial_verdict(trial, measured)
+
+
 def register_trial(man, args):
     name, change = args.name.strip(), args.change.strip()
     if not name or not change:
@@ -8330,9 +8379,11 @@ def register_trial(man, args):
     measured = measured_units(man, rows)
     trials = read_trials(man)
     existing = next((t for t in trials if t["name"] == name), None)
+    if args.amend_test_reason is not None:
+        return amend_testing(man, args, trials, existing, rows, measured)
     if args.join:
         files = skill_files()
-        if (not existing or trial_verdict(existing, measured)["verdict"] != "RUNNING"
+        if (not existing or existing.get("amendment") or trial_verdict(existing, measured)["verdict"] != "RUNNING"
                 or existing["run_id"] == args.run_id or existing["metric"] != args.metric
                 or existing["units"] != args.units or existing["change"] != change
                 or existing.get("fourth_reason") != reason
@@ -8379,13 +8430,8 @@ def register_trial(man, args):
         trial["skill_update"] = skill_update(man, files)
         man["skill"] = {"files": files, "since": None}
         save_manifest(man)
-    folder = metrics_dir(man)
-    folder.mkdir(parents=True, exist_ok=True)
     record_metrics(man, rows)
-    path = folder / TRIALS_FILE
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(trials + [trial], indent=1) + "\n", encoding="utf-8")
-    os.replace(str(tmp), str(path))
+    save_trials(man, trials + [trial])
     append_log(args.run_id, "decision", "process change on trial: %s (%s over the next %d units)"
                % (name, args.metric, args.units), because=change + (" Owner decision: " + (reason or fifth_reason) if reason or fifth_reason else ""))
     return "TRIAL_STARTED", trial_verdict(trial, measured)
@@ -10742,6 +10788,7 @@ def build_parser():
     p = sub.add_parser("trial", help=trial_help, description=trial_help)
     p.add_argument("--fourth-reason", help="owner decision for one extra trial on a distinct metric, minimum three units")
     p.add_argument("--fifth-reason", help="explicit owner decision for a distinct first_review_per_kloc trial over 3+ units")
+    p.add_argument("--amend-test-reason", help="owner decision to amend the same testing trial once before results")
     p.add_argument("--join", action="store_true", help="apply the same project trial to another frozen run")
     p.add_argument("--run-id", required=True)
     p.add_argument("--name", required=True)

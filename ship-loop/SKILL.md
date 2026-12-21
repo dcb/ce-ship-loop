@@ -388,10 +388,10 @@ When the last unit of an area is committed, push (when the run may) and wait for
    area. Repeat the same sweep command after repairs. With direct inputs configured,
    only failed checks and checks whose direct files changed reopen. Omit `--units`
    below so the same checks run only once.
-   Drive the area's paths end to end as a person would
-   use them (the screens through a browser tool, the commands, the calls), on realistic
-   data, in every form factor the project targets. Keep the evidence: screenshots, the
-   numbers, the outputs.
+   At feature completion verify the full browser and accessibility matrix across
+   target form factors. Exercise real commands and calls on realistic data.
+   Require full regression before release. Block on missing cases. Respect capture
+   restrictions. Preserve earlier required gates and avoid duplicate discretionary runs.
    When the budget adapter already timed these targets, use the recorded minutes.
    Otherwise **time the CI in the same worktree.** `tools/bin/standalone-check --units "<the area's
    units>" --times <root>/plans/<plan-slug>-ci-<area>.tsv --prev <the previous area's .tsv>`
@@ -496,17 +496,17 @@ record `--fourth-reason "<owner decision>"` for one extra trial on a different m
 over at least three units. With four running, a separate explicit owner decision
 (`--fifth-reason`) allows one fifth for an unused `first_review_per_kloc` metric over
 at least three units. Repeat the exact reason on joins. Report overlap without causal claims.
+Before any eligible certification the originating driver may update a frozen
+`test_minutes` trial once on explicit owner direction. Use the same name, metric
+and sample (3+), new change and `--amend-test-reason "<owner words>"`. Join identically.
+Keep the original baseline and start. Report mixed exposure and pre-review time separately.
 
 **The skill is frozen while a run is going.** For an explicit owner-approved rollout,
 hold new units, test separately, register one trial and use the same arguments with
 `--join` for sibling locks. Preserve all submissions and resume after verifying hashes.
-Otherwise nobody in the run edits the skill's files
-(`SKILL.md`, the references and brief templates, the controller, the tools). A defect or an
-improvement in the loop is logged (`log --kind note --text "skill proposal: <what>" --because "<the measure>"`)
-and left for a separate session between runs, which makes at most three changes; each is a
-trial in the next run. The controller holds the run to it: with skill files that differ from
-the ones the run was locked with, or from the project's last run, no unit starts
-(`SKILL_CHANGED`) until the change is undone or on trial.
+Otherwise log proposals with the measurement and leave skill files untouched.
+Between runs make at most three changes, each on trial next run. Skill drift
+blocks new units (`SKILL_CHANGED`) until undone or on trial.
 
 For the cost of the run itself, `run-tooling.md` section 1: run `tools/bin/mine` on the
 round's transcripts with `--compare`; it also writes the report's **Cost** section (tokens,

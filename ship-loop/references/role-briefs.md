@@ -23,7 +23,7 @@ Include ship-unit's early-run exceptions in builder and repair briefs.
 Write `results/<UNIT>-<attempt>.json` using the implementation result schema. Its evidence
 must include the list and a query inventory for every changed access (caller, columns used,
 expected rows, calls per request, limiting index, measured work on realistic data). Include
-the guard removed, failed assertion and observed wait for races.
+required R8 evidence and observed waits for races.
 Closing line.
 
 ## Repair

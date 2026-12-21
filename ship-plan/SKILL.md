@@ -36,6 +36,29 @@ Preserve estimates for unchanged units. Give each unit:
   Target 300 seconds for normal mutation and 900 for critical. Keep expensive
   survivors visible. Split or flag excess cost without dropping required tests.
 
+Assign each case to its cheapest faithful layer and first required gate. Put the
+trigger and owner in the existing test row and Verification Contract.
+
+- Edits run affected deterministic logic and component cases. Browser behaviour
+  such as keyboard focus needs a targeted real browser case. Storage, permission
+  and race claims need their real boundary. Map dynamic inputs, styles, fixtures,
+  configuration and tools. Unknown impact expands selection.
+- Unit acceptance proves the changed operation. Name the feature completion unit
+  that runs the full browser and accessibility matrix before consumers proceed.
+  Bind full regression to the release gate. Keep named combinations, negative
+  cases, independent reviews and earlier required gates. Never rely on an
+  unreachable sweep or assume evidence can transfer between trees.
+- Require deliberate fault injection only for distinct critical safeguards and
+  explicit obligations per ship-unit R8. Use pre-fix failure evidence when valid.
+  Budget setup, both passing runs, failure and teardown for any remaining probe.
+  Charge scratch copies to their originating unit. Report total work and elapsed
+  time separately. Aim for seconds per edit, under a minute for ordinary unit
+  verification and minutes per feature. Rework expensive placement before lock.
+
+For existing locks, change only discretionary work immediately. Moving a required
+case needs a reviewed amendment mapping old case to new gate, runner selection,
+failure control and blocking checkpoint. Keep the original until adoption.
+
 Read preflight’s `mutation_reach` before finalizing estimates. For each broad
 line (at least 50 tests in a historical coverage map), identify the shared
 function, name a focused test that detects a changed branch, and include a

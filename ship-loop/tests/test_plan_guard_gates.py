@@ -580,6 +580,52 @@ class Freeze(GatesHarness):
         self.assertEqual(self.guard(*join, *why)[0], "TRIAL_JOINED")
         self.assertEqual(len(self.guard("metrics", "--run-id", "r2")[1]["trials"]), 5)
 
+    def test_testing_amendment_preserves_trial_and_binds_joins(self):
+        self.assertEqual(self.lock(PLAN3)[0], "LOCKED")
+        for name in "abc":
+            self.assertEqual(self.trial(name=name)[0], "TRIAL_STARTED")
+        start = ("trial", "--run-id", RUN)
+        join = ("trial", "--run-id", "r2", "--join")
+        args = ("--name", "dispatch", "--metric", "test_minutes")
+        initial = (*args, "--change", "shared setup", "--fourth-reason", "approved fourth")
+        path = self.skill / "ship-unit/SKILL.md"
+        path.write_text("shared setup")
+        self.assertEqual(self.guard(*start, *initial)[0], "TRIAL_STARTED")
+        self.assertEqual(self.guard(*join, *initial)[0], "TRIAL_JOINED")
+        before = self.guard("metrics", "--run-id", RUN)[1]["trials"]
+        amend = (*args, "--change", "tiered checks", "--amend-test-reason", "apply tiered tests to both runs now")
+        self.assertEqual(self.guard(*start, *amend)[0], "REFUSED")
+        path.write_text("tiered tests")
+        stray = self.skill / "ship-loop/scripts/unrelated.py"
+        stray.write_text("other")
+        self.assertEqual(self.guard(*start, *amend)[0], "REFUSED")
+        stray.unlink()
+        for extra in [("--units", "4"), ("--metric", "hours_to_clean"), ("--amend-test-reason", " ")]:
+            self.assertEqual(self.guard(*start, *amend, *extra)[0], "REFUSED")
+        self.assertEqual(self.guard(*start, *amend)[0], "TRIAL_AMENDED")
+        self.assertEqual(self.guard(*join, *initial)[0], "REFUSED")
+        self.assertEqual(self.guard(*join, *amend, "--change", "different")[0], "REFUSED")
+        path.write_text("drift")
+        self.assertEqual(self.guard(*join, *amend)[0], "REFUSED")
+        self.assertEqual(self.guard(*start, *amend)[0], "REFUSED")
+        path.write_text("tiered tests")
+        self.assertEqual(self.guard(*join, *amend)[0], "TRIAL_JOINED")
+        after = self.guard("metrics", "--run-id", RUN)[1]["trials"]
+        self.assertEqual(after[-1].pop("amendment")["change"], "tiered checks")
+        self.assertEqual(after, before)
+
+    def test_testing_amendment_refuses_existing_results(self):
+        path = self.skill / "ship-unit/SKILL.md"
+        path.write_text("shared setup")
+        args = ("trial", "--run-id", RUN, "--name", "testing", "--metric", "test_minutes", "--change", "setup")
+        self.assertEqual(self.guard(*args)[0], "TRIAL_STARTED")
+        path.write_text("tiered tests")
+        unit = dict(started_at="2026-03-01T11:00:00Z", certified_at="2026-03-01T12:00:00Z", test_minutes=2)
+        other = self.runs / "_metrics" / self.repo.name / "earlier.json"
+        other.write_text(json.dumps({"units": {"U5": unit}}))
+        self.assertEqual(self.guard(*args, "--amend-test-reason", "apply tiered tests to both runs now")[0], "REFUSED")
+        self.assertEqual(self.start()[0], "SKILL_CHANGED")
+
     def test_a_change_between_runs_is_a_trial_in_the_next_run(self):
         self.assertEqual(self.start()[0], "PREPARED")          # records what r1 ran with
         (self.skill / "ship-unit/SKILL.md").write_text("changed between the runs\n")

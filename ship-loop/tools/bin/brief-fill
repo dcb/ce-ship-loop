@@ -119,6 +119,10 @@ if sys.argv[2]:
         if not tag or any(matches(path, glob.strip().split("/")) for glob in tag[1].split(",") for path in paths):
             rows.append(line)
 rows.extend([
+    "Apply ship-unit R8. Run affected logic/component tests and targeted real boundaries on edits. "
+    "Keep explicit gates. Full browser/accessibility at feature completion and regression before release. "
+    "Require failure proof only for distinct critical safeguards or explicit requirements. "
+    "Prefer a pre-fix failure. Charge all copies to this unit.",
     "Check the actual diff for required reuse, conflicting defaults and prior failure classes.",
     "Map each mandatory clause, decision and case (including variants) to implementation path:line, "
     "assertion path:line and observed effect. Include unnumbered cases. Totals prove no individual case.",

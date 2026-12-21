@@ -56,7 +56,7 @@ Adversarial. Find the input or state that defeats it.
 - Input classes in every state: unread, failed, malformed, empty, oversized, concurrent, retried, after an outage, after a crash between any two steps.
 - Privilege and trust: who may reach this that should not; what a crafted identifier, a collision or a limit (name length, size) does.
 - Secrets: can a credential reach a log, an error message, a metric or a test log?
-- Prove each claim you can with a failing test in a scratch copy.
+- Reproduce material defects with focused cases. Follow R8.
 @@end
 @@if round1,lens=data-access
 Data access. For every changed statement or store access, run the store's own plan or explain tool on realistic volume and report: data read against data returned, fields read against fields used, any access inside a loop or in a function called per row, any work list that reads closed history, the index that serves the key. Each such defect is `high` whatever it costs on test data.
@@ -71,7 +71,7 @@ Human factors. For a person in a hurry on a bad day: every message is true in ev
 CI. Prove valid operation and planted failure through the actual caller. Check selection, empty assertions, error reporting, caching, deadlines, charging, cleanup, immutable action pins, permissions and secret isolation. Check other units keep their policy.
 @@end
 @@if later
-1. For each previous finding: is it fixed at its cause? Does its proving test or gate row fail without the fix? Break it in a scratch copy, never in the tree. What other state reaches the changed lines?
+1. Independently check each cause, test and neighbouring state. Inspect R8 evidence. Reproduce missing or doubtful proof in a private copy. Keep mandated independent probes.
 2. Report any new defect the fixes caused (`origin` "fix") and any neighbour they broke (`neighbor` true). Do not raise new questions about code the fixes did not touch: they belong to round 1 or the checklist.
 3. Judge the changes of this round through the lens "{{LENS}}":
    - correctness: conformance to the packet and note, the state table, the tests;

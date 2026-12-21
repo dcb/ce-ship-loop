@@ -42,8 +42,9 @@ run dir {{RUN_DIR}}. Take the tool table and the output rules from {{RUN_DIR}}/b
    empty, concurrent, outage, retried, crash between steps; what is stored, refused,
    shown, said) to {{RUN_DIR}}/notes/{{UNIT}}-takeover-table.md before you change code.
    **If it is not:** fix each remaining finding at its cause, one change per cause.
-3. **Prove each changed row red, then green** (R8): with the project's break-to-red helper
-   (`breakred ... --copy`) or before the fix; a test with no source row is not written (R1).
+3. Exercise changed rows. For each distinct critical safeguard and explicit R8 requirement
+   show an actual pre-fix failure then pass, or use `breakred --copy` with exact target
+   and assertion. Keep all mandatory controls.
    Run affected tests, the changed real path and finish. Step 7 owns full acceptance.
    Run it early too if required, implicated in the fix or essential for this proof.
 4. Keep to the unit's files and claims (`plan-guard.py claim` before you write); a file
@@ -51,7 +52,7 @@ run dir {{RUN_DIR}}. Take the tool table and the output rules from {{RUN_DIR}}/b
    ask. Do not spawn sub-agents. Never push or commit.
 5. **Return a result like a builder**: write {{RUN_DIR}}/results/{{UNIT}}-takeover.json in the
    result schema (`plan-guard.py result` shape) with `cause` ("design" or "defects"),
-   the table path, the files changed and the tests added or changed with their red/green proof.
+   the table path, changed files, tests and required R8 evidence.
 @@end
 @@if verify
 # {{UNIT}} verify review of the takeover
@@ -67,8 +68,8 @@ the takeover's change and its state table; do not sweep the unit again.
 - The diff of the takeover: {{DIFF}}.
 
 ## Check
-1. Does the code do what every row of the table says, in every state? Break each changed row
-   in a scratch copy under /tmp/{{UNIT}}-verify (never in the tree) and see its test go red.
+1. Independently verify every row against the diff and focused tests. Check R8 evidence.
+   Use a private copy for required probes and unresolved doubts.
 2. Is each earlier blocking finding fixed at its cause, and does anything the takeover
    touched now break a neighbour?
 3. Findings use the review schema (severity, reachable, origin, scenario, fix); blocking is

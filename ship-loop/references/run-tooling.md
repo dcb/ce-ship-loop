@@ -42,7 +42,9 @@ where suitable. Declare shared inputs and test each selection with `--explain`.
 Each command must emit its exact success line after assertions and exit zero. Prove a
 fault fails. Unknown inputs run every mapped check, so keep maps bounded. Prefer native
 dependency tracking for dynamic imports. Preserve coverage, candidate and replay gates.
-For repairs use `since FULL_BASE_SHA` from the root with a trusted map. Use `setup`
+For edit diagnostics use `edit FULL_BASE_SHA` with a trusted map. Assign broad
+`tier` rows to feature or release owners. Include focused browser rows for
+affected interactions. Formal `since`, `unit` and `all` never filter by tier. Use `setup`
 for immutable file fixtures and fresh consumer copies. Group comparable cases with
 `timing_group` and supply the remaining `--budget-seconds` after reserves. Native
 runners can call `ship-checks --forecast --help` for the same calculation. Exit 3 on

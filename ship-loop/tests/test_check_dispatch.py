@@ -138,6 +138,30 @@ class Dispatch(unittest.TestCase):
                  "-c", "commit.gpgsign=false", "commit", "-qm", "base")
         return self.git("rev-parse","HEAD")
 
+    def test_edit_targets_behaviour_and_keeps_completion_and_release_intact(self):
+        for tier, name in (("edit", "focus"), ("feature", "matrix"), ("release", "regression")):
+            self.rows.append(dict(units=["U3"], tier=tier, inputs=["app/*"],
+                                  argv=PYTHON+[f"print('{name}')"], expect=name))
+        self.rows[-1]["inputs"].append("styles")
+        base = self.baseline()
+        (self.root / "app/a").write_text("changed")
+        p = self.check("edit", base)
+        self.assertIn("diagnostic only", p.stderr)
+        self.assertEqual(p.stdout.splitlines(), ["app", "focus"])
+        self.assertEqual(self.check("since", base).stdout.splitlines(), ["app", "focus", "matrix", "regression"])
+        self.assertEqual(self.check("unit", "U3").stdout.splitlines(), ["focus", "matrix", "regression"])
+        self.assertEqual(len(self.check("all").stdout.splitlines()), 5)
+        (self.root / "styles").touch()
+        self.assertEqual(self.check("edit", base).stdout.splitlines(), ["app", "focus", "regression"])
+        (self.root / "unknown").touch()
+        self.assertEqual(len(self.check("edit", base).stdout.splitlines()), 5)
+        (self.root / "unknown").unlink()
+        self.path.write_text(self.path.read_text()+" ")
+        self.assertEqual(len(self.check("edit", base).stdout.splitlines()), 5)
+        self.rows[0]["tier"] = "skip"
+        self.save()
+        self.assertIn("invalid tier", self.check("edit", base, status=2).stderr)
+
     def test_since_includes_both_sides_of_rename_and_untracked_paths(self):
         base = self.baseline()
         (self.root/"kit").mkdir()
