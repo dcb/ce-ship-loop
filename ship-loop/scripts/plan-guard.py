@@ -8244,9 +8244,10 @@ def cmd_status(args):
         if listing:
             debt = reaccept_status(man, repo, listing, "HEAD", fixed)
             tests.update({k: debt[k] for k in ("deferred", "deferred_minutes", "full_at") if k in debt})
-            if "tests" in debt:
-                tests["remaining_serial_minutes"] = round(sum(
-                    debt["tests"]["expected_seconds"][e] for e in debt["owed"]) / 60, 2)
+            # Basic budget adapters report spend without per-entry forecasts.
+            costs = debt.get("tests", {}).get("expected_seconds")
+            if isinstance(costs, dict) and all(e in costs for e in debt["owed"]):
+                tests["remaining_serial_minutes"] = round(sum(costs[e] for e in debt["owed"]) / 60, 2)
     if args.order:
         if sync_committed_stages(man):
             save_manifest(man)

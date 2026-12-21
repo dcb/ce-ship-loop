@@ -257,6 +257,8 @@ esac
         self.assertEqual(self.status()["tests"]["today_minutes"], 17)
         for args in ([], ["--unit", UNIT], ["--order"]):
             result = self.guard("status", "--run-id", RUN, *args)
+            self.assertEqual(result[0], "STATUS", result)
+            self.assertNotIn("remaining_serial_minutes", result[1])
             self.assertEqual(result[1]["tests"]["slowest"], ["foo", 4], result)
         self.assertIn("over budget", self.runner().stderr)
         self.assertFalse(self.steps.exists(), "setup ran before refusal")
@@ -290,6 +292,7 @@ esac
 
     def test_rank_and_hold_deferred(self):
         self.with_scheduler(count=1)
+        self.assertEqual(self.guard("status", "--run-id", RUN)[1]["remaining_serial_minutes"], 11)
         self.assertEqual(self.status()["scheduled"], ["foo"], "ignored direct changes per minute")
         result = self.runner()
         self.assertEqual(result.returncode, 0, result.stderr)
