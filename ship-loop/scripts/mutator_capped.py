@@ -9,6 +9,7 @@ import math
 import json
 import os
 import tempfile
+from functools import partial
 from pathlib import Path
 import sys
 
@@ -134,14 +135,36 @@ def checked_execute(original, directory, site, root, relative, source, runner, c
     return original(directory, site, root, relative, source, CheckedRunner(), command, cwd, timeout, file_key)
 
 
+def check_worker(run_mutants, root, source, original, sites, max_workers,
+                 runner, command, cwd, timeout, file_key, outcomes):
+    """Prove the Python command works in the worker layout before scoring any site."""
+    if sites and source.suffix == ".py":
+        from mutator import workers
+
+        relative = source.resolve().relative_to(root.resolve()).as_posix()
+        # A root baseline can pass while a linked launcher refuses its worker.
+        # Discard the probe's side effects before the real workers are built.
+        base = workers.new_run_dir(root)
+        try:
+            worker, = workers.create_workers(base, root, relative, original, 1)
+            result = runner.run(command, workers.mapped_cwd(worker, root, cwd), timeout)
+            if result.timed_out or result.code:
+                reason = "timeout" if result.timed_out else f"exit {result.code}"
+                print(f"FAIL unmutated Python worker for {file_key} ({reason})", file=sys.stderr)
+                raise SystemExit(2)
+        finally:
+            workers.delete_tree(base)
+    return run_mutants(root, source, original, sites, max_workers, runner, command,
+                       cwd, timeout, file_key, outcomes)
+
+
 def main() -> int:
     cap = int(os.environ["QUALITY_RUN_MAX_PER_LINE"])
     from mutator import cli, engine
+    engine.run_mutants = partial(check_worker, engine.run_mutants)
     if os.environ.get("SHIP_PACKAGE_BASELINES") in ("refresh", "reuse") and hasattr(engine, "_remember_baseline"):
-        from functools import partial
         engine._remember_baseline = partial(time_baseline, engine._remember_baseline)
     if os.environ.get("SHIP_TEST_TIMING") == "1":
-        from functools import partial
         from mutator import workers
         workers._execute = partial(checked_execute, workers._execute)
     original = engine.sites_in_file

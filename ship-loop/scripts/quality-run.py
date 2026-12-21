@@ -1481,6 +1481,9 @@ def mutation_keys(pg, repo: Path, conf: dict, args, tools: Path, targets: list, 
     keys, version = {}, tool_version(tools, "mutator")
     for path in targets:
         settings = file_settings(repo, conf, args.test_command, args.coverage_command, path, adapters)
+        # Invalidate file and site results from before the clean Python worker check.
+        if path.endswith(".py") and max_per_line(conf):
+            settings += "|python-worker-baseline-v1"
         keys[path] = result_key("mutation", path, ids, tests[path], lines=changed[path], tool=version, settings=settings,
                                 **({"policy": policy} if policy else {}))
         if selected is not None:
