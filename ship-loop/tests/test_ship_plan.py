@@ -33,6 +33,28 @@ class Planning(GatesHarness):
         path.write_text(json.dumps(record))
         return ["--reviews", str(path)]
 
+    def test_preflight_checks_checkpoint_order_against_unit_dependencies(self):
+        plan = plan_of(
+            ("U1", "one", "**Size:** 210\n**Area:** host\n"),
+            ("U2", "two", "**Size:** 210\n**Area:** services\n"),
+            ("U3", "three", "**Size:** 210\n**Area:** host\n"),
+        ).replace("none\n**Files:** `pkg/three", "U2\n**Files:** `pkg/three")
+        # Under order, even a unit without prerequisites needs the earlier checkpoint.
+        word, report, _, _ = self.preflight(plan)
+        self.assertEqual(word, "REFUSED")
+        for marker in ("checkpoint(host)", "U2", "U3"):
+            self.assertIn(marker, str(report["problems"]))
+        self.write(".plan-guard.conf", "AREA_GATE=dependencies\n")
+        self.assertEqual(self.preflight(plan)[0], "READY")
+        cycle = plan.replace("none\n**Files:** `pkg/two", "U1\n**Files:** `pkg/two")
+        self.assertEqual(self.preflight(cycle)[0], "REFUSED")
+        split = cycle.replace("**Area:** host\n**Dependencies:** U2", "**Area:** backup\n**Dependencies:** U2")
+        self.assertEqual(self.preflight(split)[0], "READY")
+        self.write(".plan-guard.conf", "CHECKPOINT=user\nAREA_GATE=dependencies\nEARLY_BUILD=on\n")
+        self.assertEqual(self.preflight(cycle)[0], "REFUSED")
+        self.write(".plan-guard.conf", "CHECKPOINT=none\n")
+        self.assertEqual(self.preflight(cycle)[0], "READY")
+
     def test_slices_coverage_and_serial_areas(self):
         _, report, rc, _ = self.preflight(PLAN.replace("950", "3100").replace("**Kind:** contract", ""))
         self.assertEqual(rc, 1)
@@ -43,6 +65,13 @@ class Planning(GatesHarness):
         errors = self.preflight(broken)[1]["problems"]
         for expected in ("R3 has no unit", "undeclared R7", "leading contract"):
             self.assertIn(expected, str(errors))
+
+    def test_preflight_reports_sections_the_packet_will_omit(self):
+        self.assertEqual(self.preflight(PLAN)[1]["missing_sections"], [])
+        moved = PLAN.replace("## Definition of Done", "## Exit and handoff")
+        word, report, _, _ = self.preflight(moved)
+        self.assertEqual(word, "READY")
+        self.assertEqual(report["missing_sections"], ["Definition of Done"])
 
     def test_preflight_separates_advice_from_limits_and_does_not_run_tools(self):
         self.write(".plan-guard.conf", "UNIT_MAX_LINES=1200\nACCEPTANCE_COMMAND=tools/absent {unit}\n"

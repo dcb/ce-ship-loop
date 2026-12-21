@@ -21,6 +21,7 @@ import difflib
 import fnmatch
 import errno
 import fcntl
+import graphlib
 import hashlib
 import json
 import math
@@ -3078,6 +3079,7 @@ def cmd_preflight(args):
         print(json.dumps(test_template(parsed), indent=2))
         return 0
     report = planning_report(repo, plan, text, parsed)
+    report["missing_sections"] = [name for name in PACKET_SECTIONS if name not in parsed["sections"]]
     report["mutation_reach"] = mutation_reach(repo, parsed["units"])
     if args.test_plan:
         report["test_forecast"] = test_forecast(parsed, read_json_file(Path(args.test_plan)))
@@ -3099,7 +3101,7 @@ def cmd_preflight(args):
         if not parsed["units"]:
             report["problems"].append(str(exc))
     for check, values in ((assert_plan_reads_whole, (parsed, text)), (assert_units_small, (parsed, repo)),
-                          (assert_areas_small, (parsed, repo))):
+                          (assert_areas_small, (parsed, repo)), (assert_checkpoint_order, (parsed, repo))):
         try:
             check(*values)
         except Operational as exc:
@@ -3421,12 +3423,10 @@ def plan_dependency_closure(man, unit: str) -> set:
     return seen
 
 
-def require_earlier_checkpoints(man, unit: str) -> None:
-    """CHECKPOINT=area: no unit starts while an earlier area of the run has no accepted checkpoint.
-    With EARLY_BUILD=on a unit may start, but nothing of it is reviewed, certified or overridden."""
+def earlier_checkpoint_areas(man, unit, areas):
+    """Use the same edges in preflight and in the live checkpoint gate."""
     if checkpoint_mode(Path(man["repo"])) == "none":
         return
-    areas = areas_of(man)
     mine = unit_area(man, unit)
     gate = (read_repo_config(Path(man["repo"])).get(AREA_GATE_KEY) or "order").strip().lower()
     if gate not in AREA_GATE_MODES:
@@ -3442,6 +3442,34 @@ def require_earlier_checkpoints(man, unit: str) -> None:
             return
         if needed is not None and name not in needed:
             continue
+        yield name
+
+
+def assert_checkpoint_order(parsed, repo):
+    """A checkpoint can depend on the very unit waiting for it, even in an acyclic plan."""
+    areas = areas_of(parsed)
+    plan = dict(parsed, repo=repo)
+    graph = graphlib.TopologicalSorter()
+    for area, members in areas.items():
+        graph.add("checkpoint(%s)" % area, *members)
+    for uid, info in parsed["units"].items():
+        required = earlier_checkpoint_areas(plan, uid, areas)
+        graph.add(uid, *info["dependencies"], *("checkpoint(%s)" % name for name in required))
+    try:
+        graph.prepare()
+    except graphlib.CycleError as exc:
+        # Ordinary unit cycles have a separate diagnostic in assert_plan_reads_whole.
+        cycle = list(reversed(exc.args[1]))
+        if any(node.startswith("checkpoint(") for node in cycle):
+            raise Operational("REFUSED", "checkpoint dependency cycle (%s). Split the later work "
+                              "into its own area before review." % " waits for ".join(cycle)) from exc
+
+
+def require_earlier_checkpoints(man, unit: str) -> None:
+    """CHECKPOINT=area: no unit starts while an earlier area of the run has no accepted checkpoint.
+    With EARLY_BUILD=on a unit may start, but nothing of it is reviewed, certified or overridden."""
+    areas = areas_of(man)
+    for name in earlier_checkpoint_areas(man, unit, areas):
         if recorded_checkpoint(man, name) is None:
             raise Operational(
                 "CHECKPOINT_NEEDED",

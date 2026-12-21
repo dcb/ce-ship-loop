@@ -2,7 +2,7 @@
 
 Preflight with a placeholder before registration (ship-loop Step 3):
 `brief-fill design-review-brief --out <run dir>/briefs/<UNIT>-design-<LENS>.md --flag <data|failure|usability> --set LENS=<the same word> --set KEY=<key> --set RUN_ID=... --set UNIT=... --set REPO=... --set RUN_DIR=... --set GUARD=<path to plan-guard.py> --set PACKET=<packet path> --set NOTE=<note path> --set CHECKLIST=<checklist path> --file BRIEF_TEMPLATE=<run dir>/briefs/template.md`
-A reviewer who reads a corrected note also gets `--flag recheck --list PRIOR=<run dir>/reviews/<UNIT>-design-*.json`.
+For DESIGN_FOCUS add `--flag focus --file RISK=<the precise risk from design-scope and its packet anchor>` on every round. Use a short nonempty file. A reviewer who reads a corrected note also gets `--flag recheck --list PRIOR=<run dir>/reviews/<UNIT>-design-*.json`.
 
 === BRIEF ===
 # {{UNIT}} design review: "{{LENS}}"
@@ -14,13 +14,24 @@ run {{RUN_ID}}, run dir {{RUN_DIR}}.
 ## Read, from disk
 - The unit's spec: {{PACKET}} (the plan section, verbatim).
 - The design note: {{NOTE}}.
+@@if focus
+- The independent decision to check and its anchor
+{{RISK}}
+@@end
+@@if !recheck,!focus
 - The code and schema the note builds on: every table, function, caller and existing test it
   names or needs. A note that is wrong about what already exists is the commonest defect.
+@@end
+@@if focus,!recheck
+- Trace that decision through the affected callers, implementation, schema and tests.
+  Include all interacting risks and expose any missing failure case with a concrete example.
+@@end
 - The project review checklist: {{CHECKLIST}}.
 @@if recheck
 - The findings the note was corrected for:
 {{PRIOR}}
-  Check that each correction is in the note and causes no new defect. Do not sweep the whole note again.
+  Verify every correction against the affected code, callers, schema and tests.
+  Follow regressions through dependent paths. Keep unrelated approved decisions closed.
 @@end
 
 ## Rules

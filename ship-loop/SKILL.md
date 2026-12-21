@@ -282,6 +282,11 @@ short. Do not copy the plan into another document.
   affected decisions, failure cases and tests. The orchestrator owns critical notes.
   After restart add `--from-run OLD --design-note FILE` to reuse a clear focus review
   only for identical evidence, decision, note and clean commit.
+  Carry the exact risk and packet anchor into the rendered reviewer brief on every round
+  with `--flag focus --file RISK=<path>`. Inspect the dummy render before registration.
+  Where the packet fully defines the behavior but independent review is mandatory,
+  cite the decision directly and check its applicability to the actual implementation.
+  Keep required checks for every affected trust boundary. Do not rewrite the packet.
   Use one independent specialist covering the affected lenses, more for distinct risks
   or a configured minimum. Keep all required code reviews.
 - Without eligible evidence, use the full design-note template and independent data and

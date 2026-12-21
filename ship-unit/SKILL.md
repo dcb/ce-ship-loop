@@ -280,7 +280,11 @@ final check. Report DESIGN_STOPPED to the owner. Never waive a code review.
   your own words;
 - the planned line count. After the first tested operation check
   `status --run-id R --workload`. Explain overruns before expanding scope. Reuse
-  existing setup. Keep shared tool changes visible to review;
+  existing setup. Keep shared tool changes visible to review. Count outstanding
+  fixtures, adapters and failure tests against the remaining review allowance.
+  Compare measured setup plus the remaining cases with the locked budget before
+  expanding a test matrix. When either cannot fit, report the measured gap and
+  preserve all required cases. Do not wait for a full timeout to report it.
 - the Scope and Test discipline sections above, verbatim;
 - the project checklist path and matching rows as requirements. Carry the open-items list
   from brief to brief and in each result until closed. For every held patch, missing route,

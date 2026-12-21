@@ -68,7 +68,11 @@ findings with the exact change that resolved them. Never invent reviewer session
 
 Run `python3 ../ship-loop/scripts/plan-guard.py preflight --plan <absolute-path>`
 from this skill directory. Read the JSON even on REFUSED. Build blockers stay separate.
-Check the source requirements against the coverage map. The script recognizes
+Check `missing_sections` before review. Use the actual packet headings Goal Capsule,
+Scope Boundaries, Verification Contract and Definition of Done. Put a link to the
+companion test map in Verification Contract and tell the builder to use its exact
+unit row. Identify the owner, the first failure, successful outcome and stop condition.
+Keep a single source for the cases. Check the source requirements against the coverage map. The script recognizes
 `- **R1. Title**` before Implementation Units and `**Requirements:** R1, R2` in units.
 Give unnumbered requirements stable IDs. Use local Markdown links for cited sections
 like `[Limits](../spec/core.md#limits)`. Resolve prose citations manually.
@@ -91,6 +95,11 @@ fixtures, examples and check tooling separately. Sum hand-written lines in
 (1,000 by default, leaving room for growth). For every `split_candidates` entry,
 split at a testable boundary or record why the operation must stay atomic in the
 plan check. The configured cap still applies. Never divide estimates mechanically.
+For a tight runtime limit or a new test harness, cite a comparable measured
+slice including setup, or name the smallest calibration case at first use.
+Account for the number of contexts, engines and resets. Include shared tools
+and negative controls in the owner unit's estimate once. If a standalone
+tooling operation is needed, give it its own acceptance and failure case.
 Preserve approved plans. Flag overruns for the next authorised amendment.
 
 Use `### U18. Title`, the next free integer. Update every reference. List each
