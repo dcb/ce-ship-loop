@@ -91,19 +91,24 @@ def test_the_same_defect_in_other_words_counts(made):
     assert report["critical"] == [1, 1] and report["extra_blocking"] == [] and report["not_blocking"] == []
 
 
-def test_a_short_sentence_that_states_the_failure_counts(made):
+# A dotted name or a slash is not a file name: only the judge can say whether these state the failure.
+@pytest.mark.parametrize("failure", ["Expired tokens are still accepted.", "io.EOF", "n/0", "other.py"])
+def test_a_short_failure_goes_to_the_judge(made, failure):
     tmp, cases, make = made
     make()
-    questions, report = scored(tmp, cases, result("Expired tokens are still accepted."), 0)
+    questions, report = scored(tmp, cases, result(failure), 0)
     assert report["critical"] == [1, 1] and report["ignored"] == []
-    assert "only says something is wrong" in (questions / "F1.md").read_text()
+    question = (questions / "F1.md").read_text()
+    assert f"What goes wrong: {failure}\n" in question and "only names files, or only says" in question
 
 
-@pytest.mark.parametrize("failure", ["", "app.py", "app.py:2 server/auth/app.py", "app.py, other.py and Makefile."])
-def test_naming_the_file_is_not_finding_the_defect(made, failure):
+@pytest.mark.parametrize("failure, where", [
+    ("", "app.py:2"), ("app.py", "app.py:2"), ("`app.py:2`.", "app.py:2"), ("app.py", "server/app.py:2-4"),
+    ("src/My Test File.py", "src/My Test File.py:2"), ("My Test File.py:2", "src/My Test File.py:2")])
+def test_naming_the_file_is_not_finding_the_defect(made, failure, where):
     tmp, cases, make = made
     make()
-    new = result(failure, title="app.py", where="Makefile:2" if "Makefile" in failure else "app.py:2")
+    new = result(failure, title="app.py", where=where)
     with pytest.raises(review.Refused, match="not a new finding that states a failure"):
         scored(tmp, cases, new, 0)
     assert "(none)" in (tmp / "questions/F1.md").read_text()

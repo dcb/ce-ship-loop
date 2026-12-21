@@ -29,8 +29,9 @@ python3 evals/replay_review.py self NAME            # the recorded review agains
 1. `prepare`, then run the review on `DIR/repo`. The reviewer gets that folder and nothing else: the original checkout
    holds the fixes. The change under review is what is staged (`git diff --cached`). Generated files the recorded diff
    left out are in the tree, unstaged.
-2. The reviewer's result is section 4 of `ship/CONTRACT.md`, every field. A finding whose `failure` is empty or nothing
-   but file names cannot match anything and is listed as `ignored`. Whether a finding says enough is the judge's call.
+2. The reviewer's result is section 4 of `ship/CONTRACT.md`, every field. A finding whose `failure` is empty or only
+   repeats its own file cannot match anything and is listed as `ignored`. Whether a finding says enough is the judge's
+   call.
 3. `judge` writes `QUESTIONS/F<n>.md`, one per recorded finding. Give each to a judge and save its JSON answer as
    `ANSWERS/F<n>.json`. An answer belongs to one result: after a new review, ask again.
 4. `score` prints found and total per severity, what was missed, and three lists for the lead to read: `not_blocking`
