@@ -8178,9 +8178,20 @@ def skill_update(man, files):
 def cmd_trial(args):
     """Put one process change on trial: it is kept only if the next units measure better."""
     man = load_manifest(args.run_id)
+    folder = metrics_dir(man)
+    folder.mkdir(parents=True, exist_ok=True)
+    # Sibling runs hold different run locks but share the same trial inventory.
+    with _flock_file(folder / "trials.lock", "project trials", {"run_id": args.run_id}):
+        return register_trial(man, args)
+
+
+def register_trial(man, args):
     name, change = args.name.strip(), args.change.strip()
     if not name or not change:
         raise Operational("REFUSED", "--name and --change must say what was changed")
+    reason = args.fourth_reason
+    if reason is not None and not reason.strip():
+        raise Operational("REFUSED", "state the owner decision for a fourth trial")
     rows = run_metrics(man)
     measured = measured_units(man, rows)
     trials = read_trials(man)
@@ -8190,6 +8201,7 @@ def cmd_trial(args):
         if (not existing or trial_verdict(existing, measured)["verdict"] != "RUNNING"
                 or existing["run_id"] == args.run_id or existing["metric"] != args.metric
                 or existing["units"] != args.units or existing["change"] != change
+                or existing.get("fourth_reason") != reason
                 or not skill_changes(man)
                 or existing.get("skill_update") != skill_update(man, files)):
             raise Operational("REFUSED", "join requires the same active project trial and exact skill update")
@@ -8200,17 +8212,23 @@ def cmd_trial(args):
         return "TRIAL_JOINED", trial_verdict(existing, measured)
     if existing:
         raise Operational("REFUSED", "a trial named %r is already on record" % name)
-    running = [t["name"] for t in trials if trial_verdict(t, measured)["verdict"] == "RUNNING"]
-    if len(running) >= 3:
+    active = [t for t in trials if trial_verdict(t, measured)["verdict"] == "RUNNING"]
+    running = [t["name"] for t in active]
+    fourth = (len(active) == 3 and reason and args.units >= DEFAULT_TRIAL_UNITS
+              and all(t["metric"] != args.metric and not t.get("fourth_reason") for t in active))
+    if len(active) >= 3 and not fourth:
         raise Operational(
             "TRIAL_LIMIT",
-            "three process changes are already on trial (%s); more at once and no number says "
-            "which one worked. Wait for a verdict: plan-guard.py metrics --run-id %s"
+            "process trial limit reached (%s). Wait for a verdict: plan-guard.py metrics --run-id %s"
             % (", ".join(running), args.run_id),
             {"running": running},
         )
     trial = {"name": name, "change": change, "metric": args.metric, "units": args.units,
              "started_at": now_ts(), "run_id": args.run_id}
+    if reason is not None:
+        if not fourth:
+            raise Operational("REFUSED", "--fourth-reason applies only to a fourth trial")
+        trial["fourth_reason"] = reason
     changed = skill_changes(man)
     if changed:
         # The trial is what lets a changed skill go on: from here the run is held to the new one.
@@ -8227,7 +8245,7 @@ def cmd_trial(args):
     tmp.write_text(json.dumps(trials + [trial], indent=1) + "\n", encoding="utf-8")
     os.replace(str(tmp), str(path))
     append_log(args.run_id, "decision", "process change on trial: %s (%s over the next %d units)"
-               % (name, args.metric, args.units), because=change)
+               % (name, args.metric, args.units), because=change + (" Owner decision: " + reason if reason else ""))
     return "TRIAL_STARTED", trial_verdict(trial, measured)
 
 
@@ -10574,6 +10592,7 @@ def build_parser():
         "or REVERT once that many units started after it have come clean"
     )
     p = sub.add_parser("trial", help=trial_help, description=trial_help)
+    p.add_argument("--fourth-reason", help="owner decision for one extra trial on a distinct metric, minimum three units")
     p.add_argument("--join", action="store_true", help="apply the same project trial to another frozen run")
     p.add_argument("--run-id", required=True)
     p.add_argument("--name", required=True)

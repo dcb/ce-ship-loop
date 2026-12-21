@@ -533,6 +533,28 @@ class Freeze(GatesHarness):
         self.assertEqual(self.trial(name="d")[0], "TRIAL_LIMIT")
         self.assertEqual(self.start()[0], "SKILL_CHANGED")
 
+    def test_owner_fourth_slot_is_bounded_and_shared(self):
+        self.assertEqual(self.lock(PLAN3)[0], "LOCKED")
+        for name in ("a", "b", "c"):
+            self.assertEqual(self.trial(name=name)[0], "TRIAL_STARTED")
+        args = ("--name", "faster", "--change", "shared fixtures", "--metric", "test_minutes")
+        reason = ("--fourth-reason", "owner requested this rollout")
+        start = ("trial", "--run-id", RUN)
+        path = self.skill / "ship-loop/SKILL.md"
+        path.write_text("changed")
+        self.assertEqual(self.guard(*start, *args, "--fourth-reason", " ")[0], "REFUSED")
+        self.assertEqual(self.guard(*start, *args, *reason, "--units", "1")[0], "TRIAL_LIMIT")
+        self.assertEqual(self.guard(*start, *args[:-1], "hours_to_clean", *reason)[0], "TRIAL_LIMIT")
+        word, body, _, err = self.guard(*start, *args, *reason)
+        self.assertEqual(word, "TRIAL_STARTED", err)
+        self.assertEqual(body["fourth_reason"], reason[1])
+        self.assertEqual(self.guard(*start, "--name", "fifth", *args[2:-1],
+                                    "first_review_per_kloc", *reason)[0], "TRIAL_LIMIT")
+        join = ("trial", "--run-id", "r2", "--join", *args)
+        self.assertEqual(self.guard(*join)[0], "REFUSED")
+        self.assertEqual(self.guard(*join, *reason)[0], "TRIAL_JOINED")
+        self.assertEqual(len(self.guard("metrics", "--run-id", "r2")[1]["trials"]), 4)
+
     def test_a_change_between_runs_is_a_trial_in_the_next_run(self):
         self.assertEqual(self.start()[0], "PREPARED")          # records what r1 ran with
         (self.skill / "ship-unit/SKILL.md").write_text("changed between the runs\n")

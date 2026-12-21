@@ -492,8 +492,9 @@ you change a skill's text, a brief, a check, the checklist or the config during 
 `plan-guard.py trial --run-id <id> --name "<short>" --change "<what, where>" --metric <first_review_per_kloc|hours_to_clean|test_minutes> [--units 3]`.
 `metrics` compares the units started after the change with the last ones certified before
 it. `KEEP`: it stays. `REVERT`: undo it in the same round and log that; a change that did
-not move its number is cost. At most three trials run at once (`TRIAL_LIMIT`): more, and no
-number says which one worked. A change you cannot name a number for waits until the run ends.
+not move its number is cost. Three trials may run at once. Only on explicit owner direction,
+record `--fourth-reason "<owner decision>"` for one extra trial on a different metric
+over at least three units. Include it on joins. Report overlap and avoid causal claims.
 
 **The skill is frozen while a run is going.** For an explicit owner-approved rollout,
 hold new units, test separately, register one trial and use the same arguments with
