@@ -506,6 +506,20 @@ class Freeze(GatesHarness):
         self.assertEqual((word, body["skill_files"]), ("TRIAL_STARTED", ["ship-loop/SKILL.md", "ship-unit/new.md"]), err)
         self.assertEqual(self.start()[0], "PREPARED")
 
+    def test_frozen_runs_share_one_trial_only_for_the_exact_update(self):
+        self.assertEqual(self.lock(PLAN3)[0], "LOCKED")
+        path = self.skill / "ship-loop/SKILL.md"
+        path.write_text("changed")
+        self.assertEqual(self.trial()[0], "TRIAL_STARTED")
+        args = ("trial", "--join", "--run-id", "r2", "--name", "shorter brief",
+                "--change", "the builder brief lost its tool table", "--metric", "hours_to_clean")
+        path.write_text("different change")
+        self.assertEqual(self.guard(*args)[0], "REFUSED")
+        path.write_text("changed")
+        self.assertEqual(self.guard(*args)[0], "TRIAL_JOINED")
+        self.assertEqual(self.guard("status", "--run-id", "r2")[1]["skill_changed"], [])
+        self.assertEqual(len(self.guard("metrics", "--run-id", "r2")[1]["trials"]), 1)
+
     def test_undoing_the_change_is_the_other_way_on(self):
         (self.skill / "ship-loop/SKILL.md").write_text("one more rule\n")
         self.assertEqual(self.start()[0], "SKILL_CHANGED")

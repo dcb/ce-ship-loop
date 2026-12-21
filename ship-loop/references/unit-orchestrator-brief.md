@@ -18,11 +18,10 @@ driver's. Repo {{REPO}}, run dir {{RUN_DIR}}, skills {{SHIP_LOOP}}.
 ## Read, from disk
 1. {{SHIP_UNIT}}: your procedure, in driven mode, for {{UNIT}}.
 @@if design
-   **Your phase is `design`: Step 3 only.** Return when `design-check` answers `DESIGN_CLEAR`.
+   **Your phase is `design`: Step 3 only.** Return the Step 3 outcome and evidence.
 @@end
 @@if build
-   **Your phase is `build`: Steps 4 to 6.** The design note is reviewed; build from it as it
-   is. Return when a review round is clean, or the loop stops.
+   **Your phase is `build`: Steps 4 to 6.** Build from the covered packet or cleared note. Return when a review round is clean, or the loop stops.
 @@end
 @@if finish
    **Your phase is `finish`: Steps 7 to 9.** Read the final diff as someone who did not
@@ -37,9 +36,8 @@ driver's. Repo {{REPO}}, run dir {{RUN_DIR}}, skills {{SHIP_LOOP}}.
 3. {{RUN_DIR}}/briefs/template.md (tool table and output rules for every agent you start).
 
 ## You own (judgment)
-Write critical notes yourself from `references/design-note-template.md`. Before building,
-have the note reviewed until `design-check` answers `DESIGN_CLEAR` (ship-unit Step 3), and
-check each note's traps and query inventory. For each risky write verify the competing
+Follow ship-loop Step 3. Reuse covered packets. Review only open decisions and risks
+when the plan qualifies. Write critical notes yourself. For each risky write verify the competing
 event, lock and connection order on both paths and older-server behaviour. Trace every
 refusal from error number through web mapping to exact text and next action.
 Own repair causes (root-fix), the full diff and `plan-guard.py read`, verdict and stopped-loop

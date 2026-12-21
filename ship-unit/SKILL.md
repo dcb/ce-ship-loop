@@ -264,19 +264,12 @@ audited), `CHECKPOINT_NEEDED` (the previous area has not been tested end to end 
 `CI_STALE` and `CANDIDATE_CHECK_MISSING` (`ship-loop` Step 2 item 5: the branch's CI is repaired or
 caught up, and the commit check is set, before a new unit starts; report them to the driver).
 
-Then the **design note** (`ship-loop` Step 3, from
-`ship-loop/references/design-note-template.md`: data, states, edges, stated business rules,
-and the traps checklist answered for this unit), unless the unit is trivial. You write it in
-standalone mode and for a critical unit.
-
-Then **have the note reviewed before anything is built** (`ship-loop` Step 3): two design
-reviewers (`data`, `failure`; `usability` too when a person sees the result), each registered
-with `plan-guard.py spawn --run-id <id> --unit <U> --role design` and briefed from
-`ship-loop/references/design-review-brief.md`; they submit their findings;
-`plan-guard.py design-check --run-id <id> --unit <U> --note <path>`. Correct the note for each
-blocking finding and have one new reviewer read the corrections, until `DESIGN_CLEAR`. `claim`
-answers `DESIGN_NOT_REVIEWED` before that. Restate in one line what the unit ships and which
-files it touches, and continue.
+Follow ship-loop Step 3. Record rigor and compare the packet with the implementation.
+For approved, reviewed plans use `design-scope`. DESIGN_COVERED uses the packet itself
+as the note. DESIGN_FOCUS reviews only the outstanding decision or risk. Without eligible
+evidence use full review. Critical units always require independent review. Carry forward
+existing findings. A correction gets one focused recheck, then driver resolution and a
+final check. Report DESIGN_STOPPED to the owner. Never waive a code review.
 
 # Step 4: build
 

@@ -1,7 +1,6 @@
 # Design review brief template (read by `tools/bin/brief-fill`)
 
-One brief per design reviewer, filled after `plan-guard.py spawn --run-id R --unit U --role design`
-printed that reviewer's key (`ship-loop` Step 3):
+Preflight with a placeholder before registration (ship-loop Step 3):
 `brief-fill design-review-brief --out <run dir>/briefs/<UNIT>-design-<LENS>.md --flag <data|failure|usability> --set LENS=<the same word> --set KEY=<key> --set RUN_ID=... --set UNIT=... --set REPO=... --set RUN_DIR=... --set GUARD=<path to plan-guard.py> --set PACKET=<packet path> --set NOTE=<note path> --set CHECKLIST=<checklist path> --file BRIEF_TEMPLATE=<run dir>/briefs/template.md`
 A reviewer who reads a corrected note also gets `--flag recheck --list PRIOR=<run dir>/reviews/<UNIT>-design-*.json`.
 
@@ -32,6 +31,8 @@ run {{RUN_ID}}, run dir {{RUN_DIR}}.
 {{BRIEF_TEMPLATE}}
 
 ## Your job
+For DESIGN_FOCUS apply only the relevant checks to the stated risk. For a recheck,
+limit every lens to prior findings and regressions from corrections.
 @@if data
 Data. For every statement or store access in the note: the rows it reads, and the key or index
 that reaches exactly those rows at realistic volume; what two concurrent callers do to one row
@@ -51,8 +52,7 @@ Usability. For everything a person sees or does: is each message true in every s
 table; does a refusal keep what was typed and say what to do next; can a destructive action be
 undone, or is it confirmed; does anything rely on the person remembering or noticing.
 @@end
-In every lens: a requirement of the packet the note does not cover, a part of the note the
-packet does not ask for, and a case with no test listed under the note's edges.
+Check scope and test coverage within that boundary.
 
 ## Output: you submit your own findings with your key
 Your key: `{{KEY}}`. It is yours alone. The driver never writes or submits your file.

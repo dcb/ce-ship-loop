@@ -96,6 +96,14 @@ errors are resolved. Escalate unresolved decisions together.
 
 ## 3. Bound the review
 
+Make the reviewed decisions reusable. In each unit cite requirements, the chosen behaviour
+and the checks that prove it. Identify unresolved implementation questions and high-risk
+details with `**Design review:** required` and name the specific issue. Preserve explicit
+security reviews. Resolve business decisions with the owner before locking. Do not
+rewrite already approved plans merely to add markers. Ship-loop can use the existing
+digest-bound review record. A changed design within scope requires focused review at
+the unit. A change to the agreed scope requires an amended plan.
+
 Write the four sections in [ship-loop Step 1](../ship-loop/SKILL.md#step-1-check-the-plan-against-the-request).
 For one unit stop after checking scope and risks. For multiple units use one fresh
 read-only reviewer per missing lens under the host's delegation rules. Under T3 follow

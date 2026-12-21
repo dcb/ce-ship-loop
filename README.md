@@ -71,6 +71,19 @@ to reuse them. For a read-only check run `python3 ship-loop/scripts/plan-guard.p
 
 ## What the controller enforces (`ship-loop/scripts/plan-guard.py`)
 
+- **Design evidence** — After `packet` and `rigor`, use `design-scope` on an approved, reviewed plan.
+  Cite an exact passage with `--anchor` and identify the acceptance checks or outstanding risk with `--reason`.
+  `--mode covered` accepts unchanged normal work. `--mode focus` requires independent review of the
+  unresolved detail, including critical work and units marked for security review. Unreviewed plans
+  retain full review. Code review and certification are separate in all cases.
+- **Corrections** — One targeted recheck precedes escalation. A driver resolution permits a final
+  check. Remaining blockers stop the unit. Replace a lost unsubmitted registration through
+  `retire-spawn --design`, keeping the reviewer minimum. A matching focus review can be reused
+  on restart with `design-scope --mode focus --from-run OLD --design-note FILE` and the same
+  anchor and reason. This requires identical reviewed inputs and clean source commit.
+- **Parallel runs** — After starting a measured skill trial, repeat the same `trial` command with
+  `--join` and another run ID for each sibling on the identical old and new skills. Each lock
+  records the change. All share one measurement window.
 - **Plan lock:** the plan is hashed at the start, and a changed plan is refused unless it is deliberately relocked.
 - **Briefs:** each unit's brief is copied from the plan verbatim, never retyped.
 - **Commit gate:** a `commit-msg` hook rejects any commit without a token, and a token needs a clean conformance verdict.

@@ -269,39 +269,41 @@ wrote themselves or a one-unit change; it is logged and shown in the audit.
 6. **Order.** `plan-guard.py status --run-id <id> --order`: areas in plan order; inside an
    area, the units with most dependents first.
 
-## Step 3: design notes, before any builder starts
+## Step 3: reuse reviewed decisions
 
-Builders build; they do not design. Before a unit's builder starts, its unit orchestrator
-writes the **design note** (a file its brief names, from
-[`references/design-note-template.md`](references/design-note-template.md)) unless the unit is
-trivial.
+Read the packet against the actual code. Record rigor before routing. Never invent business
+rules. Bring unresolved owner decisions back. A changed requirement goes through plan review.
 
-The template's sections are the note: data, states, edges and the traps answered for this
-unit. **Business rules** are only those the plan or the user stated: a rule the unit needs
-and nobody stated is a question for the user, never an invention.
+For a locked, approved ship-plan with closed reviews, the orchestrator runs
+`plan-guard.py design-scope --run-id R --unit U --mode covered|focus --anchor "<exact unit passage>" --reason "<evidence>"`.
+Cite the decision, matching implementation and acceptance checks. Keep this comparison
+short. Do not copy the plan into another document.
 
-Correctness- and security-critical units (money, authentication, data isolation, schema
-migrations, anything that deletes) get rigor `critical`; the unit orchestrator writes their note itself on
-the `orchestrator` model and reads every line of their diff. Other units' notes may be
-drafted by a `builder` from the plan; the unit orchestrator checks them before the build starts. A builder
-that finds the note cannot be built as written stops and reports; it does not choose.
+- **DESIGN_COVERED**. Normal work fully specified and unchanged. Use the packet as the
+  design note. Go straight to build. If the builder discovers a gap, stop and switch to focus.
+- **DESIGN_FOCUS**. An open implementation question, material departure within scope,
+  explicit security or required design review, or critical work (money, authentication,
+  isolation, migrations, deletion). State the precise risk in the reason. Write only the
+  affected decisions, failure cases and tests. The orchestrator owns critical notes.
+  After restart add `--from-run OLD --design-note FILE` to reuse a clear focus review
+  only for identical evidence, decision, note and clean commit.
+  Use one independent specialist covering the affected lenses, more for distinct risks
+  or a configured minimum. Keep all required code reviews.
+- Without eligible evidence, use the full design-note template and independent data and
+  failure reviewers, plus usability for visible changes. Trivial units remain exempt.
 
-**The note is reviewed before anything is built from it.** A finding in a note costs a
-paragraph; the same finding in code costs a review round, a repair and a re-test.
+Review immutable notes. Pre-render each design-review-brief with dummy KEY and real inputs.
+With umask 077 redirect `spawn --role design --design-note FILE` output directly into a
+new private file. Fill the protected brief from it before removing it. Never print keys.
+For an undelivered registration use `retire-spawn --design --spawn INDEX --reason WHY`
+and replace it. Each reviewer submits their own findings.
 
-1. Two reviewers in clean contexts read the note and the code it builds on: `data` (the
-   statements, keys, concurrent writers, migrations) and `failure` (states, retries,
-   crashes, refusals, who may reach what). A unit with anything a person sees adds
-   `usability`. Register each with `plan-guard.py spawn --run-id <id> --unit <U> --role design`
-   and put the key it prints in a brief from `references/design-review-brief.md`. Each
-   reviewer submits its own findings.
-2. `plan-guard.py design-check --run-id <id> --unit <U> --note <path>`. `DESIGN_FINDINGS`:
-   the note's author corrects the note for each blocking finding (the note, never code),
-   one new reviewer reads the corrections, and the check runs again. `DESIGN_CLEAR`: the
-   builder starts, from the note as it is now.
-3. Until the check is clear, `claim` and the code review's `spawn` answer
-   `DESIGN_NOT_REVIEWED`. Trivial units are exempt. `DESIGN_REVIEW=off` turns the gate off
-   for a project; log why.
+Run `design-check --note FILE` before editing. DESIGN_CLEAR opens build. DESIGN_FINDINGS
+gets one correction and one independent recheck of the findings and regressions only.
+At DESIGN_ESCALATE the driver resolves outstanding issues before one final reviewer
+(`spawn --resolution "<specific decision>"`). DESIGN_STOPPED holds the unit for the
+owner. Never restart to clear findings. Code, quality, acceptance and certification gates
+are unchanged.
 
 ## Step 4: ship each unit through `ship-unit`
 
@@ -309,7 +311,7 @@ Start a fresh **unit orchestrator** for each phase of a unit: a new context (T3:
 on the `orchestrator` role; Claude Code: an `Agent`, never `fork`), whose brief is
 [`references/unit-orchestrator-brief.md`](references/unit-orchestrator-brief.md) filled by
 `brief-fill` with the run id, the unit, `ship-unit`'s path and one phase flag:
-`--flag design` (Step 3, until `DESIGN_CLEAR`), `--flag build` (Steps 4 to 6, until a clean
+`--flag design` (Step 3, return the routing or review outcome), `--flag build` (Steps 4 to 6, until a clean
 review round or a stopped loop), `--flag finish` (Steps 7 to 9). A coordinator costs its
 context times its turns, so none lives longer than a phase; the next one starts from
 `status` and the log, which hold everything the last one knew. Each returns at most 15 lines:
@@ -494,7 +496,10 @@ it. `KEEP`: it stays. `REVERT`: undo it in the same round and log that; a change
 not move its number is cost. At most three trials run at once (`TRIAL_LIMIT`): more, and no
 number says which one worked. A change you cannot name a number for waits until the run ends.
 
-**The skill is frozen while a run is going.** Nobody in the run edits the skill's files
+**The skill is frozen while a run is going.** For an explicit owner-approved rollout,
+hold new units, test separately, register one trial and use the same arguments with
+`--join` for sibling locks. Preserve all submissions and resume after verifying hashes.
+Otherwise nobody in the run edits the skill's files
 (`SKILL.md`, the references and brief templates, the controller, the tools). A defect or an
 improvement in the loop is logged (`log --kind note --text "skill proposal: <what>" --because "<the measure>"`)
 and left for a separate session between runs, which makes at most three changes; each is a

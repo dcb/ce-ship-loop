@@ -197,8 +197,8 @@ wins except for candidate and reaccept commands, which the controller reads dire
 | `CI_STATUS_COMMAND` | Prints one JSON line, `{"state": "green"\|"red"\|"pending"\|"none", "sha", "failed": [job names], "url"}`, for the newest commit of the branch whose CI runs have all finished. Unset, `tools/bin/ci-status` asks GitHub when the repo has `.github/workflows`. Any other answer, a failure or 120 s of silence is `CI_UNKNOWN`, never green. |
 | `CI_GAP_REASON` | Why this run has no CI to ask (no service, or the user said no pushes). Turns the `ci` gate off. |
 | `CI_MAX_UNITS_BEHIND` | How many committed units may wait for their first CI run before `packet` starts no new one (default 2). |
-| `DESIGN_REVIEW` | `on` by default: nothing is claimed or reviewed as code until `design-check` is clear. `off` for a project whose units have no design to review. |
-| `DESIGN_REVIEWERS` | Reviewers the first design check of a unit needs (default 2); a corrected note needs one. |
+| `DESIGN_REVIEW` | `on` by default: requires DESIGN_COVERED or DESIGN_CLEAR for nontrivial units. `off` for a project whose units have no design to review. |
+| `DESIGN_REVIEWERS` | Initial minimum (full 2, focused 1). Corrections need one. |
 | `METRICS_DIR` | Where `metrics` and `trial` keep a project's numbers across runs (default `~/.local/state/ship-loop/metrics/<project>`; the environment's `SHIP_LOOP_METRICS_DIR` wins). |
 | `CANDIDATE_SETUP` | Optional `sh -c` before the check, e.g. `cp "$CANDIDATE_SOURCE/.test-env" .` for ignored inputs. Use only disposable resources. A failure stops the commit. |
 | `CANDIDATE_CHECK_COMMAND` | Run via `sh -c` at a clean detached candidate's root under `SCRATCH_DIR`. Both steps get `CANDIDATE_BASE`, `CANDIDATE_COMMIT`, `CANDIDATE_TREE` and the original checkout `CANDIDATE_SOURCE`. Only exit 0 passes. The hook requires the same unit, parent, tree, command and config. For driver fixes, `ship-commit --unit FIX-<n>` takes only the recorded paths. Exceptions are overrides and emergency `fix-commit --no-candidate "<why>"`, logged and audited. |

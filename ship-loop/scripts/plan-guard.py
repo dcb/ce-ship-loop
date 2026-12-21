@@ -4841,18 +4841,107 @@ def design_review_on(man) -> bool:
     return BOOLEAN_SPELLINGS[raw]
 
 
+def reviewed_plan(man):
+    """Only lock/relock can supply this evidence. A review file on disk is insufficient."""
+    return ("planning" in man.get("gates", ()) and bool(man.get("plan_check", {}).get("approval"))
+            and (man.get("plan_reviews") or {}).get("plan_digest") == man["plan_digest"])
+
+
+def design_scope(man, state):
+    scope = state.get("design_scope") or {}
+    if (reviewed_plan(man) and scope.get("plan_digest") == man["plan_digest"]
+            and scope.get("packet_digest") == state.get("packet_digest")):
+        return scope.get("mode")
+    return None
+
+
+def design_base(man, unit):
+    repo = unit_repo(man, unit)
+    return None if worktree_dirt(repo) else current_head(repo)
+
+
+def previous_design(man, args):
+    """Reuse only an independently cleared, identical decision on the same clean sources."""
+    old = load_manifest(args.from_run, touch=False)
+    prior = old.get("unit_state", {}).get(args.unit, {})
+    if (args.mode != "focus" or not args.design_note or old["repo"] != man["repo"]
+            or old["plan_digest"] != man["plan_digest"] or old.get("plan_reviews") != man["plan_reviews"]
+            or not design_is_clear(prior) or design_scope(old, prior) != "focus"):
+        raise Operational("REFUSED", "need a cleared focus review of the same unit and reviewed plan")
+    check = prior["design_checks"][-1]
+    source = prior["design_scope"]
+    path = Path(args.design_note).resolve()
+    if (not check.get("base") or check["base"] != design_base(man, args.unit)
+            or source["anchor"] != args.anchor.strip() or source["reason"] != args.reason.strip()
+            or not path.is_file() or sha256_bytes(path.read_bytes()) != check["digest"]):
+        raise Operational("REFUSED", "source, decision or note changed; request focused review")
+    return dict(run_id=args.from_run, digest=check["digest"], note=str(path), base=check["base"])
+
+
+def cmd_design_scope(args):
+    """Record the orchestrator's comparison of the packet with the implementation."""
+    man = load_manifest(args.run_id)
+    verify_plan_digest(man)
+    require_briefed(man, args.unit, "selecting its design evidence")
+    state = unit_state(man, args.unit)
+    if not design_review_on(man) or not reviewed_plan(man) or not state.get("packet_digest"):
+        raise Operational("REFUSED", "need a current packet and approved, reviewed plan; use the full design review")
+    if state.get("design_checks") or state.get("design_spawns"):
+        raise Operational("REFUSED", "a design review has started; preserve its findings and complete design-check")
+    level = (state.get("rigor") or {}).get("level")
+    body = man["units"][args.unit]["body"]
+    reason, anchor = args.reason.strip(), args.anchor.strip()
+    if not reason or len(anchor.split()) < 2 or anchor not in body:
+        raise Operational("REFUSED", "cite an exact passage of this unit with --anchor and explain the comparison")
+    if level not in ("normal", "critical"):
+        raise Operational("REFUSED", "record normal or critical rigor before design-scope")
+    explicit = re.search(r"(?im)^\s*\*\*(?:Review|Rigor|Design review):\*\*[^\n]*\b(?:security|critical|required)\b", body)
+    if args.mode == "covered" and (level == "critical" or explicit or design_scope(man, state) == "focus"):
+        raise Operational("REFUSED", "this unit requires focused independent review")
+    scope = dict(mode=args.mode, anchor=anchor, reason=reason, plan_digest=man["plan_digest"],
+                 packet_digest=state["packet_digest"], at=now_ts())
+    if args.from_run:
+        scope["prior"] = previous_design(man, args)
+    state["design_scope"] = scope
+    save_manifest(man)
+    append_log(args.run_id, "decision", "%s design: %s (%s)" % (args.unit, args.mode, anchor),
+               unit=args.unit, because=reason + ("; reused " + args.from_run if args.from_run else ""))
+    if args.from_run:
+        return "DESIGN_CLEAR", scope
+    return ("DESIGN_COVERED" if args.mode == "covered" else "DESIGN_FOCUS"), scope
+
+
 def design_is_clear(state) -> bool:
     checks = state.get("design_checks") or []
-    return bool(checks) and not checks[-1].get("blocking")
+    return bool(checks) and not checks[-1].get("blocking") and (
+        checks[-1]["spawn_mark"] == len(state.get("design_spawns") or []))
 
 
 def require_design(man, unit: str, state, what: str) -> None:
-    """Nothing is built from a design note no reviewer has read: a finding in the note costs a
-    paragraph, the same finding in the code costs a review round."""
-    if not design_review_on(man) or design_is_clear(state):
+    """Check independent findings before accepting a plan or trivial-unit exemption."""
+    if not design_review_on(man):
         return
-    if (state.get("rigor") or {}).get("level") == "trivial":
+    if state.get("design_scope"):
+        verify_plan_digest(man)
+    if design_is_clear(state):
+        last = state["design_checks"][-1]
+        if last.get("plan_digest", man["plan_digest"]) != man["plan_digest"]:
+            raise Operational("DESIGN_NOT_REVIEWED", "the design check was for a different plan")
+        if last.get("bound"):
+            note = Path(last["note"])
+            if not note.is_file() or sha256_bytes(note.read_bytes()) != last["digest"]:
+                raise Operational("DESIGN_NOT_REVIEWED", "restore the reviewed immutable note or review its replacement")
         return
+    if not state.get("design_spawns") and not state.get("design_checks"):
+        prior = (state.get("design_scope") or {}).get("prior")
+        if prior and design_scope(man, state) == "focus":
+            path = Path(prior["note"])
+            if path.is_file() and sha256_bytes(path.read_bytes()) == prior["digest"]:
+                return
+        level = (state.get("rigor") or {}).get("level")
+        if (level == "trivial" and not state.get("design_scope")) or (
+                level == "normal" and design_scope(man, state) == "covered"):
+            return
     checks = state.get("design_checks") or []
     raise Operational(
         "DESIGN_NOT_REVIEWED",
@@ -4874,10 +4963,26 @@ def spawn_design(man, args):
     """Register one reviewer of the unit's design note. Kept apart from the code review's
     spawns, whose order and marks count review rounds."""
     state = unit_state(man, args.unit)
+    checks = state.get("design_checks") or []
+    if len(checks) >= 3:
+        raise Operational("DESIGN_STOPPED", "three design rounds recorded; escalate the remaining decisions to the owner")
+    if len(checks) == 2 and not (args.resolution or "").strip():
+        raise Operational("DESIGN_ESCALATE", "driver must resolve the remaining findings and record --resolution for a final check")
+    if design_scope(man, state) == "covered":
+        raise Operational("REFUSED", "record the new issue with design-scope --mode focus first")
+    note_digest = None
+    if args.design_note or design_scope(man, state) == "focus" or len(checks) == 2:
+        if not args.design_note or not Path(args.design_note).is_file():
+            raise Operational("REFUSED", "bind the review to the immutable --design-note file")
+        note_digest = sha256_bytes(Path(args.design_note).read_bytes())
+    if len(checks) == 2:
+        append_log(args.run_id, "decision", "final design check of " + args.unit,
+                   unit=args.unit, because=args.resolution.strip())
     key = secrets.token_hex(16)
     spawns = state.setdefault("design_spawns", [])
     spawns.append({"agent": args.agent, "note": args.note, "at": now_ts(),
-                   "key_sha": sha256_text(key), "used_findings": False})
+                   "base": design_base(man, args.unit) if note_digest else None,
+                   "key_sha": sha256_text(key), "used_findings": False, "note_digest": note_digest})
     touch_activity(state)
     save_manifest(man)
     body = {"unit": args.unit, "role": "design", "agent": args.agent, "key": key,
@@ -4890,6 +4995,8 @@ def spawn_design(man, args):
 
 
 def submit_design(man, args, state, index: int, entry):
+    if entry.get("retired"):
+        raise Operational("REFUSED", "retired design reviewer cannot submit")
     if args.kind != "findings":
         raise Operational("REFUSED", "a design reviewer submits findings only; the design check is the driver's")
     if entry.get("used_findings"):
@@ -4938,10 +5045,13 @@ def cmd_design_check(args):
     spawns = state.get("design_spawns") or []
     checks = state.setdefault("design_checks", [])
     mark = checks[-1]["spawn_mark"] if checks else 0
-    fresh = list(range(mark, len(spawns)))
+    fresh = [i for i in range(mark, len(spawns)) if not spawns[i].get("retired")]
+    if any(spawns[i].get("note_digest") not in (None, sha256_bytes(data)) for i in fresh):
+        raise Operational("REFUSED", "check the exact design note the reviewers read before editing it")
     again = "plan-guard.py spawn --run-id %s --unit %s --role design" % (args.run_id, args.unit)
     # The first read is by several reviewers; a corrected note is checked by one.
-    need, _ = positive_int_conf(Path(man["repo"]), DESIGN_REVIEWERS_KEY, DEFAULT_DESIGN_REVIEWERS)
+    default = 1 if design_scope(man, state) == "focus" else DEFAULT_DESIGN_REVIEWERS
+    need, _ = positive_int_conf(Path(man["repo"]), DESIGN_REVIEWERS_KEY, default)
     need = need if not checks else 1
     if len(fresh) < need:
         raise Operational(
@@ -4970,7 +5080,10 @@ def cmd_design_check(args):
             total += 1
             if finding_is_blocking(item):
                 blocking.append("%s: %s" % (item.get("severity") or "unrated", item["title"]))
+    base = design_base(man, args.unit) if design_scope(man, state) == "focus" else None
     record = {"round": len(checks) + 1, "note": str(note.resolve()), "digest": sha256_bytes(data),
+              "base": base if all(spawns[i].get("base") == base for i in fresh) else None,
+              "bound": all(spawns[i].get("note_digest") for i in fresh), "plan_digest": man["plan_digest"],
               "blocking": blocking, "findings": total, "reviewers": len(fresh),
               "spawn_mark": len(spawns), "at": now_ts()}
     checks.append(record)
@@ -4983,6 +5096,12 @@ def cmd_design_check(args):
         unit=args.unit, because="note %s sha256 %s" % (note, record["digest"][:12]),
     )
     body = {"unit": args.unit, "round": record["round"], "blocking": blocking, "findings": total}
+    if blocking and len(checks) >= 2:
+        if len(checks) == 2:
+            body["next"] = "driver resolves remaining findings; one final targeted check with spawn --resolution"
+            return "DESIGN_ESCALATE", body
+        body["next"] = "stop automatic design review; bring the specific unresolved decisions to the owner"
+        return "DESIGN_STOPPED", body
     if blocking:
         body["next"] = ("correct the note for each blocking finding, then have one reviewer read "
                         "the corrections (%s) and run design-check again" % again)
@@ -6449,9 +6568,10 @@ def cmd_retire_spawn(args):
         raise Operational("REFUSED", "retire-spawn needs --reason: why the reviewer never submitted, and what replaced it")
     man = load_manifest(args.run_id)
     state = unit_state(man, args.unit)
-    spawns = state.get("spawns") or []
-    if not 0 <= args.spawn < len(spawns) or spawns[args.spawn].get("role") not in ROUND_ROLES:
-        raise Operational("NOT_FOUND", "%s has no review or verify spawn %d" % (args.unit, args.spawn),
+    spawns = state.get("design_spawns" if args.design else "spawns") or []
+    label = "design" if args.design else "review or verify"
+    if not 0 <= args.spawn < len(spawns) or (not args.design and spawns[args.spawn].get("role") not in ROUND_ROLES):
+        raise Operational("NOT_FOUND", "%s has no %s spawn %d" % (args.unit, label, args.spawn),
                           {"unit": args.unit, "spawn": args.spawn})
     entry = spawns[args.spawn]
     if entry.get("used_findings") or entry.get("used_verdict"):
@@ -6461,7 +6581,7 @@ def cmd_retire_spawn(args):
         return "RETIRED", {"unit": args.unit, "spawn": args.spawn, "already": True}
     entry["retired"] = {"reason": reason, "at": now_ts()}
     save_manifest(man)
-    append_log(args.run_id, "decision", "%s review spawn %d retired without a submission" % (args.unit, args.spawn),
+    append_log(args.run_id, "decision", "%s %s spawn %d retired without a submission" % (args.unit, label, args.spawn),
                unit=args.unit, because=reason)
     return "RETIRED", {"unit": args.unit, "spawn": args.spawn}
 
@@ -7918,6 +8038,10 @@ def cmd_metrics(args):
     return "METRICS", body
 
 
+def skill_update(man, files):
+    return sha256_text(canonical([man["skill"]["files"], files]))
+
+
 def cmd_trial(args):
     """Put one process change on trial: it is kept only if the next units measure better."""
     man = load_manifest(args.run_id)
@@ -7927,7 +8051,21 @@ def cmd_trial(args):
     rows = run_metrics(man)
     measured = measured_units(man, rows)
     trials = read_trials(man)
-    if any(t["name"] == name for t in trials):
+    existing = next((t for t in trials if t["name"] == name), None)
+    if args.join:
+        files = skill_files()
+        if (not existing or trial_verdict(existing, measured)["verdict"] != "RUNNING"
+                or existing["run_id"] == args.run_id or existing["metric"] != args.metric
+                or existing["units"] != args.units or existing["change"] != change
+                or not skill_changes(man)
+                or existing.get("skill_update") != skill_update(man, files)):
+            raise Operational("REFUSED", "join requires the same active project trial and exact skill update")
+        man["skill"] = {"files": files, "since": None}
+        save_manifest(man)
+        record_metrics(man, rows)
+        append_log(args.run_id, "decision", "joined process trial: " + name, because=change)
+        return "TRIAL_JOINED", trial_verdict(existing, measured)
+    if existing:
         raise Operational("REFUSED", "a trial named %r is already on record" % name)
     running = [t["name"] for t in trials if trial_verdict(t, measured)["verdict"] == "RUNNING"]
     if len(running) >= 3:
@@ -7944,7 +8082,9 @@ def cmd_trial(args):
     if changed:
         # The trial is what lets a changed skill go on: from here the run is held to the new one.
         trial["skill_files"] = changed
-        man["skill"] = {"files": skill_files(), "since": None}
+        files = skill_files()
+        trial["skill_update"] = skill_update(man, files)
+        man["skill"] = {"files": files, "since": None}
         save_manifest(man)
     folder = metrics_dir(man)
     folder.mkdir(parents=True, exist_ok=True)
@@ -10051,8 +10191,20 @@ def build_parser():
     p.add_argument("--role", required=True, choices=SPAWN_ROLES + ("design",))
     p.add_argument("--agent", help="the spawned agent's id")
     p.add_argument("--step", type=int, help="the step the exceptional role was resolved at; required for a takeover")
+    p.add_argument("--design-note", help="immutable input to a design review")
+    p.add_argument("--resolution", help="driver's decision for a final targeted design check")
     p.add_argument("--note")
     p.set_defaults(func=cmd_spawn)
+
+    p = sub.add_parser("design-scope", help="reuse a reviewed unit or focus its independent design review")
+    p.add_argument("--run-id", required=True)
+    p.add_argument("--unit", required=True)
+    p.add_argument("--mode", choices=("covered", "focus"), required=True)
+    p.add_argument("--anchor", required=True, help="exact passage from the locked unit")
+    p.add_argument("--from-run", help="reuse a cleared focus review of identical inputs")
+    p.add_argument("--design-note", help="copy of that immutable note in the new run")
+    p.add_argument("--reason", required=True, help="matching checks or the specific unresolved decision")
+    p.set_defaults(func=cmd_design_scope)
 
     design_help = (
         "record the state table the driver wrote as optional input for a takeover (after "
@@ -10142,7 +10294,8 @@ def build_parser():
                    help="run the mutation leg's command once and measure the cores it uses")
     p.set_defaults(func=cmd_equip_check)
 
-    p = sub.add_parser("retire-spawn", help="retire a review or verify spawn that never submitted, with a logged reason")
+    p = sub.add_parser("retire-spawn", help="retire a reviewer that never submitted, with a logged reason")
+    p.add_argument("--design", action="store_true", help="index into design reviewers instead of code reviewers")
     p.add_argument("--run-id", required=True)
     p.add_argument("--unit", required=True)
     p.add_argument("--spawn", type=int, required=True)
@@ -10277,6 +10430,7 @@ def build_parser():
         "or REVERT once that many units started after it have come clean"
     )
     p = sub.add_parser("trial", help=trial_help, description=trial_help)
+    p.add_argument("--join", action="store_true", help="apply the same project trial to another frozen run")
     p.add_argument("--run-id", required=True)
     p.add_argument("--name", required=True)
     p.add_argument("--change", required=True, help="what was changed, and where")
