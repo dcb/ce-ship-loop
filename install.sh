@@ -25,6 +25,9 @@
 #   --dir DIR       override the selected harness's skills folder
 #   -h, --help      a short summary
 #
+# The new process (`ship`) is installed on its own, beside all of the above, with no other option:
+#   bash install.sh --version v2.0
+#
 # SHIP_LOOP_TARBALL=<file> installs from a local archive instead of downloading (for tests).
 set -euo pipefail
 
@@ -46,11 +49,144 @@ Existing skills are backed up. Installs the Compound Engineering plugin
 and the quality tools (mutator, crapper, dryer, jscpd; need Python 3.11+).
 Missing system commands (git, jq, flock, python3, bash 4+) are installed with
 Homebrew, or with sudo after you say yes (--yes: without asking).
+
+install.sh --version TAG
+Installs that version of the new process (ship, ship-builder, ship-planner) for every
+Claude Code account, Codex and Antigravity, beside the versions already there.
 EOF
 }
 say() { printf 'ship-loop: %s\n' "$*"; }
 warn() { printf 'ship-loop: WARNING: %s\n' "$*" >&2; }
 die() { printf 'ship-loop: %s\n' "$*" >&2; exit 1; }
+
+# ------------------------------------------------------------ one version of the new process
+# ~/.local/share/ship/<tag>/ gets the files of that tag, read-only. A build keeps using the version it started with,
+# so a folder that is there is never changed. A harness finds a skill by its name, of which there is only one: each
+# skill folder gets a short text that sends the reader to the version of the build at hand. `ship` on the PATH is the
+# newest version installed, and hands a call over to the build's own.
+STUB_MARK="This is a signpost, written by install.sh. The instructions are kept per version, because a build keeps the version it started with."
+
+skill_folders() {
+  [ ! -d "$HOME/.claude" ] || echo "$HOME/.claude/skills"
+  local account
+  for account in "$HOME"/.claude?*/; do  # a further Claude account is a folder with a .claude.json of its own
+    [ ! -f "$account.claude.json" ] || echo "${account}skills"
+  done
+  [ ! -d "${CODEX_HOME:-$HOME/.codex}" ] || echo "${CODEX_HOME:-$HOME/.codex}/skills"
+  [ ! -d "$HOME/.gemini/config" ] || echo "$HOME/.gemini/config/skills"
+}
+
+stub() {  # stub <SKILL.md of a version> <skill name>: the header a harness reads, then the way to the text
+  awk 'NR == 1 && $0 != "---" { exit } { print } NR > 1 && $0 == "---" { whole = 1; exit } END { exit !whole }' "$1" || return 1
+  cat <<EOF
+
+$STUB_MARK
+
+1. Run \`ship status\` in the repository you work in, or \`ship --run RUN status\` if you were given a run. If it lists several
+   runs, use the line of yours. If \`ship\` is not found, use \`~/.local/bin/ship\`.
+2. It prints \`Instructions:\` and a folder, also when no run is open.
+3. Read \`$2/SKILL.md\` in that folder in full and follow it. Paths in it start at its own folder. Read it again after
+   your session was compressed and after \`ship upgrade\`.
+EOF
+}
+
+install_version() {  # install_version <tag> <folder of this script>
+  local version="$1" source="$2" root="$HOME/.local/share/ship" link="$HOME/.local/bin/ship"
+  local target="$root/$1" stage="$root/.new/$1" commit was edited newest name file line folders=() texts=()
+  local names=(ship ship-builder ship-planner)
+  [[ "$version" =~ ^v[0-9]+(\.[0-9]+)*$ ]] || die "a version is a tag such as v2.0, not '$version'"
+  for name in git flock python3; do command -v "$name" >/dev/null || die "$name is required"; done
+  python3 -c 'import tomllib' 2>/dev/null || die "Python 3.11 or newer is required"
+
+  # Everything that can refuse comes before the first change.
+  [ "$(git -C "$source" rev-parse --show-prefix 2>/dev/null || echo none)" = "" ] && [ -f "$source/ship/version.py" ] ||
+    die "--version installs from a git checkout of the skills repository. Clone it and run its install.sh"
+  edited="$(git -C "$source" status --porcelain)"
+  [ -z "$edited" ] || die "$source has changes that are not committed, so nothing was installed. Commit them, or use a fresh clone:"$'\n'"$edited"
+  commit="$(git -C "$source" rev-parse --verify --quiet "refs/tags/$version^{commit}")" || die "there is no tag $version in $source"
+  for name in ship/ship.py ship-models/SKILL.md "${names[@]/%//SKILL.md}"; do
+    git -C "$source" cat-file -e "$commit:$name" 2>/dev/null || die "$version has no $name, so it cannot be installed"
+  done
+  while IFS= read -r line; do folders+=("$line"); done < <(skill_folders)
+  [ ${#folders[@]} -gt 0 ] || die "found no Claude Code, Codex or Antigravity in $HOME. Start one of them once, then install again"
+  for line in "${folders[@]}"; do
+    for name in "${names[@]}"; do
+      file="$line/$name"
+      # A folder without a SKILL.md is what an interrupted install leaves.
+      if [ -L "$file" ] || [ -f "$file" ] || { [ -e "$file/SKILL.md" ] && ! grep -qF "$STUB_MARK" "$file/SKILL.md"; }; then
+        die "$file is there already and is not from this installer. Move it away, then install again"
+      fi
+    done
+  done
+  if [ -e "$link" ] || [ -L "$link" ]; then
+    [[ "$(readlink "$link")" == "$root"/* ]] || die "$link is there already and is not from this installer. Move it away, then install again"
+  fi
+
+  mkdir -p "$root" "$(dirname "$link")"
+  exec 9>"$root/install.lock"
+  flock 9
+  edited=""
+  if [ -d "$target" ]; then
+    was="$(sed -n 's/^ "commit": "\([0-9a-f]*\)",$/\1/p' "$target/files.json" 2>/dev/null || true)"
+    [ -z "$was" ] || [ "$was" = "$commit" ] ||
+      die "$version was installed from commit $was, but its tag is now at $commit. A version never changes: give the new files a new tag"
+    edited="$(python3 "$source/ship/version.py" "$target/files.json")"
+  fi
+
+  # Made in .new, where nothing looks for a version, and moved into place whole.
+  clear_new() { [ ! -d "$root/.new" ] || { chmod -R u+w "$root/.new"; rm -rf "$root/.new"; }; }
+  clear_new
+  mkdir -p "$stage"
+  git -C "$source" archive --format=tar "$commit" -- ship ship-models "${names[@]:1}" ':(exclude)ship/tests' ':(exclude)*selftest*' |
+    tar -xf - -C "$stage"
+  for name in "${names[@]}"; do
+    stub "$stage/$name/SKILL.md" "$name" >/dev/null || die "$name/SKILL.md of $version does not begin with a header between two --- lines"
+  done
+  if [ ! -d "$target" ] || [ -n "$edited" ]; then
+    find "$stage" -type f -exec python3 "$source/ship/version.py" "$stage/files.json" "$commit" {} +
+    chmod -R a-w "$stage"/*
+    if [ -n "$edited" ]; then
+      line="$root/.edited/$version-$(date +%Y%m%d-%H%M%S)-$$"
+      mkdir -p "$root/.edited"
+      chmod u+w "$target"
+      mv "$target" "$line"
+      warn "$version had been edited. It is restored, and the edited copy is in $line:"$'\n'"$edited"
+    fi
+    mv "$stage" "$target"
+    say "installed $version in $target"
+  else
+    say "$version is already installed in $target"
+  fi
+  chmod a-w "$target"  # not before the move: a read-only folder cannot be moved
+
+  newest="$(cd "$root" && printf '%s\n' v*/ | tr -d / | sort -V | tail -n 1)"
+  for name in "${names[@]}"; do
+    stub "$root/$newest/$name/SKILL.md" "$name" >"$root/.new/$name.md"
+    for line in "${folders[@]}"; do
+      file="$line/$name/SKILL.md"
+      texts+=("$file")
+      if ! cmp -s "$root/.new/$name.md" "$file"; then
+        mkdir -p "$line/$name"
+        cp "$root/.new/$name.md" "$file.new"
+        mv -f "$file.new" "$file"
+      fi
+    done
+  done
+  python3 "$source/ship/version.py" "$root/.new/skills.json" "$newest" "${texts[@]}"
+  mv -f "$root/.new/skills.json" "$root/skills.json"
+  ln -s "$root/$newest/ship/ship.py" "$root/.new/link"
+  mv -f "$root/.new/link" "$link"
+  clear_new
+  say "\`ship\` starts $newest. The skills ${names[*]} are in: ${folders[*]}"
+  [ "$(command -v ship)" = "$link" ] || warn "\`ship\` is not found as $link. Put $(dirname "$link") first on your PATH"
+}
+
+if [ "${1:-}" = --version ]; then
+  [ $# -eq 2 ] || die "--version takes one tag and no other option, for example: bash install.sh --version v2.0"
+  [ -f "${BASH_SOURCE[0]:-}" ] || die "--version needs a checkout of the skills repository. Clone it and run its install.sh"
+  install_version "$2" "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  exit 0
+fi
 
 while [ $# -gt 0 ]; do
   case "$1" in

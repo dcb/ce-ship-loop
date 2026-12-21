@@ -48,6 +48,26 @@ Other flags include `--no-tools`, `--no-plugin`, `--yes` for missing system
 dependencies, `--ref <tag or commit>` to install a remote revision, and
 `--dir <folder>` for a single destination.
 
+### The new process, one version beside another
+
+`ship`, `ship-builder` and `ship-planner` replace the skills above step by step. They are installed by version, from a clean checkout:
+
+```bash
+bash install.sh --version v2.0
+```
+
+A version is a tag of this repository, named `v` and numbers. Its files go read-only into `~/.local/share/ship/<version>/` and are never
+changed there. A build keeps the version it started with until `ship upgrade`, so installing is safe while builds run.
+It needs Python 3.11 or newer, git and flock.
+
+- `~/.local/bin/ship` starts the newest version installed, which hands a call over to the version of the build at hand.
+- `~/.claude`, every other `~/.claude*` folder with a `.claude.json`, Codex and Antigravity get the three skills as a short text that leads
+  to the instructions of that version, through `ship status`. The older skills are not touched.
+- Installing the same version again changes nothing. It restores files that were edited and keeps the edited copy in
+  `~/.local/share/ship/.edited/`. `ship status` names such files.
+- Refused are a checkout with uncommitted changes, a tag that has moved since it was installed, and a skill or command called
+  `ship`, `ship-builder` or `ship-planner` that came from somewhere else.
+
 ## Cross-provider reviews in T3 Code
 
 Start the ship loop from a Codex, Claude Code, or Antigravity thread. The lead
