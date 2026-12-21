@@ -480,6 +480,7 @@ def t3_target(entry: str, roster_path: str | None) -> tuple[dict, str]:
         refuse("ROSTER", "cannot read the capabilities catalog %s: %s" % (roster_path, exc), path=roster_path)
     match = T3_MATCHERS[alias]
     empty = None  # an eligible instance whose catalog lists no models at all
+    candidates = []
     for prov in providers:
         if prov.get("driverKind") != driver or not prov.get("canRunChildTask"):
             continue
@@ -489,15 +490,16 @@ def t3_target(entry: str, roster_path: str | None) -> tuple[dict, str]:
         if not entries:
             empty = empty or prov.get("providerInstanceId")
             continue
-        hits = [m["id"] for m in entries if match(leaf_of(m["id"]))]
-        if hits:
-            best = latest(hits)
-            model = next(m for m in entries if m["id"] == best)
-            return {
-                "providerInstanceId": prov["providerInstanceId"],
-                "model": best,
-                "options": t3_options(model, effort, alias),
-            }, best
+        candidates.extend((prov, m) for m in entries
+                          if not m.get("disabledReason") and match(leaf_of(m["id"])))
+    if candidates:
+        # Compare eligible instances first. Catalog order breaks equal-version ties.
+        prov, model = max(candidates, key=lambda pair: version_key(pair[1]["id"]))
+        return {
+            "providerInstanceId": prov["providerInstanceId"],
+            "model": model["id"],
+            "options": t3_options(model, effort, alias),
+        }, model["id"]
     refuse(
         "NO_MATCH",
         "no eligible %s instance lists a model for alias %r%s. Re-run orchestrator_capabilities with search=%r, save it, and pass that file."

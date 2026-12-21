@@ -54,7 +54,7 @@ default and the accounting says the takeover was same-provider.
 
 A `t3` cell holds aliases and an optional effort, never model ids: the live catalog supplies the id at resolve time. With no catalog file, or an alias the catalog does not list (`NO_MATCH` names the `search` call to re-run), resolve refuses; an effort the model's options do not accept refuses too.
 
-Pass the returned `model` as the `Agent` tool's `model` parameter. For `t3`, pass the returned `target` to `delegate_task`. It is an alias, and Claude Code resolves it to that family's newest model.
+For native Claude Code, pass the returned alias to `Agent` for that family's newest model. In T3, supply the current catalog restricted to accounts allowed for this task. Resolve at each dispatch, including repairs. The newest enabled version across eligible instances wins, with catalog order breaking ties. Pass the returned `target` to `delegate_task`. Keep exact versions in execution records only.
 
 Current values live in `show` / `resolve`, not in this skill. Do not paste a
 model table here.

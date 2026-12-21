@@ -430,6 +430,18 @@ expect NO_MATCH 1 -- t3_resolve --role orchestrator   # claudeAgent lists no mod
 expect SET 0 -- invoke set --harness t3 --role reviewer --model antigravity:neon@max
 expect NO_MATCH 1 -- t3_resolve --role reviewer   # neon lists thought_level low..xhigh only
 expect RESET 0 -- invoke reset
+# A stale first account must not hide a newer eligible release. Keep ties stable.
+cat >"$WORK/versions.json" <<'EOF'
+{"inheritedProviderInstanceId":"lead","providers":[
+ {"providerInstanceId":"first","driverKind":"claudeAgent","canRunChildTask":true,"canRunCrossProviderChildTask":true,"models":[{"id":"claude-opus-5-9"},{"id":"claude-sonnet-5-10"}]},
+ {"providerInstanceId":"second","driverKind":"claudeAgent","canRunChildTask":true,"canRunCrossProviderChildTask":true,"models":[{"id":"claude-opus-5-10"},{"id":"claude-sonnet-5-10"},{"id":"claude-opus-6","disabledReason":"unavailable"}]},
+ {"providerInstanceId":"excluded","driverKind":"claudeAgent","canRunChildTask":true,"canRunCrossProviderChildTask":false,"models":[{"id":"claude-opus-7"}]}]}
+EOF
+expect RESOLVED 0 -- invoke resolve --harness t3 --role orchestrator --roster "$WORK/versions.json"
+[ "$(jget "['target']['model']")" = claude-opus-5-10 ] || fail "newest eligible version across accounts"
+[ "$(jget "['target']['providerInstanceId']")" = second ] || fail "wrong account for newest version"
+expect RESOLVED 0 -- invoke resolve --harness t3 --role builder --roster "$WORK/versions.json"
+[ "$(jget "['target']['providerInstanceId']")" = first ] || fail "preserve eligible account order on ties"
 # red: break the neon matcher in a copy; the same assertion must now fail
 BROKEN="$WORK/ship-models-broken.py"
 sed 's/ and "orchestrator" not in leaf//' "$SCRIPT" >"$BROKEN"
