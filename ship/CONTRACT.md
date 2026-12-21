@@ -68,11 +68,12 @@ as the settings of that build's own database server, are copied from there. It m
 
 Every attempt to make a checkout gets a new path, recorded before it is made. `ship` removes only checkouts its own record names. One
 that was given to a builder goes after the unit's commit, and only when it has no uncommitted files and no commits of its own. Files
-that git ignores do not count and are deleted with it, because builds and setup leave many. One that no builder was given goes at once.
+that git ignores do not count and are deleted with it, because builds and setup leave many. Changes hidden from git with
+`git update-index --assume-unchanged` are not seen and go too. A checkout that no builder was given goes at once.
 
 An area or step check gets a checkout of its own at the tip of the branch, made and set up like a unit's and removed afterwards, so
 units can commit meanwhile. The other checks run in the unit's or the lead's checkout. Check commands run at the root of the checkout
-being checked, with these variables. Exit `126` or `127` means the command could not be run, which is recorded as neither pass nor failure.
+being checked, with these variables. They must not call `ship`, which can be locked while they run. Exit `126` or `127` means the command could not be run, which is recorded as neither pass nor failure.
 
 | Variable | Set for | Meaning |
 |---|---|---|
@@ -99,14 +100,15 @@ line cut short by a crash is ignored. Briefs, submitted results and check logs a
 | `review_asked` | `review` (number), `kind`, `change`, `reviewers`: `[{role, key_sha256, brief}]`, `replaces` |
 | `review_submitted` | `review`, `role`, `result` (file), `blocking` (count) |
 | `exit_chosen` | `exit`, `reason` |
-| `check_run` | `scope` (`unit`, `contract`, `lead`, `area`, `step`), `tree`, `ok`, `seconds`, `postponed` (list of lines), `log`; for an area also `area`; for an area or step also `commit` (the commit checked) and `covers`: the `seq` of each `check_run` whose postponed lines it was given |
+| `check_run` | `scope` (`unit`, `contract`, `lead`, `area`, `step`), `tree`, for a unit, contract or lead also `parent` (the commit it goes on top of), `ok`, `seconds`, `postponed` (list of lines), `log`; for an area also `area`; for an area or step also `commit` (the commit checked) and `covers`: the `seq` of each `check_run` whose postponed lines it was given |
 | `contract_committed`, `unit_committed`, `lead_committed` | `commit`; for a unit also `written_lines`, `reviews`, `minutes` |
 | `upgraded` | `from`, `to` |
 | `run_closed` | `reason` |
 
 One check is one event, and it alone says whether an area or the step passed. The check of a unit, contract or lead commit runs before
-the commit exists, so `tree` ties them together: it must be the tree of the resulting commit. Postponed lines are owed once a commit
-with that tree is on the branch, and an area or step check covers only those whose commit is in what it checked.
+the commit exists, so `parent` and `tree` together tie them: they must be those of the resulting commit. A tree alone does not do, since a
+revert brings an earlier one back. Postponed lines are owed once that commit is on the branch, and an area or step check covers only
+those whose commit is in what it checked.
 
 What is open and what is owed comes from the record, not from the plan's present units. An open unit that is gone from the plan stays
 open until it is back in the plan and committed, or set aside. An area whose check failed stays failed when it is gone from the plan.
