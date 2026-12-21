@@ -1,10 +1,16 @@
 import json
-import signal
+import shlex
 import subprocess
-import time
 
 import pytest
 import record
+
+
+def finish_everything(project):
+    for unit in ("U1", "U2", "U3", "U4"):
+        project.finish(unit)
+    for area in ("orders", "shop", "print"):
+        project.ship("area", area)
 
 
 def test_units_committed_before_the_start_do_not_count(project):
@@ -38,7 +44,7 @@ def test_a_failed_area_check_holds_dependents_until_it_passes(project):
     assert "U3" in project.ship("next")["can_start"]
     project.finish("U2")
     failed = project.ship("area", "orders", code=3)
-    assert failed["next"] == "ship --run %s area orders" % project.run
+    assert failed["next"] == "ship --run %s status" % project.run and "ship --run %s area orders" % project.run in failed["message"]
     listed = project.ship("next")
     assert listed["can_start"] == ["U4"] and "area orders" in listed["waiting"]["U3"]
     assert "area orders" in project.ship("next", "U3", code=1)["message"]
@@ -63,34 +69,127 @@ def test_postponed_tests_go_to_the_area_check_and_then_leave_the_list(project):
     first = project.commit("settings")
     project.start()
 
-    def check(unit, *lines, scope="unit"):
-        of = {"unit": unit} if unit else {}
-        project.append({"event": "check_run", "scope": scope, **of, "tree": "t", "ok": True, "seconds": 90, "postponed": list(lines), "log": "l"})
+    def finish(unit, *lines):
+        project.finish(unit)
+        project.checked(project.tree(), "replaced by the next check", unit=unit)
+        project.checked(project.tree(), *lines, unit=unit)
 
-    check("U1", "first try")
-    check("U1", "slow orders", "shared")
-    project.finish("U1")
-    check("U4", "slow menu")
-    project.finish("U4")
-    check(None, "lead's own", scope="lead")
-    check("U3", "not committed")
+    project.checked("f" * 40, "of a tree that was never committed", unit="U1")
+    finish("U1", "slow orders", "shared")
+    finish("U4", "slow menu")
+    project.commit("lead", {"notes": "x"})
+    project.checked(project.tree(), "lead's own", scope="lead")
     assert project.ship("status")["postponed"] == ["slow orders", "shared", "slow menu", "lead's own"]
     assert project.ship("area", "orders")["postponed"] == ["slow orders", "shared", "lead's own"]
     assert seen.read_text().splitlines() == ["slow orders", "shared", "lead's own", first]
     assert project.ship("status")["postponed"] == ["slow menu"]
-    check("U2", "shared")
-    project.finish("U2")
+    finish("U2", "shared")
     status = project.ship("status")
     assert status["postponed"] == ["slow menu", "shared"], "the same test, postponed again by a later unit"
     assert status["areas"]["orders"] == "due"
     assert status["minutes"] >= 9.0
 
 
-def test_the_step_check_needs_every_unit_and_closes_the_run(project):
+def test_an_area_check_does_not_settle_tests_of_a_later_commit(project):
     project.start()
-    assert "U1, U2, U3, U4" in project.ship("area", "--step", code=2)["message"]
+    project.finish("U1")
+    (project.repo / "notes").write_text("x")
+    project.checked(project.tree(), "slow", scope="lead")
+    assert project.ship("area", "orders")["postponed"] == []
+    project.commit("lead")
+    assert project.ship("status")["postponed"] == ["slow"]
+    assert project.ship("area", "orders")["postponed"] == ["slow"]
+    assert project.ship("status")["postponed"] == []
+
+
+def test_a_check_is_one_event_so_a_crash_cannot_forget_half_of_it(project):
+    project.settings(check_area="false")
+    project.commit("settings")
+    project.start()
+    project.finish("U1")
+    before = len(project.events())
+    project.ship("area", "orders", code=3)
+    added = [e for e in project.events()[before:] if e["event"] != "checkout_added"]
+    assert [(e["event"], e["scope"], e["area"], e["ok"]) for e in added] == [("check_run", "area", "orders", False)]
+    assert added[0]["commit"] == project.git("rev-parse", "HEAD")
+    assert project.ship("status")["areas"]["orders"] == "failed"
+
+
+def without(project, *units):
+    parts = (project.repo / "plan.md").read_text().split("\n### ")
+    project.commit("smaller plan", {"plan.md": "\n### ".join(p for p in parts if p.split(".")[0] not in units)})
+
+
+def test_an_open_unit_gone_from_the_plan_stays_open(project):
+    project.settings(open_units=1)
+    project.commit("settings")
+    project.start()
+    project.install("v2")
+    checkout = project.ship("next", "U4")["checkout"]
+    without(project, "U4")
+    status = project.ship("status")
+    assert [(u["unit"], u["title"], u["checkout"]) for u in status["units"]] == [("U4", "(no longer in the plan)", checkout)]
+    assert "U4 is open but no longer in the plan" in status["to_do"][0]["what"]
+    assert "U4 still open" in project.ship("upgrade", "v2", code=1)["message"]
+    assert project.ship("next")["room"] == 0
+    project.append({"event": "exit_chosen", "unit": "U4", "exit": "set-aside", "reason": "no paper"})
+    assert project.ship("next")["room"] == 1
+    assert project.ship("status")["units"][0]["reason"] == "no paper"
+    project.ship("upgrade", "v2")
+
+
+def test_the_step_waits_for_an_open_unit_gone_from_the_plan(project):
+    project.start()
+    project.ship("next", "U4")
+    without(project, "U4")
+    for unit in ("U1", "U2", "U3"):
+        project.finish(unit)
+    for area in ("orders", "shop"):
+        project.ship("area", area)
+    assert "U4 not committed" in project.ship("area", "--step", code=1)["message"]
+
+
+def test_postponed_tests_of_a_unit_gone_from_the_plan_are_still_owed(project):
+    project.settings(check_step='cp "$SHIP_POSTPONED_IN" "%s"' % (project.root / "seen"))
+    project.commit("settings")
+    project.start()
+    finish_everything(project)
+    project.finish("U4")
+    project.checked(project.tree(), "slow", unit="U4")
+    without(project, "U4")
+    assert project.ship("status")["postponed"] == ["slow"]
+    project.ship("area", "--step")
+    assert (project.root / "seen").read_text() == "slow\n"
+
+
+def test_the_step_waits_until_every_area_passed(project):
+    project.settings(check_area='test "$SHIP_AREA" != shop -o -e fixed')
+    project.commit("settings")
+    project.start()
     for unit in ("U1", "U2", "U3", "U4"):
         project.finish(unit)
+    assert not any("--step" in (s["command"] or "") for s in project.ship("status")["to_do"])
+    assert "orders, shop, print has not passed" in project.ship("area", "--step", code=1)["message"]
+    project.ship("area", "orders")
+    project.ship("area", "print")
+    project.ship("area", "shop", code=3)
+    assert not any("--step" in (s["command"] or "") for s in project.ship("status")["to_do"])
+    without(project, "U3")  # taking the area out of the plan does not make its failure good
+    status = project.ship("status")
+    assert status["areas"]["shop"] == "failed" and "no longer in the plan" in status["to_do"][0]["what"]
+    assert "area shop" in project.ship("area", "--step", code=1)["message"]
+    project.git("revert", "--no-edit", "HEAD")
+    project.commit("fix", {"fixed": ""})
+    project.ship("area", "shop")
+    assert project.ship("status")["to_do"][-1]["command"].endswith("area --step")
+    project.ship("area", "--step")
+    assert project.events("run_closed")
+
+
+def test_the_step_check_needs_every_unit_and_closes_the_run(project):
+    project.start()
+    assert "U1, U2, U3, U4" in project.ship("area", "--step", code=1)["message"]
+    finish_everything(project)
     assert project.ship("status")["to_do"][-1]["command"].endswith("area --step")
     project.ship("area", "--step")
     assert project.events("run_closed")[0]["reason"] == "the step check passed"
@@ -105,7 +204,7 @@ def test_a_check_that_cannot_be_run_is_neither_pass_nor_failure(project):
     project.start()
     project.finish("U1")
     assert "could not be run" in project.ship("area", "orders", code=2)["message"]
-    assert project.events("area_checked") == project.events("check_run") == []
+    assert project.events("check_run") == []
 
 
 @pytest.mark.parametrize("cut", ['{"seq": 2, "event": "unit_op', '{"seq": 2, "at": "x", "event": "note"}'])
@@ -117,7 +216,7 @@ def test_a_record_cut_short_resumes_with_its_last_complete_entry(project, cut):
     project.ship("next", "U1")
     events = project.events()
     assert [e["seq"] for e in events] == list(range(1, len(events) + 1))
-    assert events[-1]["event"] == "unit_opened" and len(events) == (3 if cut.endswith("}") else 2)
+    assert events[-1]["event"] == "unit_opened" and len(events) == (4 if cut.endswith("}") else 3)
     assert before["done"] == project.ship("status")["done"]
 
 
@@ -129,7 +228,7 @@ def test_damage_before_the_last_line_is_reported(project):
 
 def test_a_new_session_sees_the_same_units_and_findings(project):
     project.start()
-    project.ship("next", "U1")
+    checkout = project.ship("next", "U1")["checkout"]
 
     def review(number, role, findings, earlier=()):
         name = "r%d-%s.json" % (number, role)
@@ -142,7 +241,7 @@ def test_a_new_session_sees_the_same_units_and_findings(project):
     review(1, "lead", [finding("minor", None), finding("loses an order", "data"), finding("still wrong", "requirement")])
     review(2, "lead", [], [{"id": "R1-lead-2", "closed": True, "why": "w"}, {"id": "R1-lead-3", "closed": False, "why": "w"}])
     status = project.ship("status")
-    assert status == project.ship("status", cwd=project.root / "units" / (project.run + "-U1"))
+    assert status == project.ship("status", cwd=checkout)
     unit = status["units"][0]
     assert (unit["unit"], unit["state"], unit["other_findings"]) == ("U1", "open", 1)
     assert [f["id"] for f in unit["blocking"]] == ["R1-lead-3"]
@@ -156,22 +255,6 @@ def test_two_processes_append_without_losing_or_mixing_entries(tmp_path):
         assert process.wait() == 0
     assert [e["seq"] for e in record.read_events(path)] == list(range(1, 121))
     assert path.stat().st_mode & 0o077 == 0
-
-
-def test_a_killed_process_leaves_no_lock(project):
-    project.settings(setup="touch ../started; sleep 30")
-    project.commit("settings")
-    project.start()
-    process = subprocess.Popen(project.command("next", "U1"), cwd=project.repo, env=project.env, stderr=subprocess.DEVNULL)
-    while not (project.root / "units/started").exists():
-        time.sleep(0.02)
-    process.send_signal(signal.SIGKILL)
-    process.wait()
-    project.settings()
-    project.commit("settings")
-    began = time.monotonic()
-    project.ship("next", "U1")
-    assert time.monotonic() - began < 5
 
 
 def test_settings_that_are_wrong_are_all_named(project):
@@ -188,7 +271,10 @@ def test_several_runs_in_one_repository_must_be_named(project):
     project.git("branch", "other")
     second = project.start("--branch", "other")
     refused = project.ship("status", code=2)
-    assert first in refused["message"] and second in refused["message"]
+    assert refused["next"] is None and len(refused["commands"]) == 2
+    for command, run in zip(refused["commands"], sorted([first, second])):
+        assert command in refused["message"]
+        assert project.ship(*[w for w in shlex.split(command)[1:] if w != "--json"])["run"] == run
     assert project.ship("--run", second, "status")["branch"] == "other"
     project.ship("--run", second, "status", "--close", "a trial")
     assert project.ship("status")["run"] == first
@@ -196,9 +282,7 @@ def test_several_runs_in_one_repository_must_be_named(project):
 
 def test_an_upgrade_waits_for_open_units_and_later_calls_use_the_new_version(project):
     project.start()
-    installed = project.root / ".local/share/ship/v2/ship"
-    installed.mkdir(parents=True)
-    (installed / "ship.py").write_text("import sys; print('v2', *sys.argv[1:])")
+    project.install("v2")
     assert "Installed: v2" in project.ship("upgrade", "v3", code=2)["message"]
     project.ship("next", "U1")
     assert "U1 still open" in project.ship("upgrade", "v2", code=1)["message"]
@@ -220,8 +304,32 @@ def test_a_step_check_overtaken_by_a_commit_does_not_close_the_run(project):
     project.settings(check_step='git -C "%s" commit -q --allow-empty -m late' % project.repo)
     project.commit("settings")
     project.start()
-    for unit in ("U1", "U2", "U3", "U4"):
-        project.finish(unit)
-    assert "stays open" in project.ship("area", "--step")["message"]
+    finish_everything(project)
+    assert "stays as it is" in project.ship("area", "--step")["message"]
     assert project.events("run_closed") == []
     assert project.ship("status")["to_do"][-1]["command"].endswith("area --step")
+
+
+@pytest.mark.parametrize("content", [None, b"branch = \"ma\xefn\"\n", b"branch = main\n", b"branch = \"main\"\n"])
+def test_settings_that_cannot_be_used_say_what_to_do(project, content):
+    path = project.repo / "ship.toml"
+    path.unlink() if content is None else path.write_bytes(content)
+    refused = project.ship("start", "plan.md", code=2)
+    assert "ship.toml" in refused["message"] and "commit it" in refused["message"] and refused["next"] is None
+
+
+def test_an_area_named_like_an_option_can_be_checked_as_suggested(project):
+    project.commit("plan", {"plan.md": "### U1. A\n**Area:** -example\n"})
+    project.start()
+    project.finish("U1")
+    suggested = shlex.split(project.ship("status")["next"])
+    assert suggested[-2:] == ["--", "-example"]
+    project.ship(*suggested[1:])
+
+
+def test_a_missing_version_names_the_commands_that_help(project):
+    project.start()
+    project.install("v2")
+    project.append({"event": "upgraded", "from": "dev", "to": "v1"})
+    refused = project.ship("status", code=2)
+    assert "\n  ship --run %s upgrade v2" % project.run in refused["message"] and refused["next"] is None

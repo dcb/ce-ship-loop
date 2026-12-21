@@ -55,14 +55,15 @@ def repository_of(path):
 def commits(repo, base, tip):
     """Commits after base, oldest first, with the units each finishes and the unit contracts it commits."""
     found = []
-    for entry in git(repo, "log", "--reverse", "--topo-order", "--format=%H%x1f%P%x1f%B%x1e", base + ".." + tip).split("\x1e"):
+    for entry in git(repo, "log", "--reverse", "--topo-order", "--format=%H%x1f%P%x1f%T%x1f%B%x1e", base + ".." + tip).split("\x1e"):
         if entry.strip():
-            sha, parents, message = entry.strip("\n").split("\x1f", 2)
+            sha, parents, tree, message = entry.strip("\n").split("\x1f", 3)
             # Not git's own trailer reader: it only looks at the last paragraph, and real commits have the line above it.
             found.append(
                 {
                     "sha": sha,
                     "parent": parents.split(" ")[0],
+                    "tree": tree,
                     "units": UNIT_TRAILER.findall(message),
                     "contracts": CONTRACT_TRAILER.findall(message),
                 }
@@ -70,14 +71,19 @@ def commits(repo, base, tip):
     return found
 
 
-def run_command(command, cwd, log, variables):
-    """Run a project command with its output in the log file. Returns its exit code and the seconds it took."""
-    environment = {k: v for k, v in _environment().items() if not k.startswith("SHIP_") or k == "SHIP_STATE"}
+def run_command(command, cwd, log, variables, lock=None):
+    """Run a project command with its output in the log file. Returns its exit code and the seconds it took.
+
+    The outer shell has the lock as its input and so holds it until the command ends, also when ship is killed. The command itself
+    does not get it: a server it leaves running would hold it for ever."""
+    environment = {k: v for k, v in _environment().items() if not k.startswith("SHIP_")}
     environment.update({k: str(v) for k, v in variables.items()})
     started = time.monotonic()
     with open(log, "ab") as out:
         process = subprocess.Popen(
-            command, shell=True, cwd=cwd, env=environment, stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True
+            ["sh", "-c", 'sh -c "$1" </dev/null; exit $?', "sh", command],
+            **{"cwd": cwd, "env": environment, "stdin": lock or subprocess.DEVNULL, "stdout": out, "stderr": out},
+            start_new_session=True,
         )
         try:
             code = process.wait()
@@ -105,25 +111,20 @@ def is_checkout(repo, path):
 
 
 def add_checkout(repo, path, commit):
-    """A new checkout at a commit. Whatever an interrupted attempt left at that path goes first."""
-    discard_checkout(repo, path)
     path.parent.mkdir(parents=True, exist_ok=True)
     git(repo, "-c", "core.hooksPath=/dev/null", "worktree", "add", "--quiet", "--detach", path, commit)
 
 
 def discard_checkout(repo, path):
-    """Delete a checkout with everything in it. Only for one that no builder was ever given."""
-    known = is_checkout(repo, path)
-    if path.exists():
-        if not known:
-            raise Refused("%s exists and is not a checkout of this project. Move it away and try again." % path, code=BROKEN)
-        shutil.rmtree(path)
-    if known:
+    """Delete a checkout with everything in it. Only for one named in the run's record that no builder was ever given."""
+    if is_checkout(repo, path):
+        if os.path.lexists(path):
+            shutil.rmtree(path)
         git(repo, "worktree", "remove", "--force", "--force", path)
 
 
 def remove_checkout(repo, path, branch):
-    """Remove a checkout that holds no work of its own. Returns why it was kept, or None."""
+    """Remove a checkout that holds no work of its own. Ignored files do not count. Returns why it was kept, or None."""
     if not Path(path).exists():
         return None
     if not is_checkout(repo, path):

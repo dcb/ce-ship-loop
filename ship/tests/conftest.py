@@ -79,6 +79,8 @@ class Project:
         return self.git("rev-parse", "HEAD")
 
     def finish(self, unit, trailer="Plan-Unit"):
+        self.made = getattr(self, "made", 0) + 1  # so that every commit has a tree of its own
+        (self.repo / "bread").write_text(str(self.made))
         return self.commit("%s: done\n\n%s: %s\n\nCo-Authored-By: Someone <someone@example.com>" % (unit, trailer, unit))
 
     def command(self, *args):
@@ -97,6 +99,22 @@ class Project:
     def events(self, event=None):
         found = [json.loads(line) for line in self.record.read_text().splitlines()]
         return [e for e in found if event in (None, e["event"])]
+
+    def install(self, version):
+        """A stand-in for an installed version that says how it was called."""
+        folder = self.root / ".local/share/ship" / version / "ship"
+        folder.mkdir(parents=True)
+        (folder / "ship.py").write_text("import sys; print(%r, *sys.argv[1:])" % version)
+
+    def tree(self):
+        """The tree a commit of everything in the checkout would have."""
+        self.git("add", "-A")
+        return self.git("write-tree")
+
+    def checked(self, tree, *lines, unit=None, scope="unit", ok=True):
+        """What the second half records when a commit check passed and postponed tests."""
+        check = {"event": "check_run", "scope": scope, "tree": tree, "ok": ok, "seconds": 90, "postponed": list(lines), "log": "l"}
+        self.append(check | ({"unit": unit} if unit else {}))
 
     def append(self, *events):
         import record

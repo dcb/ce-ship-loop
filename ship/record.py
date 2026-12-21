@@ -5,6 +5,7 @@ import fcntl
 import json
 import os
 import re
+import secrets
 import shlex
 import sys
 import tempfile
@@ -22,7 +23,13 @@ SPECIALISTS = ("database", "usability", "security")
 
 
 def state_dir():
-    return Path(os.environ.get("SHIP_STATE") or Path.home() / ".local/state/ship")
+    return Path(os.environ.get("SHIP_STATE") or Path.home() / ".local/state/ship").absolute()
+
+
+def command_line(*words, value=None):
+    """A command to copy. A value that begins with a dash would be read as an option without the `--`."""
+    dashes = ["--"] if value and value.startswith("-") else []
+    return shlex.join(["ship", *words, *dashes, *([value] if value else [])])
 
 
 def private_dir(path):
@@ -46,9 +53,11 @@ def write_file(path, text):
 
 @contextlib.contextmanager
 def locked(path, busy, instead=None):
-    """Hold a lock that ends with this process, however it ends. `busy` says what the other command is doing.
+    """Hold a lock that ends with this process and the project command it gave the lock to, however they end.
 
-    With `instead`, a command to give, a held lock is refused. Without it, it is waited for."""
+    `busy` says what the other command is doing. With `instead`, a command to give, a held lock is refused. Without it, it is
+    waited for."""
+    busy += " (`fuser -v %s` shows its processes.)" % shlex.quote(str(path))
     with open(path, "a") as handle:
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -57,14 +66,12 @@ def locked(path, busy, instead=None):
                 raise Refused(busy, instead, BROKEN) from None
             print(busy + " Waiting for it.", file=sys.stderr, flush=True)
             fcntl.flock(handle, fcntl.LOCK_EX)
-        yield
+        yield handle
 
 
 def in_use(path):
     # shortcut: for a moment this holds the lock itself, so a check started then is refused once. Repeating it works.
-    if not path.exists():
-        return False
-    with open(path) as handle:
+    with open(path, "a") as handle:
         try:
             fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -113,9 +120,11 @@ def append(path, *events):
 
 def read_settings(text):
     try:
+        if "\ufffd" in text:  # what git() and errors="replace" make of it
+            raise ValueError("it is not UTF-8 text")
         given = tomllib.loads(text)
-    except tomllib.TOMLDecodeError as error:
-        raise Refused("ship.toml cannot be read: %s." % error, code=BROKEN) from None
+    except ValueError as error:
+        raise Refused("ship.toml cannot be read: %s. Correct it and commit it on the build branch." % error, code=BROKEN) from None
     wrong = ["it lacks `%s`" % key for key in REQUIRED if key not in given]
     for key, value in given.items():
         expected = REQUIRED.get(key) or type(OPTIONAL.get(key))
@@ -130,12 +139,14 @@ def read_settings(text):
         elif not isinstance(patterns, list) or not all(isinstance(p, str) for p in patterns):
             wrong.append("`%s` must be a list of path patterns" % role)
     if wrong:
-        raise Refused("ship.toml is not right: %s." % "; ".join(wrong), code=BROKEN)
+        raise Refused("ship.toml is not right: %s. Correct it and commit it on the build branch." % "; ".join(wrong), code=BROKEN)
     return {**OPTIONAL, **given}
 
 
 class Run:
     """One run as it stands now. Make a new one after waiting for a lock."""
+
+    lock = None  # the lock this command holds, for the project commands it runs
 
     def __init__(self, id):
         self.id = id
@@ -152,8 +163,8 @@ class Run:
     def record(self, *events):
         self.events += append(self.path, *events)
 
-    def command(self, *words):
-        return shlex.join(["ship", "--run", self.id, *words])
+    def command(self, *words, value=None):
+        return command_line("--run", self.id, *words, value=value)
 
     # What the branch holds. Everything is read at one commit, so other units can land meanwhile.
 
@@ -188,12 +199,12 @@ class Run:
 
     @cached_property
     def done(self):
-        """Finished units and their commits."""
-        return {u: c["sha"] for c in self.commits for u in c["units"] if u in self.plan.units}
+        """Finished units and their commits, also those no longer in the plan."""
+        return {u: c["sha"] for c in self.commits for u in c["units"]}
 
     @cached_property
     def contracts(self):
-        return {u: c["sha"] for c in self.commits for u in c["contracts"] if u in self.plan.units}
+        return {u: c["sha"] for c in self.commits for u in c["contracts"]}
 
     # Units
 
@@ -205,12 +216,11 @@ class Run:
         for e in self.events:
             if e["event"] == "unit_opened" or (e["event"] == "exit_chosen" and e["exit"] == "set-aside"):
                 last[e["unit"]] = e
-        return {
-            u: e for u, e in last.items() if (e["event"] == "exit_chosen") is set_aside and u in self.plan.units and u not in self.done
-        }
+        return {u: e for u, e in last.items() if (e["event"] == "exit_chosen") is set_aside and u not in self.done}
 
     @property
     def open(self):
+        """Units being built, by the record: one that is gone from the plan is still open."""
         return self._where(set_aside=False)
 
     @property
@@ -218,22 +228,20 @@ class Run:
         return self._where(set_aside=True)
 
     def why_not(self, unit):
-        """Why a unit cannot start yet, or None."""
+        """Why a unit cannot start yet, or None. Holds for an open unit too: an area can fail after the unit was opened."""
         ready = self.done.keys() | self.contracts.keys()
         waiting = [d for d in self.plan.units[unit].dependencies if d not in ready]
         if waiting:
             return "waits for %s to be committed" % ", ".join(waiting)
         areas = {self.plan.units[d].area for d in self.plan.needs(unit)} - {self.plan.units[unit].area}
-        failed = [a for a in self.plan.areas() if a in areas and self.area_state(a) == "failed"]
+        failed = [a for a in self.areas() if a in areas and self.area_state(a) == "failed"]
         if failed:
             return "waits for area %s to pass its check, which failed" % ", ".join(failed)
         return None
 
     def can_start(self):
-        return [u for u in self.plan.units if u not in self.done and u not in self._begun() and not self.why_not(u)]
-
-    def _begun(self):
-        return self.open.keys() | self.set_aside.keys()
+        begun = self.done.keys() | self.open.keys() | self.set_aside.keys()
+        return [u for u in self.plan.units if u not in begun and not self.why_not(u)]
 
     def findings(self, unit):
         """The unit's findings that no later review has closed, each with its id."""
@@ -250,13 +258,21 @@ class Run:
 
     # Checks
 
-    def _last_check(self, event, **values):
-        return next(reversed(self.of(event, **values)), None)
+    def last_check(self, area=None):
+        """The latest check of an area, or of the step."""
+        checks = self.of("check_run", scope="area", area=area) if area else self.of("check_run", scope="step")
+        return checks[-1] if checks else None
+
+    def areas(self):
+        """The plan's areas with their units, and any gone from the plan whose last check failed."""
+        checked = {e["area"] for e in self.of("check_run", scope="area")}
+        planned = self.plan.areas()
+        return planned | {a: [] for a in sorted(checked - planned.keys()) if not self.last_check(a)["ok"]}
 
     def area_state(self, area):
         """building, due, passed or failed. A pass counts until another unit of the area is committed."""
-        members = self.plan.areas()[area]
-        last = self._last_check("area_checked", area=area)
+        members = self.areas()[area]
+        last = self.last_check(area)
         if last and not last["ok"]:
             return "failed"
         if any(u not in self.done for u in members):
@@ -265,28 +281,32 @@ class Run:
         return "passed" if last and self.position(last["commit"]) >= newest else "due"
 
     def unrepaired(self, area=None):
-        """The log of the failed check of an area or the step, while nothing that could repair it is committed."""
-        last = self._last_check("area_checked", area=area) if area else self._last_check("step_checked")
+        """The log of the failed check of an area or the step, while no unit that could repair it is committed."""
+        last = self.last_check(area)
         if not last or last["ok"]:
             return None
-        members = self.plan.areas()[area] if area else self.plan.units
+        members = self.areas()[area] if area else self.plan.units
         since = self.commits[self.position(last["commit"]) + 1 :]
-        if any(set(members) & set(c["units"]) for c in since):
-            return None
-        return self.dir / next(e["log"] for e in reversed(self.of("check_run", ok=False)) if e["seq"] < last["seq"])
+        return None if any(set(members) & set(c["units"]) for c in since) else self.dir / last["log"]
+
+    def why_no_step(self):
+        """Why the step cannot be checked yet, or None."""
+        left = [u for u in self.plan.units if u not in self.done] + [u for u in self.open if u not in self.plan.units]
+        if left:
+            return "%s not committed" % ", ".join(left)
+        waiting = [a for a in self.areas() if self.area_state(a) != "passed"]
+        return "the check of area %s has not passed" % ", ".join(waiting) if waiting else None
 
     def postponed(self, area=None):
-        """Passed checks whose postponed tests have not run since: of an area and the lead's commits, or all of them."""
+        """Checks of commits on the branch whose postponed tests have not run since: of an area and the lead, or all of them."""
         covered = {seq for e in self.of("check_run", ok=True) for seq in e.get("covers", [])}
-        committed = {"unit": self.done, "contract": self.contracts}
-        latest = {}
+        committed = {c["tree"] for c in self.commits}
+        in_area = {None, *self.plan.areas().get(area, [])}  # a lead commit has no unit, so the next area check takes it
+        owed = {}
         for e in self.of("check_run", ok=True):
-            if e["scope"] == "lead":
-                latest[e["seq"]] = e
-            elif e["scope"] in committed and e["unit"] in committed[e["scope"]]:
-                if area is None or self.plan.units[e["unit"]].area == area:
-                    latest[e["scope"], e["unit"]] = e  # a later check of the same unit replaces the earlier one
-        return [e for e in latest.values() if e["postponed"] and e["seq"] not in covered]
+            if e["scope"] in ("unit", "contract", "lead") and e["tree"] in committed and (area is None or e.get("unit") in in_area):
+                owed[e["tree"]] = e  # a repeated check of the same tree replaces the earlier one
+        return [e for e in owed.values() if e["postponed"] and e["seq"] not in covered]
 
     def minutes(self, unit=None):
         """Minutes of recorded checks, of one unit or all."""
@@ -307,12 +327,13 @@ class Run:
 
     def execute(self, setting, cwd, log, **variables):
         """Run one of the project's commands. Returns whether it passed and the seconds it took."""
+        variables["SHIP_STATE"] = state_dir()
         if self.settings["tmp"]:
-            Path(self.settings["tmp"]).mkdir(parents=True, exist_ok=True)
-            variables["TMPDIR"] = self.settings["tmp"]
+            variables["TMPDIR"] = Path(self.repo, self.settings["tmp"]).resolve()
+            variables["TMPDIR"].mkdir(parents=True, exist_ok=True)
         command = self.settings[setting]
         print("Running `%s`. Output: %s" % (command, self.dir / log), file=sys.stderr, flush=True)
-        code, seconds = run_command(command, cwd, self.dir / log, variables)
+        code, seconds = run_command(command, cwd, self.dir / log, variables, self.lock)
         if code in (126, 127):
             raise Refused("`%s` (`%s` in ship.toml) could not be run.\n%s" % (command, setting, self.tail(log)), code=BROKEN)
         return code == 0, seconds
@@ -323,21 +344,32 @@ class Run:
             end = output.read().decode(errors="replace").splitlines()[-lines:]
         return "\n".join(["Log: %s" % (self.dir / log), *("  " + line for line in end)])
 
-    def checkout_path(self, name):
-        return (Path(self.repo) / self.settings["checkouts"]).resolve() / ("%s-%s" % (self.id, name))
-
-    def prepare_checkout(self, name, log, retry):
-        """A new checkout at the branch tip with the project's setup done."""
-        path = self.checkout_path(name)
+    def prepare_checkout(self, purpose, log, retry):
+        """A new checkout at the branch tip with the project's setup done, for a unit or a `check`."""
+        name = "%s-%s-%s" % (self.id, purpose, secrets.token_hex(4))
+        path = Path(self.repo, self.settings["checkouts"]).resolve() / name
+        self.record({"event": "checkout_added", "checkout": str(path), "for": purpose})
         try:
             add_checkout(self.repo, path, self.tip)
             if self.settings["setup"] and not self.execute("setup", path, log, SHIP_SOURCE=self.repo)[0]:
                 raise Refused("The project's setup failed in a new checkout, which is removed again.\n" + self.tail(log), retry, BROKEN)
         except BaseException:
-            with contextlib.suppress(Refused, OSError):  # a retry removes what is left, or says why it cannot
-                discard_checkout(self.repo, path)
+            self.discard(path)
             raise
         return path
+
+    def discard(self, path):
+        try:
+            discard_checkout(self.repo, path)
+        except (Refused, OSError) as error:  # it blocks nothing, because the next attempt has its own path
+            print("The checkout %s could not be removed: %s" % (path, error), file=sys.stderr)
+
+    def discard_interrupted(self, checks):
+        """Remove what killed attempts left: of area and step checks, or of units. The caller holds the lock they ran under."""
+        given = {e["checkout"] for e in self.of("unit_opened")}
+        for e in self.of("checkout_added"):
+            if (e["for"] == "check") is checks and e["checkout"] not in given and Path(e["checkout"]).exists():
+                self.discard(e["checkout"])
 
 
 def open_runs(repo):

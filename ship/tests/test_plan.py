@@ -45,6 +45,7 @@ def test_a_circle_names_its_units():
         ("### U1. A\n**Dependencies:** U1\n", "wait for each other"),
         ("### U1. A\n### U2. B\n### U3. C\n### U4. D\n**Dependencies:** U1-U3\n", "U4 gives its dependencies as a range"),
         ("# Nothing\n", "no units"),
+        ("### U1. A\n### U2. B\n### U3. C\n**Dependencies:** U1\n**dependencies:** U2\n", "U3 gives 'Dependencies' a second time on line 5"),
         ("### U1. A\n```\n### U2. B\n", "opened on line 2 is never closed"),
     ],
 )
@@ -68,7 +69,9 @@ def test_plan_command_lists_large_units_and_refuses_disorder(project):
 
 
 def test_the_tool_stays_small(project):
-    lines = sum(len(path.read_text().splitlines()) for path in SHIP.glob("*.py"))
+    files = [p for p in SHIP.rglob("*") if p.is_file() and not {"tests", "__pycache__"} & set(p.parts) and p.suffix != ".md"]
+    assert {p.name for p in files} >= {"ship.py", "plan.py", "record.py", "checkout.py"}
+    lines = sum(len(path.read_text().splitlines()) for path in files)
     assert lines <= 2000, "%d lines. Remove something before adding more." % lines
     import ship
 

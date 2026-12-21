@@ -12,8 +12,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import plan as plans
-from checkout import BROKEN, CHECK_FAILED, REFUSED, Refused, discard_checkout, git, is_checkout, remove_checkout, top_of
-from record import Run, append, in_use, locked, open_runs, private_dir, read_settings, state_dir, write_file
+from checkout import BROKEN, CHECK_FAILED, REFUSED, Refused, git, is_checkout, remove_checkout, top_of
+from record import Run, append, command_line, in_use, locked, open_runs, private_dir, read_settings, state_dir, write_file
 
 HERE = Path(__file__).resolve()
 
@@ -28,28 +28,55 @@ def own_version():
     return folder.name if folder.parent == versions_dir().resolve() else "dev"
 
 
+def installed():
+    return sorted(tool.parent.parent.name for tool in versions_dir().glob("*/ship/ship.py"))
+
+
 def result(message, next=None, details=(), code=0, **fields):
     """What a command answers. `details` are extra lines for people; with --json the fields say the same."""
     return {"message": message, "next": next, "details": list(details), "code": code, "fields": fields}
 
 
-def choose_run(name):
-    if name:
-        return Run(name)
+def choose_run(args):
+    if args.run:
+        return Run(args.run)
     runs = open_runs(top_of(Path.cwd()))
     if not runs:
-        raise Refused("No run is open in this repository.", "ship start PLAN", BROKEN)
+        raise Refused("No run is open in this repository. Open one with `ship start` and the path of the plan.", code=BROKEN)
     if len(runs) > 1:
-        listed = "; ".join("%s (branch %s)" % (run.id, run.branch) for run in runs)
-        raise Refused(
-            "Several runs are open in this repository: %s. Name yours." % listed, "ship --run RUN status", BROKEN, runs=[r.id for r in runs]
-        )
+        commands = [run.command(*args.argv) for run in runs]
+        listed = "".join("\n  %s   (branch %s, in %s)" % (c, run.branch, run.repo) for c, run in zip(commands, runs))
+        raise Refused("Several runs are open in this repository. Use the line of yours:" + listed, code=BROKEN, commands=commands)
     return runs[0]
+
+
+def current_run(args, run=None):
+    """The run as the record has it now. A run keeps its version, so a call made with another one is handed over to that."""
+    run = Run(run.id) if run else choose_run(args)
+    if run.version != own_version() and args.function is not cmd_upgrade:
+        if run.version not in installed():
+            others = "".join("\n  " + run.command("upgrade", v) for v in installed())
+            cure = "Install it, or move the run:" + others if others else "Install it."
+            raise Refused("Run %s uses version %s, which is not installed. %s" % (run.id, run.version, cure), code=BROKEN)
+        os.execv(sys.executable, [sys.executable, str(versions_dir() / run.version / "ship/ship.py"), *sys.argv[1:]])
+    return run
+
+
+def buildable_run(args, run=None):
+    run = current_run(args, run)
+    require_open(run)
+    require_order(run.plan, run.plan_path, check_plan(run))
+    return run
+
+
+def alone(run):
+    """The run's one lock. Whatever opens units, or closes or upgrades the run, does it in here, on a new view of the run."""
+    return locked(run.dir / "run.lock", "Another command is opening a unit, closing or upgrading this run.")
 
 
 def require_open(run):
     if run.closed is not None:
-        raise Refused("Run %s is closed: %s." % (run.id, run.closed), "ship start %s" % shlex.quote(run.plan_path), BROKEN)
+        raise Refused("Run %s is closed: %s." % (run.id, run.closed), run.command("status"), BROKEN)
 
 
 def require_order(plan, path, fixed):
@@ -58,14 +85,7 @@ def require_order(plan, path, fixed):
 
 
 def check_plan(run):
-    return shlex.join(["ship", "plan", str(Path(run.repo) / run.plan_path)])
-
-
-def buildable_run(name):
-    run = choose_run(name)
-    require_open(run)
-    require_order(run.plan, run.plan_path, check_plan(run))
-    return run
+    return command_line("plan", value=str(Path(run.repo) / run.plan_path))
 
 
 # ship plan
@@ -73,32 +93,28 @@ def buildable_run(name):
 
 def cmd_plan(args):
     path = Path(args.plan)
-    again = shlex.join(["ship", "plan", args.plan])
+    again = command_line("plan", value=args.plan)
     try:
         plan = plans.parse(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError) as error:
-        raise Refused("The plan %s cannot be read: %s." % (path, error), again, BROKEN) from None
+        raise Refused("The plan %s cannot be read: %s. Give the path of a plan file." % (path, error), code=BROKEN) from None
     require_order(plan, path, again)
     units = plan.units.values()
     large = {u.id: u.size for u in units if (u.size or 0) > plans.PLANNED_LINES}
-    unsized = [u.id for u in units if u.size is None]
     no_area = [u.id for u in units if not u.area]
     details = []
     if large:
         listed = ", ".join("%s (%d)" % item for item in large.items())
         details.append("Planned above %d lines, split them if you can: %s" % (plans.PLANNED_LINES, listed))
-    if unsized:
-        details.append("Without a planned size: " + ", ".join(unsized))
     if no_area:
         details.append("Without an area, so checked only at the end of the step: " + ", ".join(no_area))
     return result(
         "%d units in %d areas can be built in order." % (len(units), len(plan.areas())),
-        shlex.join(["ship", "start", args.plan]),
+        command_line("start", value=args.plan),
         details,
         units=list(plan.units),
         areas=plan.areas(),
         over_size=large,
-        unsized=unsized,
         without_area=no_area,
     )
 
@@ -110,43 +126,39 @@ def cmd_start(args):
     repo = top_of(Path.cwd())
     plan = Path(args.plan).resolve()
     if not plan.is_relative_to(repo.resolve()):
-        raise Refused("The plan %s is not in this checkout (%s)." % (plan, repo), code=BROKEN)
-    try:
-        branch = args.branch or read_settings((repo / "ship.toml").read_text(encoding="utf-8"))["branch"]
-    except FileNotFoundError:
-        raise Refused("%s has no ship.toml. Write one (CONTRACT.md, section 2) and commit it." % repo, code=BROKEN) from None
-    tip = git(repo, "rev-parse", "--verify", "--quiet", "refs/heads/" + branch, check=False)
-    if not tip:
-        raise Refused("There is no branch %s here. Name the build branch with --branch or in ship.toml." % branch, code=BROKEN)
-    base = git(repo, "rev-parse", "--verify", "--quiet", (args.base or tip) + "^{commit}", check=False)
-    if not base or git(repo, "merge-base", "--is-ancestor", base, tip, check=False) is None:
-        raise Refused("%s is not a commit in the history of %s, so it cannot be the run's start." % (args.base, branch), code=BROKEN)
+        raise Refused("The plan %s is not in this checkout (%s). Go to the checkout it is in." % (plan, repo), code=BROKEN)
+    plan_path = plan.relative_to(repo.resolve()).as_posix()
     runs = private_dir(private_dir(state_dir()) / "runs")
     with locked(runs / "start.lock", "Another run is being started."):
+        try:
+            branch = args.branch or read_settings((repo / "ship.toml").read_text(encoding="utf-8", errors="replace"))["branch"]
+        except FileNotFoundError:
+            raise Refused("%s has no ship.toml. Write one (CONTRACT.md, section 2) and commit it." % repo, code=BROKEN) from None
+        tip = git(repo, "rev-parse", "--verify", "--quiet", "refs/heads/" + branch, check=False)
+        if not tip:
+            raise Refused("There is no branch %s here. Name the build branch with --branch or in ship.toml." % branch, code=BROKEN)
+        base = git(repo, "rev-parse", "--verify", "--quiet", (args.base or tip) + "^{commit}", check=False)
+        if not base or git(repo, "merge-base", "--is-ancestor", base, tip, check=False) is None:
+            raise Refused("%s is not in the history of %s. Give --base a commit that is." % (args.base, branch), code=BROKEN)
         for run in open_runs(repo):
             if run.branch == branch:
                 raise Refused("Run %s is already open on %s." % (run.id, branch), run.command("status"), BROKEN, run=run.id)
-        name = "%s-%s" % (re.sub(r"[^\w.-]+", "-", branch), datetime.now(timezone.utc).strftime("%Y%m%d"))
-        names = [name] + ["%s-%d" % (name, n) for n in range(2, 1000)]
-        run_id = next(n for n in names if not (runs / n).exists())
-        plan_path = plan.relative_to(repo.resolve()).as_posix()
-        event = {"event": "run_started", "version": own_version(), "repo": str(repo), "branch": branch, "base": base, "plan": plan_path}
         checked = {path: git(repo, "show", "%s:%s" % (tip, path), check=False) for path in ("ship.toml", plan_path)}
         for path, text in checked.items():
             if text is None:
                 raise Refused("%s is not committed on %s. Commit it there, then start again." % (path, branch), code=BROKEN)
         read_settings(checked["ship.toml"])
-        require_order(plans.parse(checked[plan_path]), plan_path, shlex.join(["ship", "plan", args.plan]))
+        require_order(plans.parse(checked[plan_path]), plan_path, command_line("plan", value=args.plan))
+        name = "%s-%s" % (re.sub(r"[^\w.-]+", "-", branch), datetime.now(timezone.utc).strftime("%Y%m%d"))
+        run_id = next(n for n in [name] + ["%s-%d" % (name, i) for i in range(2, 1000)] if not (runs / n).exists())
+        event = {"event": "run_started", "version": own_version(), "repo": str(repo), "branch": branch, "base": base, "plan": plan_path}
         append(private_dir(runs / run_id) / "record.jsonl", event)
     run = Run(run_id)
+    done = len(run.done.keys() & run.plan.units)
     return result(
-        "Run %s is open on %s, from %s. %d of %d units are committed." % (run.id, branch, base[:10], len(run.done), len(run.plan.units)),
+        "Run %s is open on %s, from %s. %d of %d units are committed." % (run.id, branch, base[:10], done, len(run.plan.units)),
         run.command("next"),
-        run=run.id,
-        branch=branch,
-        base=base,
-        version=run.version,
-        done=list(run.done),
+        **{"run": run.id, "branch": branch, "base": base, "version": run.version, "done": list(run.done)},
     )
 
 
@@ -154,42 +166,38 @@ def cmd_start(args):
 
 
 def cmd_next(args):
-    run = buildable_run(args.run)
-    return open_unit(run, args.unit) if args.unit else list_units(run)
+    run = buildable_run(args)
+    return open_unit(args, run) if args.unit else list_units(run)
 
 
 def list_units(run):
-    can_start, limit = run.can_start(), run.settings["open_units"]
-    started = run.open.keys() | run.set_aside.keys() | run.done.keys()
-    waiting = {u: run.why_not(u) for u in run.plan.units if u not in started and u not in can_start}
-    full = len(run.open) >= limit
-    details = ["%s  %s  [%s]" % (u, run.plan.units[u].title, run.plan.units[u].area or "no area") for u in can_start]
+    can_start, units = run.can_start(), run.plan.units
+    begun = run.open.keys() | run.set_aside.keys() | run.done.keys() | set(can_start)
+    waiting = {u: run.why_not(u) for u in units if u not in begun}
+    room = max(0, run.settings["open_units"] - len(run.open))
+    details = ["%s  %s  [%s]" % (u, units[u].title, units[u].area or "no area") for u in can_start]
     details += ["", "Open:"] + ["%s  in %s" % (u, e["checkout"]) for u, e in run.open.items()] if run.open else []
     details += ["", "Set aside:"] + ["%s  %s" % (u, e["reason"]) for u, e in run.set_aside.items()] if run.set_aside else []
     details += ["", "Not yet:"] + ["%s  %s" % item for item in waiting.items()] if waiting else []
     message = "%d units can start." % len(can_start)
-    if full:
+    if not room:
         message = "%d units are open, the most ship.toml allows. When one is finished, %d can start." % (len(run.open), len(can_start))
     return result(
         message + stale_plan(run),
-        run.command("next", can_start[0]) if can_start and not full else run.command("status"),
+        run.command("next", can_start[0]) if can_start and room else run.command("status"),
         details,
-        can_start=[] if full else can_start,
-        ready=can_start,
-        open=list(run.open),
-        set_aside=list(run.set_aside),
-        waiting=waiting,
-        done=list(run.done),
+        **{"can_start": can_start, "room": room, "open": list(run.open), "set_aside": list(run.set_aside)},
+        **{"waiting": waiting, "done": list(run.done)},
     )
 
 
-def open_unit(run, unit):
-    if unit not in run.plan.units:
-        raise Refused("%s has no unit %s on %s." % (run.plan_path, unit, run.branch), run.command("next"), BROKEN)
-    # One opening at a time, so two agents cannot pass the limit or prepare the same checkout.
-    with locked(run.dir / "open.lock", "Another unit of this run is being opened."):
-        run = Run(run.id)
-        require_open(run)
+def open_unit(args, run):
+    unit = args.unit
+    with alone(run) as lock:
+        run = buildable_run(args, run)
+        run.lock = lock
+        if unit not in run.plan.units:
+            raise Refused("%s has no unit %s on %s." % (run.plan_path, unit, run.branch), run.command("next"), BROKEN)
         if unit in run.done:
             raise Refused("%s is already committed (%s)." % (unit, run.done[unit][:10]), run.command("next"), BROKEN)
         if unit not in run.open:
@@ -224,6 +232,7 @@ def unit_brief(run, unit):
     """Everything the plan says to the unit's builder."""
     planned = run.plan.units[unit]
     lines = ["Started from commit %s." % run.open[unit]["base"][:10]]
+    lines.append("After the unit's commit this checkout is deleted, with every file that git ignores. Commit what must last.")
     if planned.design_review:
         lines.append("The plan names a design review for this unit. It comes before the build.")
     only_contract = [d for d in planned.dependencies if d not in run.done and d in run.contracts]
@@ -238,6 +247,7 @@ def unit_brief(run, unit):
 
 def remove_finished(run):
     """Remove the checkouts of units that are no longer open. Returns those kept because they hold work: {path: why}."""
+    run.discard_interrupted(checks=False)
     paths = {e["checkout"] for e in run.of("unit_opened")} - {e["checkout"] for e in run.open.values()}
     reasons = {path: remove_checkout(run.repo, path, run.branch) for path in sorted(paths)}
     return {path: why for path, why in reasons.items() if why}
@@ -245,9 +255,8 @@ def remove_finished(run):
 
 def stale_plan(run):
     """The lead edits the plan in its own checkout; until that is committed, ship does not see it."""
-    if git(run.repo, "symbolic-ref", "--short", "HEAD", check=False) != run.branch:
-        return ""
-    if git(run.repo, "diff", "--quiet", run.tip, "--", run.plan_path, check=False) is not None:
+    here = git(run.repo, "symbolic-ref", "--short", "HEAD", check=False) == run.branch
+    if not here or git(run.repo, "diff", "--quiet", run.tip, "--", run.plan_path, check=False) is not None:
         return ""
     return " The plan in %s has changes that are not committed, and ship reads only the committed plan." % run.repo
 
@@ -258,22 +267,19 @@ def stale_plan(run):
 def cmd_area(args):
     if bool(args.area) == args.step:
         raise Refused("Name one area, or give --step for the end of the step.", "ship area --help", BROKEN)
-    run = buildable_run(args.run)
-    with locked(run.dir / "check.lock", "An area or step check of this run is already running.", run.command("status")):
-        run = Run(run.id)
-        require_open(run)
+    run = buildable_run(args)
+    with locked(run.dir / "check.lock", "An area or step check of this run is already running.", run.command("status")) as lock:
+        run = buildable_run(args, run)
+        run.lock = lock
         return run_check(run, None if args.step else args.area)
 
 
 def run_check(run, area):
     """The check of one area, or of the step when area is None."""
     if area is None:
-        left = [u for u in run.plan.units if u not in run.done]
-        if left:
-            why = "The step is not finished: %s not committed. Finish them or take them out of the plan." % ", ".join(left)
-            raise Refused(why, run.command("next"), BROKEN, left=left)
-        name, setting, first = "the step", "check_step", run.base
-        event, variables, again = {"event": "step_checked"}, {}, run.command("area", "--step")
+        if run.why_no_step():
+            raise Refused("The step is not finished: %s." % run.why_no_step(), run.command("status"))
+        name, setting, first, variables, again = "the step", "check_step", run.base, {}, run.command("area", "--step")
     else:
         if area not in run.plan.areas():
             raise Refused("The plan has no area '%s'. It has: %s." % (area, ", ".join(run.plan.areas())), run.command("status"), BROKEN)
@@ -281,51 +287,49 @@ def run_check(run, area):
         first = next((c["parent"] for c in run.commits if members & {*c["units"], *c["contracts"]}), None)
         if first is None:
             raise Refused("Nothing of area %s is committed yet." % area, run.command("next"), BROKEN)
-        name, setting = "area " + area, "check_area"
-        event, variables, again = {"event": "area_checked", "area": area}, {"SHIP_AREA": area}, run.command("area", area)
+        name, setting, variables, again = "area " + area, "check_area", {"SHIP_AREA": area}, run.command("area", value=area)
     checks = run.postponed(area)
     lines = list(dict.fromkeys(line for check in checks for line in check["postponed"]))
     given = run.dir / run.new_file("postponed", name, ".txt")
     write_file(given, "".join(line + "\n" for line in lines))
     log = run.new_file("logs", name, ".log")
+    run.discard_interrupted(checks=True)
     path = run.prepare_checkout("check", log, again)
+    closed, kept = False, {}
     try:
         ok, seconds = run.execute(setting, path, log, SHIP_BASE=first, SHIP_POSTPONED_IN=given, **variables)
-        tree = git(run.repo, "rev-parse", run.tip + "^{tree}")
-        check = {"event": "check_run", "scope": "area" if area else "step", "tree": tree, "ok": ok, "seconds": seconds}
+        check = {"event": "check_run", "scope": "area" if area else "step", "area": area, "commit": run.tip}
+        check |= {"tree": git(run.repo, "rev-parse", run.tip + "^{tree}"), "ok": ok, "seconds": seconds}
         check |= {"postponed": lines, "covers": [c["seq"] for c in checks], "log": log}
-        overtaken = Run(run.id).tip != run.tip
-        closing = [{"event": "run_closed", "reason": "the step check passed"}] if ok and not area and not overtaken else []
-        run.record(check, {**event, "ok": ok, "seconds": seconds, "commit": run.tip}, *closing)
+        if area or not ok:
+            run.record(check)
+        else:
+            with alone(run):
+                now = Run(run.id)
+                closed = now.closed is None and (now.tip, now.version) == (run.tip, run.version) and not now.why_no_step()
+                now.record(check, *([{"event": "run_closed", "reason": "the step check passed"}] if closed else []))
+                kept = remove_finished(now) if closed else {}
     finally:
-        try:
-            discard_checkout(run.repo, path)
-        except (Refused, OSError) as error:
-            print("The checkout %s could not be removed: %s" % (path, error), file=sys.stderr)
+        run.discard(path)
     fields = {"area": area, "passed": ok, "seconds": seconds, "log": str(run.dir / log), "postponed": lines}
     if not ok:
-        fix = "Add a unit%s to the plan that fixes it, commit it, then check again." % (" in " + name if area else "")
+        fix = "Add a unit%s to the plan that fixes it and commit it. Then check again: %s" % (" in " + name if area else "", again)
         wait = " Units outside the area that depend on it wait." if area else ""
-        return result("The check of %s failed.%s %s" % (name, wait, fix), again, [run.tail(log)], CHECK_FAILED, **fields)
-    if closing:
-        kept = remove_finished(run)
-        return result("The check of the step passed and run %s is closed." % run.id, None, kept_lines(kept), kept=kept, **fields)
-    late = " Commits landed while it ran, so the run stays open for another step check." if area is None else ""
+        return result("The check of %s failed.%s %s" % (name, wait, fix), run.command("status"), [run.tail(log)], CHECK_FAILED, **fields)
+    if closed:
+        return result("The check of the step passed and run %s is closed." % run.id, None, ["Kept %s: %s." % item for item in kept.items()], kept=kept, **fields)
+    late = "" if area else " Something was committed or changed while it ran, so the run stays as it is."
     return result("The check of %s passed.%s" % (name, late), run.command("status"), **fields)
-
-
-def kept_lines(kept):
-    return ["Kept %s: %s." % item for item in kept.items()]
 
 
 # ship status
 
 
 def cmd_status(args):
-    run = choose_run(args.run)
+    run = current_run(args)
     if args.close is not None:
-        return close(run, args.close)
-    plan, areas = run.plan, run.plan.areas()
+        return close(args, run)
+    plan, areas = run.plan, run.areas()
     states = {area: run.area_state(area) for area in areas}
     postponed = list(dict.fromkeys(line for check in run.postponed() for line in check["postponed"]))
     steps = what_next(run, states)
@@ -343,37 +347,29 @@ def cmd_status(args):
             blocking = [f for f in findings if f["blocks"]]
             entry = {
                 "unit": unit,
-                "title": plan.units[unit].title,
+                "title": plan.units[unit].title if unit in plan.units else "(no longer in the plan)",
                 "state": "open" if event["event"] == "unit_opened" else "set aside",
                 "checkout": opened[-1]["checkout"] if opened else None,
                 "since": event["at"],
+                "reason": event.get("reason"),
                 "minutes": run.minutes(unit),
                 "blocking": blocking,
                 "other_findings": len(findings) - len(blocking),
             }
             units.append(entry)
             details.append("  %(unit)s %(title)s, %(state)s since %(since)s, %(minutes)s test minutes, in %(checkout)s" % entry)
+            details += ["    Reason: " + entry["reason"]] if entry["reason"] else []
             details += ["    %s %s (%s)" % (f["id"], f["title"], f["where"]) for f in blocking]
     details += ["", "Postponed tests, still to run:"] + ["  " + line for line in postponed] if postponed else []
-    progress = (run.id, run.branch, len(run.done), len(plan.units), len(run.open), run.minutes())
+    progress = (run.id, run.branch, len(run.done.keys() & plan.units), len(plan.units), len(run.open), run.minutes())
     message = "Run %s on %s: %d of %d units committed, %d open, %s test minutes." % progress
     return result(
         message + (" Closed: %s." % run.closed if run.closed is not None else stale_plan(run)),
         next((command for _, command in steps if command), None),
         details,
-        run=run.id,
-        plan=run.plan_path,
-        branch=run.branch,
-        version=run.version,
-        base=run.base,
-        closed=run.closed,
-        problems=plan.problems,
-        done=run.done,
-        contracts=run.contracts,
-        units=units,
-        areas=states,
-        postponed=postponed,
-        minutes=run.minutes(),
+        **{"run": run.id, "plan": run.plan_path, "branch": run.branch, "version": run.version, "base": run.base, "closed": run.closed},
+        **{"problems": plan.problems, "done": run.done, "contracts": run.contracts, "units": units, "areas": states},
+        **{"postponed": postponed, "minutes": run.minutes()},
         to_do=[{"what": text, "command": command} for text, command in steps],
     )
 
@@ -390,54 +386,57 @@ def what_next(run, states):
     steps, checking = [], in_use(run.dir / "check.lock")
     if checking:
         steps.append(("An area or step check is running. Wait for it", None))
+    gone = [u for u in run.open if u not in run.plan.units]
+    steps += [("%s is open but no longer in the plan. Put it back in the plan or set it aside" % unit, None) for unit in gone]
     for area, state in states.items():
         log = run.unrepaired(area)
-        if log:
+        if log and area not in run.plan.areas():
+            steps.append(("Area %s failed its check and is no longer in the plan. Put it back with a unit that fixes it. Log: %s" % (area, log), None))
+        elif log:
             steps.append(("Area %s failed its check. Add a unit in that area that fixes it. Log: %s" % (area, log), None))
         elif state in ("failed", "due") and not checking:
-            steps.append(("Check area %s%s" % (area, " again" if state == "failed" else ""), run.command("area", area)))
+            steps.append(("Check area %s%s" % (area, " again" if state == "failed" else ""), run.command("area", value=area)))
     room = run.settings["open_units"] - len(run.open)
     can_start = run.can_start()
     if can_start and room > 0:
         steps.append(("Start up to %d of: %s" % (room, ", ".join(can_start)), run.command("next", can_start[0])))
-    for unit in run.open:
-        steps.append(("%s is open. If its builder is gone, give a new one this text" % unit, run.command("next", unit)))
+    present = [u for u in run.open if u in run.plan.units]
+    steps += [("%s is open. If its builder is gone, give a new one this text" % u, run.command("next", u)) for u in present]
     for unit, path in {e["unit"]: e["checkout"] for e in run.of("unit_opened")}.items():
         if unit in run.done and Path(path).exists():
             steps.append(("%s is committed but its checkout still exists. Opening the next unit removes it if it holds no work: %s" % (unit, path), None))
-    if len(run.done) == len(run.plan.units) and not checking:
+    if not checking and not run.why_no_step():
         log = run.unrepaired()
-        if log:
-            steps.append(("The step check failed. Add a unit to the plan that fixes it. Log: %s" % log, None))
-        else:
-            steps.append(("Every unit is committed. Check the step", run.command("area", "--step")))
+        repair = ("The step check failed. Add a unit to the plan that fixes it. Log: %s" % log, None)
+        steps.append(repair if log else ("Every unit is committed and every area passed. Check the step", run.command("area", "--step")))
     elif not steps:
         steps.append(("Nothing can start: every unit left needs one that was set aside. Tell the owner", None))
     return steps
 
 
-def close(run, reason):
-    require_open(run)
-    if not reason.strip():
-        raise Refused("Say why the run ends.", run.command("status", "--close", "REASON"), BROKEN)
-    unfinished = list(run.open)
-    run.record({"event": "run_closed", "reason": reason})
-    kept = remove_finished(run)
+def close(args, run):
+    if not args.close.strip():
+        raise Refused("Say after --close why the run ends.", code=BROKEN)
+    with alone(run):
+        run = current_run(args, run)
+        require_open(run)
+        unfinished = list(run.open)
+        run.record({"event": "run_closed", "reason": args.close})
+        kept = remove_finished(run)
     kept |= {e["checkout"]: "%s was not finished" % unit for unit, e in run.open.items()}
-    return result("Run %s is closed." % run.id, None, kept_lines(kept), run=run.id, unfinished=unfinished, kept=kept)
+    return result("Run %s is closed." % run.id, None, ["Kept %s: %s." % item for item in kept.items()], run=run.id, unfinished=unfinished, kept=kept)
 
 
 # ship upgrade
 
 
 def cmd_upgrade(args):
-    run = choose_run(args.run)
-    require_open(run)
-    if not re.fullmatch(r"\w[\w.-]*", args.version) or not (versions_dir() / args.version / "ship/ship.py").is_file():
-        found = sorted(p.parent.parent.name for p in versions_dir().glob("*/ship/ship.py"))
-        raise Refused("Version %s is not installed. Installed: %s." % (args.version, ", ".join(found) or "none"), code=BROKEN, installed=found)
-    with locked(run.dir / "open.lock", "A unit of this run is being opened."):
-        run = Run(run.id)
+    run = current_run(args)
+    if args.version not in installed():
+        raise Refused("Version %s is not installed. Installed: %s." % (args.version, ", ".join(installed()) or "none"), code=BROKEN)
+    with alone(run):
+        run = current_run(args, run)
+        require_open(run)
         if run.open:
             why = "%s still open. The rules cannot change halfway through a unit." % ", ".join(run.open)
             raise Refused(why, run.command("status"), open=list(run.open))
@@ -445,21 +444,6 @@ def cmd_upgrade(args):
         if before != args.version:
             run.record({"event": "upgraded", "from": before, "to": args.version})
     return result("Run %s uses version %s (before: %s)." % (run.id, args.version, before), run.command("status"), run=run.id, version=args.version)
-
-
-def hand_over(args, argv):
-    """A run keeps the version it started with, whichever version was called."""
-    if args.command in ("plan", "start", "upgrade"):
-        return
-    run = choose_run(args.run)
-    if run.version == own_version():
-        return
-    tool = versions_dir() / run.version / "ship/ship.py"
-    if not tool.is_file():
-        raise Refused(
-            "Run %s uses version %s, which is not installed." % (run.id, run.version), run.command("upgrade", own_version()), BROKEN
-        )
-    os.execv(sys.executable, [sys.executable, str(tool), *argv])
 
 
 # The command line
@@ -500,7 +484,7 @@ def parser():
 def main(argv):
     try:
         args = parser().parse_args(argv)
-        hand_over(args, argv)
+        args.argv = argv
         answer = args.function(args)
     except Refused as refusal:
         answer = result(refusal.message, refusal.next, code=refusal.code, **refusal.fields)

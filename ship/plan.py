@@ -15,6 +15,7 @@ UNIT_REF = re.compile(r"\bU\d+\w*")  # S2U4 does not match: it belongs to an ear
 UNIT_RANGE = re.compile(r"\bU\d+(?:\s*(?:-|–|—|\.{2,3}|to|through)\s*U\d+|[-–—]\d+)\b")
 DEFINITION = re.compile(r"^[-*+]\s+\**([A-Z]{1,6}\d+)\b")
 CITED = re.compile(r"\b[A-Z]{1,6}\d+\b")
+READ = {"Area", "Dependencies", "Size", "Kind", "Requirements", "Design review"}
 
 
 @dataclass
@@ -73,7 +74,8 @@ def parse(text):
         if uid in units:
             problems.append("%s is planned twice. Give the one on line %d another number." % (uid, start + 1))
             continue
-        fields = _fields(prose[start + 1 : end])
+        fields, twice = _fields(prose[start + 1 : end])
+        problems += ["%s gives '%s' a second time on line %d. Join the two." % (uid, name, start + 2 + n) for name, n in twice]
         size = re.search(r"\d[\d,. ]*", fields.get("Size", ""))
         depends = fields.get("Dependencies", "")
         if UNIT_RANGE.search(depends):
@@ -115,18 +117,22 @@ def _blank_code_blocks(lines):
 
 
 def _fields(lines):
-    """`**Name:** value` lines. A value runs on until the next field, or a blank line once it has text."""
-    fields, current = {}, None
-    for line in lines:
+    """`**Name:** value` lines. A value runs on until the next field, or a blank line once it has text.
+
+    Also returns the fields ship reads that stand there again, with their line."""
+    fields, twice, current = {}, [], None
+    for number, line in enumerate(lines):
         found = FIELD.match(line)
         if found:
-            current = found.group(1)
+            current = found.group(1).capitalize()
+            if current in fields and current in READ:
+                twice.append((current, number))
             fields[current] = found.group(2).strip()
         elif current and line.strip():
             fields[current] = (fields[current] + "\n" + line.strip()).strip()
         elif current and fields[current]:
             current = None
-    return fields
+    return fields, twice
 
 
 def _order_problems(units):
