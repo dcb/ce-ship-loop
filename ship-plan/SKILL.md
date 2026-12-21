@@ -79,10 +79,19 @@ and remote-tracking refs are current before relying on the result.
 
 Apply settled corrections at the owning decisions. Preserve acceptance criteria,
 scope and traceability. Keep a mapping of old IDs to new ones in the check.
-Split each oversized unit by observable operation. Estimate production, migration
-and test lines separately, sum them in `**Size:** 900`, and exclude generated output.
-Use comparable code as evidence. Respect the reported limit (default 1,500).
-Never divide a size by the cap and assign equal estimates to pass.
+Use preflight's `tools` inventory. Inspect existing commands before budgeting new
+ones. A missing launcher is a planning input. Prefer a binding to the existing
+runner or ship-loop's shared `ship-checks` over a new dispatcher. Give genuinely
+shared setup one owner, one review and an independently tested prerequisite unit
+before its consumers. Include a failing control and a real successful run.
+
+Plan one observable operation per unit. Estimate production, migrations, tests,
+fixtures, examples and check tooling separately. Sum hand-written lines in
+`**Size:** 900`. Cite comparable code. Aim for preflight's `sizing.target_lines`
+(1,000 by default, leaving room for growth). For every `split_candidates` entry,
+split at a testable boundary or record why the operation must stay atomic in the
+plan check. The configured cap still applies. Never divide estimates mechanically.
+Preserve approved plans. Flag overruns for the next authorised amendment.
 
 Use `### U18. Title`, the next free integer. Update every reference. List each
 dependency explicitly, including other steps as `S2U4`. For parallel work put one

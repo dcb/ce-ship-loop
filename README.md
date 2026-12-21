@@ -33,8 +33,10 @@ through each detected harness. Select a single harness with `--claude`,
 | Antigravity | `~/.gemini/config/skills` or an existing global `ship-tools` plugin | `/ship-loop` |
 
 Existing skill directories are backed up in a sibling `skills.bak` directory.
-Pinned quality tools go in a sibling `skills.ship-loop-tools` directory and need
-Python 3.11+. Start a new session before invoking the updated skills.
+Pinned quality tools need Python 3.11+. The runner honours `--tools-dir` and
+`QUALITY_TOOLS_DIR`, then looks beside the skills in `skills.wonderful-ce-tools`.
+When that directory is absent it can reuse an existing `skills.ship-loop-tools`
+installation with matching pins. Start a new session before invoking updated skills.
 
 The three harnesses use the same ship skill source and controller. Each has
 its own installation and uses the tool instructions for its harness. The
@@ -198,6 +200,24 @@ test settings. The command appends the measured seconds for each hit to
 `SHIP_BASELINE_CREDIT` for timeout calibration. If that path is absent, run
 the tests. Mutants always execute tests. Coverage runs cannot certify an
 uninstrumented baseline. Use `--no-cache` to force fresh measurements.
+
+### Keeping a unit small
+
+Plan preflight reports configured tools and suggests splits above 1,000 written
+lines at the default limit. The target reserves room for the review growth factor.
+Count fixtures, examples and new test helpers. During a run use
+`plan-guard.py status --run-id R --workload` to see the estimate and current changes
+without calling any project test command. The estimate is advisory. Existing lock
+and review limits still apply. One orchestrator carries each unit through the gates
+with separate builders and independent reviewers.
+
+Use the existing project commands first. For a small set of checks lacking a runner,
+`ship-loop/tools/bin/ship-checks --help` shows how to map each trusted argument list
+to its units, input patterns and exact success line. Run from the project root.
+`ship-checks checks.json related src/a.ts` runs each matching row once. A changed map
+or unmapped file runs all mapped rows. Include shared dependencies on every affected
+row. `--explain` only previews selection and must never serve as a check.
+Keep the map and its commands under review like any other executable project code.
 
 Plan preflight reports historical high-reach lines and missing Go maps under
 `mutation_reach` when `MUTATION_PERTEST_MAP` is configured.

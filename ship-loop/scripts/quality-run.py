@@ -237,7 +237,27 @@ def tools_dir(explicit) -> Path:
         raise Stop("ERROR", "SKILL_ROOT is set but empty; refusing to guess the tools location")
     root = os.path.realpath(root) if os.path.isdir(root) else os.path.normpath(root)
     root = root.rstrip("/") or "/"
-    return Path(root + TOOLS_SUFFIX)
+    preferred = Path(root + TOOLS_SUFFIX)
+    existing = Path(root + ".ship-loop-tools")
+    if not preferred.exists() and installed_tools_match(existing):
+        return existing
+    return preferred
+
+
+def installed_tools_match(directory: Path) -> bool:
+    """Re-use an existing sibling installation only for the bundled pins."""
+    assets = HERE.parent / "tools"
+    try:
+        pins = dict(line.split("=", 1) for line in (assets / "tools.pin").read_text().splitlines()
+                    if line and not line.startswith("#"))
+        installed = dict(line.split("=", 1) for line in (directory / "installed.pins").read_text().splitlines())
+        requirements = hashlib.sha256((assets / "tools.requirements.txt").read_bytes()).hexdigest()
+        return (installed["requirements"] == requirements
+                and os.access(directory / "venv/bin/python", os.X_OK)
+                and all(installed[name.lower()] == pins[name + "_REF"] + ":" + pins[name + "_SHA256"]
+                        for name in ("DRYER", "CRAPPER", "MUTATOR")))
+    except (OSError, KeyError, ValueError):
+        return False
 
 
 def run_git(repo: Path, *args: str) -> str:
@@ -402,7 +422,22 @@ def _check(command: list, cwd: str, env: dict) -> bool:
         return False
 
 
-def coverage_problems(repo: Path, packages: list, env: dict) -> list:
+def project_coverage(repo: Path, command) -> bool:
+    """Only a direct, executable project launcher replaces inferred JS providers.
+
+    Shell expressions and package runners can invoke the default or fetch dependencies.
+    Keep the usual prerequisite checks for those, including explicit npx commands.
+    """
+    match = re.fullmatch(r"([\w./+-]+/[\w.+-]+)(?: +[\w./{}+-]+)*", command or "")
+    if not match:
+        return False
+    launcher = (repo / match[1]).resolve()
+    return (launcher.is_relative_to(repo.resolve()) and launcher.is_file()
+            and launcher.name not in {"npx", "npm", "bunx", "pnpm", "yarn"}
+            and os.access(launcher, os.X_OK))
+
+
+def coverage_problems(repo: Path, packages: list, env: dict, command=None) -> list:
     """KTD5: for every package the pinned tool would cover, name the tooling it
     would otherwise install or fetch. Installs nothing."""
     problems, path = [], env["PATH"]
@@ -420,6 +455,8 @@ def coverage_problems(repo: Path, packages: list, env: dict) -> list:
                 if not _check([py, "-c", "import " + module], entry["dir"], env):
                     problems.append("%s: %s is not importable by %s" % (label, module, py))
         elif language == "typescript":
+            if project_coverage(repo, command):
+                continue
             modules = Path(entry["dir"]) / "node_modules"
             if entry.get("vitest") and not (modules / "@vitest" / "coverage-v8").is_dir():
                 problems.append("%s: @vitest/coverage-v8 is not in node_modules" % label)
@@ -1860,7 +1897,8 @@ def measured_mutation(args) -> int:
     batch_lines = conf.get("MUTATION_BATCH_LINES") == "on"
     if args.run_id and not args.no_cache:
         env["SHIP_MUTATION_RUN"] = args.run_id
-    problems = coverage_problems(repo, registry["packages"], env) if source else []
+    problems = coverage_problems(repo, registry["packages"], env,
+                                 args.coverage_command or conf.get("COVERAGE_COMMAND")) if source else []
     if problems:
         return finish("skipped", "coverage tooling missing (the runner installs nothing): " + "; ".join(problems), files=source)
 
@@ -2996,7 +3034,8 @@ def crap(args) -> int:
     env = dict(os.environ, PATH=tool_path(repo))
     if args.run_id and not args.no_cache:
         env["SHIP_MUTATION_RUN"] = args.run_id
-    problems = coverage_problems(repo, registry["packages"], env)
+    problems = coverage_problems(repo, registry["packages"], env,
+                                 args.coverage_command or conf.get("COVERAGE_COMMAND"))
     cover_plan = leg_plan(repo, conf, "coverage", args.coverage_command, source)
     # crapper takes one coverage command for all its files: the one every file shares, else its own per-language steps
     cover_group = cover_plan["groups"][0] if len(cover_plan["groups"]) == 1 else None

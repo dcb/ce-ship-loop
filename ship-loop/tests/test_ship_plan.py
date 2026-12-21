@@ -44,6 +44,36 @@ class Planning(GatesHarness):
         for expected in ("R3 has no unit", "undeclared R7", "leading contract"):
             self.assertIn(expected, str(errors))
 
+    def test_preflight_separates_advice_from_limits_and_does_not_run_tools(self):
+        self.write(".plan-guard.conf", "UNIT_MAX_LINES=1200\nACCEPTANCE_COMMAND=tools/absent {unit}\n"
+                   "CANDIDATE_CHECK_COMMAND=touch unexpected\nREACCEPT_LIST_COMMAND=tools/installed\n")
+        self.write("tools/installed", "#!/bin/sh\ntouch unexpected\n")
+        (self.repo / "tools/installed").chmod(0o755)
+        word, report, _, err = self.preflight(PLAN)
+        self.assertEqual(word, "READY", err)
+        self.assertEqual(report["sizing"], {"target_lines": 800, "review_limit": 1800,
+                                            "split_candidates": {"U2": 950}})
+        self.assertEqual(report["tools"]["ACCEPTANCE_COMMAND"], "check_launcher")
+        self.assertEqual(report["tools"]["REACCEPT_LIST_COMMAND"], "present")
+        self.assertEqual(report["tools"]["CANDIDATE_CHECK_COMMAND"], "configured")
+        self.assertNotIn("unexpected", str(report["tools"]))
+        self.assertFalse((self.repo / "unexpected").exists())
+
+    def test_workload_before_equipment_counts_claims_without_changing_the_lock(self):
+        self.write(".plan-guard.conf", "REACCEPT_BUDGET_COMMAND=tools/missing budget\n")
+        self.write("pkg/foo.go", "package pkg\n" + "// change\n" * 290)
+        self.guard("claim", "--run-id", "r1", "--unit", "U1", "--file", "pkg/fixture.go")
+        self.write("pkg/fixture.go", "// fixture\n" * 20)
+        before = self.manifest()
+        word, report, _, err = self.guard("status", "--run-id", "r1", "--workload")
+        self.assertEqual(word, "WORKLOAD", err)
+        self.assertEqual(before, self.manifest())
+        active = report["active"]["U1"]
+        self.assertEqual((active["written_lines"], active["planned_lines"]), (310, 300))
+        self.assertTrue(active["over_estimate"])
+        self.assertFalse(active["over_review_limit"])
+        self.assertEqual(report["tools"]["REACCEPT_BUDGET_COMMAND"], "check_launcher")
+
     def test_links_and_cross_branch_reservation(self):
         self.git("checkout", "-qb", "parallel")
         self.write("docs/decisions/0073-another.md", "# Decision")

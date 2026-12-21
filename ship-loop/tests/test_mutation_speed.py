@@ -66,6 +66,52 @@ def pertest_map(add_src="a1", sub_src="b1", add_tests=1):
     return {"file": "pkg/f.go", "key": "k", "tests": tests}
 
 
+class CoverageSelection(unittest.TestCase):
+    def test_existing_sibling_needs_matching_pins_and_explicit_paths_win(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, QUALITY_TOOLS_DIR=""):
+            os.environ["SKILL_ROOT"] = tmp + "/skills"
+            primary = Path(tmp + "/skills" + qr.TOOLS_SUFFIX)
+            sibling = Path(tmp + "/skills.ship-loop-tools")
+            self.assertEqual(qr.tools_dir(None), primary)
+            (sibling / "venv/bin").mkdir(parents=True)
+            (sibling / "venv/bin/python").symlink_to(sys.executable)
+            assets = qr.HERE.parent / "tools"
+            pins = dict(x.split("=") for x in (assets / "tools.pin").read_text().splitlines()
+                        if x and not x.startswith("#"))
+            state = "".join(f"{n.lower()}={pins[n+'_REF']}:{pins[n+'_SHA256']}\n"
+                            for n in ("DRYER", "CRAPPER", "MUTATOR"))
+            state += "requirements=" + qr.hashlib.sha256((assets / "tools.requirements.txt").read_bytes()).hexdigest()
+            record = sibling / "installed.pins"
+            record.write_text(state + "mismatch")
+            self.assertEqual(qr.tools_dir(None), primary)
+            record.write_text(state)
+            self.assertEqual(qr.tools_dir(None), sibling)
+            primary.mkdir()
+            self.assertEqual(qr.tools_dir(None), primary)
+            os.environ["QUALITY_TOOLS_DIR"] = tmp
+            self.assertEqual(qr.tools_dir(None), Path(tmp))
+            self.assertEqual(qr.tools_dir(str(sibling)), sibling)
+
+    def test_only_direct_project_launcher_replaces_inferred_providers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            launcher = root / "checks" / "ship"
+            launcher.parent.mkdir()
+            packages = [dict(language="typescript", dir=str(root), c8=True)]
+            cmd = "checks/ship kit coverage {files}"
+            def problems(command):
+                return qr.coverage_problems(root, packages, os.environ, command)
+            self.assertTrue(problems(cmd))
+            launcher.write_text("#!/bin/sh\nexit 1\n")
+            self.assertTrue(problems(cmd))
+            launcher.chmod(0o755)
+            self.assertEqual(problems(cmd), [])
+            for other in (None, "npx --yes c8 test", cmd + " || npx c8", "/bin/true"):
+                self.assertIn("c8", problems(other)[0])
+            packages[0]["problem"] = "broken package"
+            self.assertIn("broken package", problems(cmd)[0])
+
+
 class Repo(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -126,6 +172,16 @@ class Repo(unittest.TestCase):
 
 
 class Performance(Repo):
+    def test_failed_custom_coverage_stops_before_mutation(self):
+        script = self.repo / "pkg" / "cover"
+        script.write_text("#!/bin/sh\nexit 7\n")
+        script.chmod(0o755)
+        self.conf(COVERAGE_COMMAND="pkg/cover {files}")
+        word, leg = self.run_leg()
+        self.assertIn("coverage command exited 7", str(leg))
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(qr.coverage_problems.call_args.args[-1], "pkg/cover {files}")
+
     def test_pilot_uses_fresh_counts_across_files_and_preserves_every_site(self):
         items = [dict(path="a", lines=[1, 2, 3]), dict(path="b", lines=[4])]
         reach = {("a", 1): 625, ("a", 2): 10, ("b", 4): 2}

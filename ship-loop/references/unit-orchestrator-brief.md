@@ -1,12 +1,8 @@
 # Unit orchestrator brief template (read by `tools/bin/brief-fill`)
 
-The top-level driver starts one unit orchestrator per phase of a unit (`--flag design`,
-`--flag build` or `--flag finish`; no flag: the whole unit), each in a fresh context (T3: a
-delegate on the `orchestrator` role; Claude Code: an `Agent`, never `fork`; register it first
-with `plan-guard.py log --kind note --unit <U> --text "unit orchestrator started"`). Fill with
-`brief-fill unit-orchestrator-brief --out <run dir>/briefs/<UNIT>-orchestrator.md --set RUN_ID=... --set UNIT=... --set SHIP_UNIT=<path to ship-unit/SKILL.md> --set SHIP_LOOP=<path to ship-loop dir> --set REPO=... --set RUN_DIR=...`
-and spawn the agent with one line naming that file. The brief is the run id, the unit and the
-path of ship-unit; everything else is on disk.
+Log one fresh orchestrator per unit. Omit phase flags for Steps 3–9. Use
+`--flag design`, `--flag build` or `--flag finish` for a bounded handoff.
+`brief-fill unit-orchestrator-brief --out <file> --set RUN_ID=... --set UNIT=... --set SHIP_UNIT=<ship-unit/SKILL.md> --set SHIP_LOOP=<ship-loop directory> --set REPO=... --set RUN_DIR=...`
 
 === BRIEF ===
 # {{UNIT}} unit orchestrator, run {{RUN_ID}}
@@ -28,7 +24,8 @@ driver's. Repo {{REPO}}, run dir {{RUN_DIR}}, skills {{SHIP_LOOP}}.
    watch it being written.
 @@end
 @@if !design,!build,!finish
-   Run its Steps 3 to 9.
+   Run Steps 3 to 9. Delegate required workers and independent reviews.
+   Resume at the first outstanding step. Preserve accepted evidence and live assignments.
 @@end
 2. `python3 {{SHIP_LOOP}}/scripts/plan-guard.py status --run-id {{RUN_ID}} --order` and
    `... log --run-id {{RUN_ID}} --render | grep -B1 -A3 {{UNIT}}`: where the unit is now (a

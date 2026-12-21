@@ -183,10 +183,9 @@ mapping, do not set `SHIP_MODELS_PATH`. A resolve refusal is fail-closed.
 
 **Driven**: `/ship-loop` started you as the unit's orchestrator with a `--run-id` and the
 unit (`ship-loop/references/unit-orchestrator-brief.md`). Inherit the run id. Do not `lock`,
-`install-hook` or `release`; the top-level driver owns the run. Your brief names your phase:
-`design` is Step 3, `build` is Steps 4 to 6, `finish` is Steps 7 to 9; with none named, run
-Steps 3 to 9. Start from `status` and the log, not from memory, and return when the phase
-ends. In the steps below read "the driver" as you. Your return is at most 15 lines (Step 9).
+`install-hook` or `release`. Own Steps 3–9 in one context. On handoff check `status` and
+the log. Resume outstanding work only. Respect bounded briefs (`design` Step 3, `build`
+Steps 4–6, `finish` Steps 7–9). Report in at most 15 lines.
 
 **Standalone**: a person invoked you on one feature.
 
@@ -279,6 +278,9 @@ final check. Report DESIGN_STOPPED to the owner. Never waive a code review.
 
 - the packet path and its contents, verbatim; the design note path; never the spec in
   your own words;
+- the planned line count. After the first tested operation check
+  `status --run-id R --workload`. Explain overruns before expanding scope. Reuse
+  existing setup. Keep shared tool changes visible to review;
 - the Scope and Test discipline sections above, verbatim;
 - the project checklist path and matching rows as requirements. Carry the open-items list
   from brief to brief and in each result until closed. For every held patch, missing route,

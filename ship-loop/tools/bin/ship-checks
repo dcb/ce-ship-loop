@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+"""Dispatch trusted project checks from the repository root without a custom runner.
+
+Example checks.json (one or more rows):
+[{"units":["U1"], "inputs":["src/books/*","tests/books/*"],
+  "argv":["make","test-books"], "expect":"books tests passed"}]
+
+Run ship-checks checks.json unit U1, related FILE..., or all.
+Paths use fnmatch from the root, * includes slashes. Declare shared inputs
+on every affected row. An unmapped file or a change to the map runs all rows.
+Supply --explain to inspect selection without running any tests.
+"""
+import argparse
+import fnmatch
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+
+def validate(rows):
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("expected a nonempty array of checks")
+    for i, row in enumerate(rows, 1):
+        if not isinstance(row, dict) or set(row) != {"units", "inputs", "argv", "expect"}:
+            raise ValueError(f"check {i} needs units, inputs, argv, expect")
+        for key in ("units", "inputs", "argv"):
+            items = row[key]
+            if not isinstance(items, list) or not items or not all(isinstance(s, str) and s.strip() for s in items):
+                raise ValueError(f"check {i} requires nonempty {key}")
+        if not all(re.fullmatch(r"U[0-9]+", u) for u in row["units"]):
+            raise ValueError(f"check {i} has an invalid unit")
+        if any(s.startswith(("/", "./")) or ".." in s.split("/") for s in row["inputs"]):
+            raise ValueError(f"check {i} needs root-relative inputs")
+        if not isinstance(row["expect"], str) or not row["expect"].strip():
+            raise ValueError(f"check {i} needs an exact success line")
+
+
+def select(rows, args):
+    if args.mode == "all" and not args.keys:
+        return rows
+    if args.mode == "unit" and len(args.keys) == 1:
+        matches = [row for row in rows if args.keys[0] in row["units"]]
+        if matches:
+            return matches
+        raise ValueError("unknown unit")
+    if args.mode != "related" or not args.keys:
+        raise ValueError("use all, unit U<number>, or related FILE...")
+    selected = set()
+    for path in args.keys:
+        if not path or path.startswith(("/", "./")) or ".." in path.split("/"):
+            raise ValueError("expected root-relative file paths")
+        hits = {i for i, row in enumerate(rows)
+                if any(fnmatch.fnmatchcase(path, glob) for glob in row["inputs"])}
+        if not hits or Path(path).resolve() == args.map.resolve():
+            print("ship-checks: full selection for changed map or unknown input", file=sys.stderr)
+            return rows
+        selected.update(hits)
+    return [row for i, row in enumerate(rows) if i in selected]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("map", type=Path)
+    parser.add_argument("mode", choices=["all", "unit", "related"])
+    parser.add_argument("keys", nargs="*")
+    parser.add_argument("--explain", action="store_true")
+    args = parser.parse_args()
+    try:
+        rows = json.loads(args.map.read_text(encoding="utf-8"))
+        validate(rows)
+        for row in select(rows, args):
+            if args.explain:
+                print(json.dumps({"units": row["units"], "expect": row["expect"]}))
+                continue
+            seen = False
+            with subprocess.Popen(row["argv"], stdout=subprocess.PIPE) as proc:
+                for line in proc.stdout:
+                    sys.stdout.buffer.write(line)
+                    sys.stdout.buffer.flush()
+                    seen |= line.rstrip(b"\r\n") == row["expect"].encode("utf-8")
+            if proc.returncode:
+                return proc.returncode if proc.returncode > 0 else 1
+            if not seen:
+                raise ValueError("missing success line for " + ", ".join(row["units"]))
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

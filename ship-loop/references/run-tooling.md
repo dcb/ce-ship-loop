@@ -1,6 +1,7 @@
-# Run tooling: measure the run, and build the project's own tools
+# Reuse project tools and measure the run
 
-`ship-loop` Step 2 and the between-rounds step read this file. It applies to every project, in any language. The skill ships only the generic helpers in `ship-loop/tools/bin/`: `cpu`, `waitfor`, `show`, `replace`, `mine` and `breakred`, and the driver's tools: `ship-commit`, `reaccept`, `standalone-check`, `review-round`, `quality-legs`, `brief-fill` and `ci-status` (section 9). Everything project-specific in this file is something **you build for the project you are in**, in its own tools folder, in its own languages and conventions. The project's rules (languages allowed, host limits, what may be installed) bind these tools like any other code. A new technology that the project's rules say needs the user's yes still needs it.
+Inspect existing project commands and installed helpers before adding any code. Respect
+the project's language, installation and host constraints.
 
 **Why this file exists.** In a measured run of 785 agents over 19 hours:
 - every tool call re-read about 75 k tokens of context;
@@ -28,9 +29,19 @@ A **round** is a batch of agent reports you have integrated: a wave of builders,
 
 Watch throughput, not only failures. A tool call that is slow, a test that runs for minutes, or an agent idle for half an hour is a defect even when it ends green.
 
-## 2. The project tools to build early
+## 2. Reuse before building
 
-Build these before the first wave of builders, or as soon as the first round shows the need. They are named here by their job. Give them the project's own names, and write them in the project's languages.
+Read `status --workload` even when setup is incomplete. Check missing launchers against
+the checkout before writing one. Run the real command. A configured path alone proves
+nothing. Reuse verified adapters when inputs, isolation and interfaces agree. Keep
+separate fixtures and evidence.
+
+For small static suites lacking a dispatcher, `tools/bin/ship-checks --help` shows
+the map format. Bind `unit {unit}` to acceptance and `related {file}` to focused tests
+where suitable. Declare shared inputs and test each selection with `--explain`.
+Each command must emit its exact success line after assertions and exit zero. Prove a
+fault fails. Unknown inputs run every mapped check, so keep maps bounded. Prefer native
+dependency tracking for dynamic imports. Preserve coverage, candidate and replay gates.
 
 | Tool | What it does | Why |
 |---|---|---|
@@ -146,7 +157,9 @@ The same table and rules go into review and repair briefs. A reviewer that has a
 
 ## 8. The acceptance command: the unit works on realistic data
 
-Tests prove behaviour on the data they set up, which is small. A defect of data access (a query per item in a loop, a function run once per row, a work list that reads all of history, whole records read for one field) costs nothing on small data and everything on real data. In a measured run, every such defect passed review, mutation and complexity gates for days and was found by the user. The acceptance command is the gate that sees them. You build it for the project at `ship-loop` Step 2, in the project's languages, and set it in `.plan-guard.conf`:
+Exercise real entry points on realistic data. Include query counts, work per row,
+response size and the project's budgets. Reuse the project's acceptance command or
+bind the smallest missing check in `.plan-guard.conf`.
 
 ```
 ACCEPTANCE_COMMAND=<project tool> {unit}

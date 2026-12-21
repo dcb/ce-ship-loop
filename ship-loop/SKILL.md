@@ -133,15 +133,10 @@ whether), permission to commit (invoking the loop gives it), no git remote (comm
 locally, never push), ordinary technical ambiguity (decide as a careful colleague would
 and log it).
 
-**Waiting.** In Claude Code, background `Agent` calls report through completion
-notifications. Do not poll and do not use `TaskOutput`. Until every running agent has
-reported, end each message with one line saying what is running. Log each wait:
-`plan-guard.py log --run-id <id> --kind note --unit <U> --text "waited 4m on the U3 builder" --because "completion notification"`.
-If waits reach 15% of the run's wall clock, the run is polling: fix the wait.
-The same holds inside every agent: a test run, a build or a CI wait of more than a minute is
-started as a background command (Claude Code: `run_in_background`) and the message ends; the
-harness calls the agent again when the command exits. `waitfor` is for a harness without
-that notification: one call per job, never a loop of them.
+**Waiting.** Follow the harness's completion notifications. Under T3 obey the returned
+`next`, including ending the turn for an automatic wake. Never poll a delegate. Without
+notifications use `waitfor` once per job. Log delays when a dependency holds up a unit.
+Time spent waiting for a working builder is already counted in elapsed time.
 
 ## Inputs
 
@@ -241,12 +236,12 @@ wrote themselves or a one-unit change; it is logged and shown in the audit.
 5. **Equip** (`references/run-tooling.md` owns the details):
    - the CPU budget (`tools/bin/cpu cores`; `CPU_BUDGET`, `CPU_AFFINITY`, and
      `HOST_HEALTH_CMD` when production shares the host);
-   - **the acceptance command** (`ACCEPTANCE_COMMAND`, `run-tooling.md` section 8): it
-     runs a unit's real entry points on realistic data and checks the project's budgets.
-     Build it now, for this project, and prove it both ways (it fails on a planted fault
-     and passes on correct code) before any unit relies on it;
-   - the project tools of section 2 (lookup, impact-aware test runner, finish, throwaway
-     databases), built by a `builder` and reviewed by you;
+   - run `plan-guard.py status --run-id R --workload` before project commands. Inspect
+     configured launchers, existing tests and section 2 of `run-tooling.md`. Reuse the
+     existing checks. Prove acceptance on realistic data, including a planted fault.
+     For missing coverage add the smallest adapter. Independently review and commit
+     shared tooling separately under its approved unit or authorised driver fix. Include
+     any inseparable tooling in the consumer's size, tests and review; never exclude it;
    - **the commit check** (`CANDIDATE_CHECK_COMMAND`): the command CI runs for a push
      (lint, build, the fast tests; under ten minutes). `ship-commit` runs it on a clean
      checkout of the exact tree before every commit. Without it no unit starts
@@ -311,27 +306,22 @@ corrections and regressions. Remaining blockers stop the unit.
 
 ## Step 4: ship each unit through `ship-unit`
 
-Start a fresh **unit orchestrator** for each phase of a unit: a new context (T3: a delegate
-on the `orchestrator` role; Claude Code: an `Agent`, never `fork`), whose brief is
-[`references/unit-orchestrator-brief.md`](references/unit-orchestrator-brief.md) filled by
-`brief-fill` with the run id, the unit, `ship-unit`'s path and one phase flag:
-`--flag design` (Step 3, return the routing or review outcome), `--flag build` (Steps 4 to 6, until a clean
-review round or a stopped loop), `--flag finish` (Steps 7 to 9). A coordinator costs its
-context times its turns, so none lives longer than a phase; the next one starts from
-`status` and the log, which hold everything the last one knew. Each returns at most 15 lines:
-where the unit stands, the commit sha and verdict when there is one, the decisions logged
-and anything for the user. State lives in the run dir and the log, never
-in your context: after each report read that summary and `status --order`, not the unit's files.
-What stays yours:
+Start **one fresh unit orchestrator per unit** through
+[`brief-fill unit-orchestrator-brief`](references/unit-orchestrator-brief.md) without
+phase flags. It handles ship-unit Steps 3–9 in one context. Give it explicit authority
+for required workers. Keep builders and independent reviewers separate. Resume after
+a handoff from the guard's current step. Reserve phase flags for recovery, explicit
+separation or a context limit. Never restart a completed phase. Read the short report
+and `status --order` at handoff. The driver owns the following decisions.
 
 - **Units in flight are limited by `MAX_PARALLEL_UNITS`** (default 2), one orchestrator each.
   Raise it only with a logged reason. Parallel builders each get their own worktree
   (`run-tooling.md` section 6); files are claimed per unit. A unit starts beside another
   one only once its area's contract unit is committed (`CONTRACT_FIRST`).
-- **A unit that outgrew its plan is split, not reviewed whole.** The first code review is
-  refused above one and a half times `UNIT_MAX_LINES` (`UNIT_TOO_LARGE`): keep the part that
-  stands alone, move the rest to a new unit and `relock`. `size-accept --reason` is for a
-  unit that truly cannot be split, and the reason is on the record.
+- **Size.** Compare `status --workload` with the packet after the first tested operation.
+  If over estimate, log why and separate unrelated work before it grows. The first
+  review refuses more than 1.5 times `UNIT_MAX_LINES`. Plan changes need approval and
+  relock. Use `size-accept --reason` only for an indivisible operation.
 - **Every agent is recorded** with `plan-guard.py spawn` before it starts (the unit
   orchestrator does this for its unit's agents). Review and verify spawns return a key: it goes
   in that reviewer's brief and nowhere else.

@@ -2640,6 +2640,57 @@ def unit_max_lines(repo: Path) -> int:
     return positive_int_conf(repo, UNIT_MAX_KEY, DEFAULT_UNIT_MAX_LINES)[0]
 
 
+def sizing(repo, units):
+    """Reserve room for the same growth factor used at review. Never change a lock."""
+    limit = unit_max_lines(repo)
+    target = max(1, int(limit / UNIT_GROWTH))
+    return {"target_lines": target, "review_limit": int(limit * UNIT_GROWTH),
+            "split_candidates": {u: info["size"] for u, info in units.items()
+                                 if (info.get("size") or 0) > target}}
+
+
+def tooling_inventory(repo):
+    """Report configured entry points without running commands or revealing their arguments."""
+    config = read_repo_config(repo)
+    hooks = {}
+    for key in ("ACCEPTANCE_COMMAND", "CANDIDATE_CHECK_COMMAND", "MUTATION_TEST_COMMAND",
+                "RELATED_TESTS_COMMAND", "COVERAGE_COMMAND", "REACCEPT_COMMAND",
+                "REACCEPT_LIST_COMMAND", "REACCEPT_BUDGET_COMMAND"):
+        value = config.get(key, "").strip()
+        if not value:
+            hooks[key] = "unset"
+            continue
+        # A shell expression may resolve a tool at runtime. Never infer a pass from existence.
+        hooks[key] = "configured"
+        head = value.split()[0]
+        if re.fullmatch(r"[a-zA-Z0-9_./+-]+", head) and "/" in head:
+            path = repo / head
+            hooks[key] = "present" if path.is_file() and os.access(path, os.X_OK) else "check_launcher"
+    return hooks
+
+
+def workload(man):
+    """A read-only progress report, usable even before project tooling exists."""
+    repo = Path(man["repo"])
+    sizes = sizing(repo, man["units"])
+    active = {}
+    for uid, state in man.get("unit_state", {}).items():
+        if not is_in_flight(state):
+            continue
+        planned = man["units"][uid].get("size")
+        written = unit_written_lines(man, uid)
+        checks = state.get("design_checks") or []
+        active[uid] = {
+            "stage": unit_stage(state), "planned_lines": planned, "written_lines": written,
+            "over_estimate": bool(planned and written > planned),
+            "over_review_limit": written > sizes["review_limit"],
+            "design_checks": len(checks), "design_blocking": len(checks[-1]["blocking"]) if checks else None,
+            "code_rounds": counted_rounds(state),
+        }
+    return {"run_id": man["run_id"], "tools": tooling_inventory(repo),
+            "sizing": sizes, "active": active}
+
+
 def assert_units_small(parsed, repo: Path) -> None:
     """Refuse a unit the plan does not size, or sizes beyond what one review can hold."""
     limit = unit_max_lines(repo)
@@ -3033,6 +3084,8 @@ def cmd_preflight(args):
     limit = unit_max_lines(repo)
     report["plan_digest"] = sha256_bytes(data)
     report["limit"] = limit
+    report["sizing"] = sizing(repo, parsed["units"])
+    report["tools"] = tooling_inventory(repo)
     report["slices"] = {
         u: {"estimate": i["size"], "minimum_parts": math.ceil(i["size"] / limit) if i["size"] else None}
         for u, i in parsed["units"].items() if not i["size"] or i["size"] > limit
@@ -3915,6 +3968,8 @@ def cmd_packet(args):
     body = {
         "unit": args.unit,
         "metrics": recorded,
+        "planned_lines": unit.get("size"),
+        "target_lines": sizing(Path(man["repo"]), {})["target_lines"],
         "attempt": attempt,
         "packet_path": str(packet_file),
         "packet_digest": packet_digest,
@@ -8149,6 +8204,8 @@ def cmd_trial(args):
 
 
 def cmd_status(args):
+    if args.workload:
+        return "WORKLOAD", workload(load_manifest(args.run_id, touch=False))
     man = load_manifest(args.run_id)
     repo = Path(man.get("head_worktree") or man["repo"])
     summary = test_budget(repo, "summary")
@@ -10499,6 +10556,8 @@ def build_parser():
     p = sub.add_parser("status", help="dump run state")
     p.add_argument("--run-id", required=True)
     p.add_argument("--unit")
+    p.add_argument("--workload", action="store_true",
+                   help="show tooling and in-flight size against estimates without invoking project checks")
     p.add_argument(
         "--order",
         action="store_true",
