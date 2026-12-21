@@ -55,7 +55,8 @@ def made(tmp_path):
 
 
 def result(failure=SAME, title="Clock check inverted", where="app.py:2", blocks="security"):
-    return {"read": [], "findings": [{"title": title, "where": where, "failure": failure, "blocks": blocks}]}
+    return {"read": [], "findings": [{"title": title, "where": where, "failure": failure, "blocks": blocks,
+                                      "fix": "turn it round", "from_fix": False}]}
 
 
 def scored(tmp, cases, new, match, final=False):
@@ -90,11 +91,19 @@ def test_the_same_defect_in_other_words_counts(made):
     assert report["critical"] == [1, 1] and report["extra_blocking"] == [] and report["not_blocking"] == []
 
 
-@pytest.mark.parametrize("failure", ["", "app.py", "There is a bug in app.py", "app.py:2 server/auth/app.py"])
+def test_a_short_sentence_that_states_the_failure_counts(made):
+    tmp, cases, make = made
+    make()
+    questions, report = scored(tmp, cases, result("Expired tokens are still accepted."), 0)
+    assert report["critical"] == [1, 1] and report["ignored"] == []
+    assert "only says something is wrong" in (questions / "F1.md").read_text()
+
+
+@pytest.mark.parametrize("failure", ["", "app.py", "app.py:2 server/auth/app.py", "app.py, other.py and Makefile."])
 def test_naming_the_file_is_not_finding_the_defect(made, failure):
     tmp, cases, make = made
     make()
-    new = result(failure, title="app.py")
+    new = result(failure, title="app.py", where="Makefile:2" if "Makefile" in failure else "app.py:2")
     with pytest.raises(review.Refused, match="not a new finding that states a failure"):
         scored(tmp, cases, new, 0)
     assert "(none)" in (tmp / "questions/F1.md").read_text()
@@ -120,11 +129,35 @@ def test_a_malformed_or_stale_answer_is_refused(made, change):
         review.count(case, result(), {})
 
 
-@pytest.mark.parametrize("change", [{"where": "app.py"}, {"blocks": "style"}, {"failure": None}])
+@pytest.mark.parametrize("change", [
+    {"where": "app.py"}, {"where": "app.py:0"}, {"title": " "}, {"blocks": "style"}, {"failure": None},
+    {"from_fix": "no"}])
 def test_a_result_out_of_format_is_refused(change):
-    finding = {**result()["findings"][0], **change}
     with pytest.raises(review.Refused):
-        review.check_result({"findings": [finding]})
+        review.check_result({"read": [], "findings": [{**result()["findings"][0], **change}]})
+
+
+@pytest.mark.parametrize("field", ["title", "where", "blocks", "failure", "fix", "from_fix", "read", "findings"])
+def test_a_result_lacking_a_field_of_the_contract_is_refused(field):
+    new = result()
+    (new if field in new else new["findings"][0]).pop(field)
+    with pytest.raises(review.Refused):
+        review.check_result(new)
+
+
+def test_generated_files_return_to_the_tree_but_not_to_the_change(made):
+    tmp, cases, make = made
+    make()
+    first = review.prepare(cases, "tokens", tmp / "first")
+    (first / "repo/other.py").write_text("generated again\n")
+    (first / "repo/new_gen.py").write_text("new\n")
+    assert review.keep_generated(cases, "tokens", first) == ["new_gen.py", "other.py"]
+    make()  # the same case made again keeps them
+    second = review.prepare(cases, "tokens", tmp / "second") / "repo"
+    assert (second / "other.py").read_text() == "generated again\n" and (second / "new_gen.py").exists()
+    staged = subprocess.run(["git", "-C", str(second), "diff", "--cached", "--name-only"], capture_output=True,
+                            text=True).stdout
+    assert staged == "app.py\n"
 
 
 def test_the_recorded_review_scores_all_of_its_own_findings(made):
@@ -191,7 +224,7 @@ class Model:
         elif self.blocking and self.exited:
             self.kind, roles, self.exited, self.last_done = "last", ["lead"], False, True
         elif self.blocking:
-            offered = ["set-aside"] if self.last_done else ["cut", "change", "builder", "set-aside"]
+            offered = ["set-aside"] if self.last_done else ["cut", "change", "builder"]
             return {"code": 1, "next": "exit", "offered": offered}
         elif self.edited:
             self.kind, roles = "edit", ["lead"]
@@ -200,7 +233,7 @@ class Model:
         self.pending, self.found = dict.fromkeys(roles, "new"), 0
         return {"code": 0, "kind": self.kind}
 
-    def submit(self, role, blocking=0, still_open=0, key="current"):
+    def submit(self, role, blocking=0, still_open=0, noted=0, key="current"):
         if key != "current" or self.pending.get(role) != "new":
             return {"code": 1}
         del self.pending[role]
@@ -214,9 +247,11 @@ class Model:
         return {"code": 0}
 
     def exit(self, exit, reason):
+        if exit == "set-aside":  # the lead may always set a unit aside; a review only offers it after the last check
+            return {"code": 0}
         if not self.blocking or self.fix_checks < 2:
             return {"code": 1, "next": "review"}
-        if exit != "set-aside" and (self.exited or self.last_done):
+        if self.exited or self.last_done:
             return {"code": 1}
         self.exited = True
         return {"code": 0}
@@ -246,13 +281,50 @@ BLOCKED = {"name": "blocked", "why": "two fix checks used, still blocking", "ste
     step("exit", 1, {"next": "review"}, exit="builder", reason="early"),
     step("edit", what="fix"), step("review", expect={"kind": "fix"}), step("submit", role="lead", still_open=1),
     step("edit", what="fix"), step("review", expect={"kind": "fix"}), step("submit", role="lead", still_open=1),
-    step("review", 1, {"next": "exit", "offered": ["set-aside", "builder", "change", "cut"]}),
+    step("review", 1, {"next": "exit", "offered": ["builder", "change", "cut"]}),
     step("exit", exit="builder", reason="second builder"), step("edit", what="fix"),
-    step("review", expect={"kind": "last"}), step("submit", role="lead"), step("commit")]}
+    step("review", expect={"kind": "last"}), step("submit", role="lead", still_open=1),
+    step("review", 1, {"next": "exit", "offered": ["set-aside"]}), step("exit", exit="set-aside", reason="told")]}
 
 
 def test_a_history_plays_through_a_driver():
     assert run.play(BLOCKED, Model()) is None
+
+
+class SkipsTheCheckAfterARebase(Model):
+    def rebase(self):
+        self.rebased = True
+        return {"code": 0}
+
+    def commit(self):
+        out = super().commit()
+        return {"code": 0} if out["code"] == 3 and getattr(self, "rebased", False) else out
+
+
+class SpendsAFixCheckOnAnEdit(Model):
+    def review(self, replace=None):
+        out = super().review(replace)
+        self.fix_checks += out.get("kind") == "edit"
+        return out
+
+
+START = [step("open", unit="U1"), step("edit", what="build"), step("review", expect={"kind": "full"})]
+WRONG = {
+    SkipsTheCheckAfterARebase: [*START, step("submit", role="lead"), step("check", ok=False), step("commit", 3),
+                                step("rebase"), step("commit", 3)],
+    SpendsAFixCheckOnAnEdit: [*START, step("submit", role="lead", blocking=1), step("edit", what="fix"),
+                              step("review", expect={"kind": "fix"}), step("submit", role="lead"),
+                              step("edit", what="after-clean"), step("review", expect={"kind": "edit"}),
+                              step("submit", role="lead", blocking=1), step("edit", what="fix"),
+                              step("review", expect={"kind": "fix"})],
+}
+
+
+@pytest.mark.parametrize("wrong", WRONG, ids=lambda d: d.__name__)
+def test_a_wrong_driver_is_caught(wrong):
+    history = {"name": "h", "why": "w", "steps": WRONG[wrong]}
+    assert run.play(history, Model()) is None
+    assert run.play(history, wrong()) is not None
 
 
 def test_the_first_differing_step_is_reported():
@@ -279,3 +351,9 @@ RECORDED_HISTORIES = sorted((review.DEFAULT_CASES / "histories").glob("*.json"))
 @pytest.mark.parametrize("path", RECORDED_HISTORIES, ids=lambda p: p.stem)
 def test_the_recorded_histories_agree_with_the_rules(path):
     assert run.play(run.load(path), Model()) is None
+
+
+@pytest.mark.skipif(not RECORDED_HISTORIES, reason="no recorded histories on this machine")
+@pytest.mark.parametrize("wrong", WRONG, ids=lambda d: d.__name__)
+def test_the_recorded_histories_catch_a_wrong_driver(wrong):
+    assert any(run.play(run.load(path), wrong()) for path in RECORDED_HISTORIES)
