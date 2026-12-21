@@ -100,6 +100,9 @@ slice including setup, or name the smallest calibration case at first use.
 Account for the number of contexts, engines and resets. Include shared tools
 and negative controls in the owner unit's estimate once. If a standalone
 tooling operation is needed, give it its own acceptance and failure case.
+Specify the exact base for affected checks, all shared inputs, fixture lifetime
+and reset proof. Measure one representative path per timing group inside the
+admitted run. Reserve teardown separately and stop on projected excess.
 Preserve approved plans. Flag overruns for the next authorised amendment.
 
 Use `### U18. Title`, the next free integer. Update every reference. List each

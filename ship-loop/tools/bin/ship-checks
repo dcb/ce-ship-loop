@@ -1,40 +1,93 @@
 #!/usr/bin/env python3
-"""Dispatch trusted project checks from the repository root without a custom runner.
+"""Dispatch trusted project checks from the repository root.
 
 Example checks.json (one or more rows):
 [{"units":["U1"], "inputs":["src/books/*","tests/books/*"],
   "argv":["make","test-books"], "expect":"books tests passed"}]
 
-Run ship-checks checks.json unit U1, related FILE..., or all.
+Run ship-checks checks.json unit U1, related FILE..., since FULL_COMMIT, or all.
 Paths use fnmatch from the root, * includes slashes. Declare shared inputs
 on every affected row. An unmapped file or a change to the map runs all rows.
 Supply --explain to inspect selection without running any tests.
+
+Optional per row: "setup":{"files":["lock","fixture.py"],"argv":["python3",
+"fixture.py"],"expect":"ready"}. List every immutable input file. Write pure
+fixture files to $SHIP_FIXTURE. Identical setups run once per invocation and
+each check gets a fresh copy. No services, mutable databases or secret data.
+
+Optional "timing_group":"browser" for comparable checks. --budget-seconds N
+uses elapsed setup and check times to stop before projected excess (exit 3).
+Supply the remaining allowance after reserves. Keep the project's hard timeout.
+Native runners can use ship-checks --forecast --help during the first batch.
 """
 import argparse
+from collections import Counter
+from contextlib import ExitStack
 import fnmatch
+import hashlib
 import json
+import math
+import os
+from pathlib import Path
 import re
+import shutil
+import stat
 import subprocess
 import sys
-from pathlib import Path
+import tempfile
+import time
+
+
+def strings(items):
+    return isinstance(items, list) and items and all(isinstance(s, str) and s.strip() for s in items)
+
+
+def relative(s):
+    return all(part not in ("", ".", "..") for part in s.split("/"))
+
+
+def command_valid(cmd):
+    line = cmd["expect"]
+    return strings(cmd["argv"]) and strings([line]) and "\r" not in line and "\n" not in line
 
 
 def validate(rows):
     if not isinstance(rows, list) or not rows:
         raise ValueError("expected a nonempty array of checks")
+    required = {"units", "inputs", "argv", "expect"}
     for i, row in enumerate(rows, 1):
-        if not isinstance(row, dict) or set(row) != {"units", "inputs", "argv", "expect"}:
+        if not isinstance(row, dict) or set(row) - {"setup", "timing_group"} != required:
             raise ValueError(f"check {i} needs units, inputs, argv, expect")
-        for key in ("units", "inputs", "argv"):
-            items = row[key]
-            if not isinstance(items, list) or not items or not all(isinstance(s, str) and s.strip() for s in items):
-                raise ValueError(f"check {i} requires nonempty {key}")
-        if not all(re.fullmatch(r"U[0-9]+", u) for u in row["units"]):
+        if not strings(row["units"]) or not all(re.fullmatch(r"U[0-9]+", u) for u in row["units"]):
             raise ValueError(f"check {i} has an invalid unit")
-        if any(s.startswith(("/", "./")) or ".." in s.split("/") for s in row["inputs"]):
+        if not strings(row["inputs"]) or not all(map(relative, row["inputs"])):
             raise ValueError(f"check {i} needs root-relative inputs")
-        if not isinstance(row["expect"], str) or not row["expect"].strip():
-            raise ValueError(f"check {i} needs an exact success line")
+        if "timing_group" in row and not strings([row["timing_group"]]):
+            raise ValueError(f"check {i} needs a timing group name")
+        if not command_valid(row):
+            raise ValueError(f"check {i} needs argv and an exact success line")
+        if "setup" in row:
+            setup = row["setup"]
+            if (not isinstance(setup, dict) or set(setup) != {"files", "argv", "expect"}
+                    or not command_valid(setup) or not strings(setup["files"])
+                    or not all(map(relative, setup["files"]))):
+                raise ValueError(f"check {i} needs setup files, argv, expect")
+
+
+def changes(base):
+    def git(*args):
+        return subprocess.check_output(["git", *args])
+
+    if not re.fullmatch(r"[a-fA-F0-9]{40}(?:[a-fA-F0-9]{24})?", base):
+        raise ValueError("expected the full base commit ID")
+    if git("rev-parse", "--show-prefix") != b"\n" or git("cat-file", "-t", base) != b"commit\n":
+        raise ValueError("run at the repository root with a commit base")
+    # Include deletions and both sides of moves. A staged change may have been
+    # undone only in the working tree, so include the index separately.
+    diff = ["diff", "--no-ext-diff", "--no-renames", "--ignore-submodules=none", "--name-only", "-z"]
+    paths = (git(*diff, base, "--") + git(*diff, "--cached", base, "--")
+             + git("ls-files", "--others", "--exclude-standard", "-z"))
+    return {os.fsdecode(p) for p in paths.split(b"\0") if p}
 
 
 def select(rows, args):
@@ -45,14 +98,22 @@ def select(rows, args):
         if matches:
             return matches
         raise ValueError("unknown unit")
-    if args.mode != "related" or not args.keys:
-        raise ValueError("use all, unit U<number>, or related FILE...")
+    if args.mode == "since" and len(args.keys) == 1:
+        paths = changes(args.keys[0])
+        if not paths:
+            print("ship-checks: empty delta, running all checks", file=sys.stderr)
+            return rows
+    elif args.mode == "related" and args.keys:
+        paths = args.keys
+    else:
+        raise ValueError("use all, unit U<number>, related FILE... or since FULL_COMMIT")
     selected = set()
-    for path in args.keys:
-        if not path or path.startswith(("/", "./")) or ".." in path.split("/"):
+    for path in paths:
+        if not relative(path):
             raise ValueError("expected root-relative file paths")
         hits = {i for i, row in enumerate(rows)
-                if any(fnmatch.fnmatchcase(path, glob) for glob in row["inputs"])}
+                if path in row.get("setup", {}).get("files", [])
+                or any(fnmatch.fnmatchcase(path, glob) for glob in row["inputs"])}
         if not hits or Path(path).resolve() == args.map.resolve():
             print("ship-checks: full selection for changed map or unknown input", file=sys.stderr)
             return rows
@@ -60,31 +121,173 @@ def select(rows, args):
     return [row for i, row in enumerate(rows) if i in selected]
 
 
+def run(cmd, fixture=None):
+    env = os.environ.copy()
+    env.pop("SHIP_FIXTURE", None)
+    if fixture:
+        env["SHIP_FIXTURE"] = str(fixture)
+    seen = False
+    with subprocess.Popen(cmd["argv"], stdout=subprocess.PIPE, env=env) as proc:
+        for line in proc.stdout:
+            sys.stdout.buffer.write(line)
+            sys.stdout.buffer.flush()
+            seen |= line.rstrip(b"\r\n") == cmd["expect"].encode("utf-8")
+    if proc.returncode:
+        raise SystemExit(proc.returncode if proc.returncode > 0 else 1)
+    if not seen:
+        raise ValueError("missing success line for " + ", ".join(cmd.get("units", ["setup"])))
+
+
+def fingerprint(path):
+    mode = path.lstat().st_mode
+    if not stat.S_ISREG(mode):
+        raise ValueError("expected a regular fixture file")
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return mode, digest.digest()
+
+
+def inventory(root):
+    if root.is_symlink() or not root.is_dir():
+        raise ValueError("expected a fixture directory")
+    result = {}
+    files = 0
+    for path in root.rglob("*"):
+        if not path.is_symlink() and path.is_dir():
+            result[path.relative_to(root)] = path.stat().st_mode
+        else:
+            result[path.relative_to(root)] = fingerprint(path)
+            files += 1
+    if not files:
+        raise ValueError("empty fixture")
+    return result
+
+
+def prepare(setup, cache, folder):
+    key = json.dumps(setup, sort_keys=True)
+    inputs = [Path(name) for name in setup["files"]]
+    if any(p.resolve() != p.absolute() for p in inputs):
+        raise ValueError("expected direct fixture input paths")
+    if key not in cache:
+        current = [fingerprint(p) for p in inputs]
+        seed = folder / str(len(cache)) / "seed"
+        seed.mkdir(parents=True)
+        run(setup, seed)
+        cache[key] = seed, current, inventory(seed)
+    seed, original, outputs = cache[key]
+    if [fingerprint(p) for p in inputs] != original:
+        raise ValueError("fixture inputs changed")
+    return seed, outputs
+
+
+def seconds(value):
+    n = float(value)
+    if not 0 < n < math.inf:
+        raise argparse.ArgumentTypeError("expected positive finite seconds")
+    return n
+
+
+def projection(elapsed, samples):
+    # Each tuple reports one serial group. Completed work already counts in elapsed.
+    return elapsed + sum(duration / count * left for count, duration, left in samples)
+
+
+def forecast():
+    parser = argparse.ArgumentParser(prog="ship-checks --forecast", description=(
+        "Estimate a serial batch inside a native runner. Include setup once in elapsed. "
+        "Repeat --sample for distinct engines or case groups. Reserve teardown and "
+        "other mandatory work outside the supplied budget. Exit 3 on projected excess. "
+        "A forecast alone earns no test credit."))
+    parser.add_argument("--budget-seconds", type=seconds, required=True)
+    parser.add_argument("--elapsed-seconds", type=seconds, required=True)
+    parser.add_argument("--sample", nargs=3, metavar=("DONE", "SECONDS", "LEFT"),
+                        required=True, action="append")
+    args = parser.parse_args(sys.argv[2:])
+    try:
+        samples = [(int(n), seconds(t), int(left)) for n, t, left in args.sample]
+        if any(n <= 0 or left < 0 for n, _, left in samples):
+            parser.error("expected positive sample sizes and nonnegative remaining counts")
+        if sum(t for _, t, _ in samples) > args.elapsed_seconds + 1e-9:
+            parser.error("serial sample durations exceed elapsed time")
+        estimate = projection(args.elapsed_seconds, samples)
+    except (ValueError, OverflowError, argparse.ArgumentTypeError) as exc:
+        parser.error(str(exc))
+    print(f"forecast only: projected {estimate:.3f}s against {args.budget_seconds:g}s")
+    return 3 if estimate > args.budget_seconds else 0
+
+
+def execute(rows, budget):
+    cache = {}
+    remaining = Counter(r["timing_group"] for r in rows if "timing_group" in r)
+    durations = Counter()
+    samples = Counter()
+    start = time.monotonic()
+
+    def check_budget():
+        if budget is None:
+            return
+        elapsed = time.monotonic() - start
+        projected = projection(elapsed, ((n, durations[g], remaining[g]) for g, n in samples.items()))
+        if projected > budget:
+            print(f"ship-checks: projected {projected:.3f}s exceeds {budget:g}s, "
+                  "incomplete run", file=sys.stderr)
+            raise SystemExit(3)
+
+    with ExitStack() as stack:
+        folder = None
+        for i, row in enumerate(rows):
+            seed = None
+            before = time.monotonic()
+            if "setup" in row:
+                if folder is None:
+                    folder = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="ship-checks-")))
+                seed, outputs = prepare(row["setup"], cache, folder)
+            setup_time = time.monotonic() - before
+            check_budget()
+            before = time.monotonic()
+            if seed:
+                with tempfile.TemporaryDirectory(dir=seed.parent) as copy:
+                    shutil.copytree(seed, copy, dirs_exist_ok=True, symlinks=True)
+                    if inventory(Path(copy)) != outputs:
+                        raise ValueError("fixture copy differs")
+                    run(row, copy)
+            else:
+                run(row)
+            duration = time.monotonic() - before
+            if "timing_group" in row:
+                group = row["timing_group"]
+                durations[group] += duration
+                samples[group] += 1
+                remaining[group] -= 1
+            if budget is not None:
+                print(f"ship-checks: setup_s={setup_time:.3f} check_s={duration:.3f} "
+                      f"remaining={len(rows)-i-1}", file=sys.stderr)
+            check_budget()
+    check_budget()
+
+
 def main():
+    if sys.argv[1:2] == ["--forecast"]:
+        return forecast()
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("map", type=Path)
-    parser.add_argument("mode", choices=["all", "unit", "related"])
+    parser.add_argument("mode", choices=["all", "unit", "related", "since"])
     parser.add_argument("keys", nargs="*")
     parser.add_argument("--explain", action="store_true")
+    parser.add_argument("--budget-seconds", type=seconds)
     args = parser.parse_args()
     try:
         rows = json.loads(args.map.read_text(encoding="utf-8"))
         validate(rows)
-        for row in select(rows, args):
-            if args.explain:
+        selected = select(rows, args)
+        if args.explain:
+            for row in selected:
                 print(json.dumps({"units": row["units"], "expect": row["expect"]}))
-                continue
-            seen = False
-            with subprocess.Popen(row["argv"], stdout=subprocess.PIPE) as proc:
-                for line in proc.stdout:
-                    sys.stdout.buffer.write(line)
-                    sys.stdout.buffer.flush()
-                    seen |= line.rstrip(b"\r\n") == row["expect"].encode("utf-8")
-            if proc.returncode:
-                return proc.returncode if proc.returncode > 0 else 1
-            if not seen:
-                raise ValueError("missing success line for " + ", ".join(row["units"]))
-    except (OSError, ValueError) as exc:
+        else:
+            execute(selected, args.budget_seconds)
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         parser.error(str(exc))
     return 0
 

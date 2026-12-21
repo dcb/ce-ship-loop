@@ -284,7 +284,8 @@ final check. Report DESIGN_STOPPED to the owner. Never waive a code review.
   fixtures, adapters and failure tests against the remaining review allowance.
   Compare measured setup plus the remaining cases with the locked budget before
   expanding a test matrix. When either cannot fit, report the measured gap and
-  preserve all required cases. Do not wait for a full timeout to report it.
+  preserve all required cases. Use `ship-checks --forecast` for serial batches
+  when the runner lacks a projection. See run-tooling §2.
 - the Scope and Test discipline sections above, verbatim;
 - the project checklist path and matching rows as requirements. Carry the open-items list
   from brief to brief and in each result until closed. For every held patch, missing route,

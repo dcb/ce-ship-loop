@@ -123,12 +123,13 @@ The runner supplies `SHIP_MUTATION_RUN` to mutation and complexity checks for
 run-scoped profile reuse. Cache only successful profiles, key them on the
 test binary, fixtures and environment, and verify integrity on read.
 
-## Helpers (`ship-loop/tools/bin/`, bash)
+## Helpers (`ship-loop/tools/bin/`)
 
 | Command | Use |
 |---|---|
 | `cpu` | One CPU token pool for nested parallel jobs. It counts affinity, cgroup quota and a budget, keeps a fair queue, and can hold heavy jobs while a host-health command fails. |
 | `waitfor` | One blocking wait on a file pattern, a process or a file's removal, instead of polling. |
+| `ship-checks` | Run trusted static checks with isolated fixture copies, affected-file selection and early timing estimates. |
 | `show` | Several file ranges in one call. It refuses files that usually hold secrets. |
 | `replace` | Exact, literal replacement that fails unless it matches exactly once. |
 | `breakred` | Proves a test goes red: changes one line, runs the test command and always restores the file, under the repository's tree lock, or in a temporary worktree with `--copy`. |
@@ -141,6 +142,36 @@ test binary, fixtures and environment, and verify integrity on read.
 - shared fixtures;
 - lanes balanced by duration;
 - briefs as files.
+
+### Shortening the test cycle
+
+Use the project's dependency tracker for dynamic dependencies. For static suites,
+run `ship-checks checks.json since "$BASE_SHA" --explain` at the repository root.
+Use the full commit ID from before the changes. Inspect the selection and remove
+`--explain` to execute. The selection includes staged, unstaged and untracked
+non-ignored paths, plus both sides of moves. An empty delta, an unknown path or
+a changed map runs every row. Keep acceptance and clean replay separate.
+
+On rows with identical `setup` declarations, the setup command writes files under
+`$SHIP_FIXTURE` once per invocation. Each check gets its own verified copy there.
+List all input files including the producer, lockfile and configuration. Use this
+only for deterministic files with stable tools and environment. Keep live services,
+database resets and private data outside the fixture. See `ship-checks --help`.
+
+Use `--budget-seconds` with `timing_group` on comparable serial rows. The runner
+measures elapsed time including setup and projects remaining work for sampled
+groups. Unsampled groups and future setup costs are unknown. Reserve time for them
+and for cleanup. Keep the project's hard timeout. A native runner can calculate
+the same projection inside an admitted run. For example, after 42 seconds including
+setup, four cases took eight seconds with six left, and two took ten with four left.
+
+```bash
+ship-checks --forecast --elapsed-seconds 42 --budget-seconds 73 \
+  --sample 4 8 6 --sample 2 10 4
+```
+
+The estimate is 74 seconds. Exit 3 on projected excess leaves the suite incomplete.
+A forecast never counts as a pass.
 
 ## Requirements
 
