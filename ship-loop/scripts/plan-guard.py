@@ -4959,22 +4959,68 @@ def require_design(man, unit: str, state, what: str) -> None:
     )
 
 
+def cmd_design_decision(args):
+    """Bind the owner's disposition to a stopped check and one corrected revision."""
+    man = load_manifest(args.run_id)
+    digest = verify_plan_digest(man)
+    require_briefed(man, args.unit, "recording a design decision")
+    state = unit_state(man, args.unit)
+    checks = state.get("design_checks", [])
+    if (len(checks) != 3 or not checks[-1]["blocking"] or state.get("design_decision")
+            or checks[-1]["spawn_mark"] != len(state.get("design_spawns", []))
+            or checks[-1].get("plan_digest") != digest or not state.get("packet_digest")):
+        raise Operational("REFUSED", "need a stopped third design check on this plan with no previous owner decision")
+    approval, resolution = args.approval.strip(), args.resolution.strip()
+    before, after = Path(checks[-1]["note"]), Path(args.note).resolve()
+    if not approval or not resolution:
+        raise Operational("REFUSED", "record the owner's words and the specific corrections")
+    if not before.is_file() or sha256_bytes(before.read_bytes()) != checks[-1]["digest"]:
+        raise Operational("REFUSED", "restore the exact stopped note before recording a decision")
+    data = after.read_bytes() if after.is_file() else b""
+    if not data.strip() or sha256_bytes(data) == checks[-1]["digest"]:
+        raise Operational("REFUSED", "provide a separate corrected design note")
+    decision = dict(approval=approval, resolution=resolution, plan_digest=digest,
+                    packet_digest=state["packet_digest"], before=checks[-1]["digest"],
+                    note=str(after), digest=sha256_bytes(data), at=now_ts())
+    state["design_decision"] = decision
+    save_manifest(man)
+    append_log(args.run_id, "decision", "owner authorised one targeted design verification: " + resolution,
+               unit=args.unit, because=approval + " / corrected note " + decision["digest"])
+    return "DESIGN_DECISION_RECORDED", decision
+
+
+def require_owner_check(man, state, note, digest):
+    decision = state.get("design_decision") or {}
+    checks = state["design_checks"]
+    if (len(checks) != 3 or not checks[-1]["blocking"] or not decision
+            or decision["plan_digest"] != verify_plan_digest(man)
+            or decision["packet_digest"] != state.get("packet_digest")
+            or decision["before"] != checks[-1]["digest"]
+            or decision["digest"] != digest or decision["note"] != str(Path(note).resolve())):
+        raise Operational("DESIGN_STOPPED", "owner decision and its exact corrected revision required")
+
+
 def spawn_design(man, args):
     """Register one reviewer of the unit's design note. Kept apart from the code review's
     spawns, whose order and marks count review rounds."""
     state = unit_state(man, args.unit)
     checks = state.get("design_checks") or []
     if len(checks) >= 3:
-        raise Operational("DESIGN_STOPPED", "three design rounds recorded; escalate the remaining decisions to the owner")
+        if not state.get("design_decision") or len(checks) != 3:
+            raise Operational("DESIGN_STOPPED", "automatic reviews stopped; bring unresolved decisions to the owner")
+        if any(not entry.get("retired") for entry in state["design_spawns"][checks[-1]["spawn_mark"]:]):
+            raise Operational("REFUSED", "owner verification already registered")
     if len(checks) == 2 and not (args.resolution or "").strip():
         raise Operational("DESIGN_ESCALATE", "driver must resolve the remaining findings and record --resolution for a final check")
     if design_scope(man, state) == "covered":
         raise Operational("REFUSED", "record the new issue with design-scope --mode focus first")
     note_digest = None
-    if args.design_note or design_scope(man, state) == "focus" or len(checks) == 2:
+    if args.design_note or design_scope(man, state) == "focus" or len(checks) >= 2:
         if not args.design_note or not Path(args.design_note).is_file():
             raise Operational("REFUSED", "bind the review to the immutable --design-note file")
         note_digest = sha256_bytes(Path(args.design_note).read_bytes())
+    if len(checks) == 3:
+        require_owner_check(man, state, args.design_note, note_digest)
     if len(checks) == 2:
         append_log(args.run_id, "decision", "final design check of " + args.unit,
                    unit=args.unit, because=args.resolution.strip())
@@ -5046,6 +5092,10 @@ def cmd_design_check(args):
     checks = state.setdefault("design_checks", [])
     mark = checks[-1]["spawn_mark"] if checks else 0
     fresh = [i for i in range(mark, len(spawns)) if not spawns[i].get("retired")]
+    if len(checks) >= 3:
+        require_owner_check(man, state, note, sha256_bytes(data))
+        if len(fresh) != 1 or spawns[fresh[0]].get("note_digest") != sha256_bytes(data):
+            raise Operational("REFUSED", "need exactly one owner-authorised verification of this revision")
     if any(spawns[i].get("note_digest") not in (None, sha256_bytes(data)) for i in fresh):
         raise Operational("REFUSED", "check the exact design note the reviewers read before editing it")
     again = "plan-guard.py spawn --run-id %s --unit %s --role design" % (args.run_id, args.unit)
@@ -10211,6 +10261,14 @@ def build_parser():
         "LOOP_STOP route escalate, before the takeover is spawned); logs a decision, the "
         "loop stays halted"
     )
+    p = sub.add_parser("design-decision", help="record owner disposition after DESIGN_STOPPED, without clearing review")
+    p.add_argument("--run-id", required=True)
+    p.add_argument("--unit", required=True)
+    p.add_argument("--approval", required=True, help="owner's words authorising the corrections and one check")
+    p.add_argument("--resolution", required=True, help="specific changes to verify")
+    p.add_argument("--note", required=True, help="new immutable corrected revision")
+    p.set_defaults(func=cmd_design_decision)
+
     check_help = (
         "record what the design reviewers (spawn --role design) submitted on a unit's design note: "
         "DESIGN_CLEAR opens building, DESIGN_FINDINGS names what the note must settle first"

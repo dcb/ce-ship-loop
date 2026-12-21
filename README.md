@@ -77,7 +77,9 @@ to reuse them. For a read-only check run `python3 ship-loop/scripts/plan-guard.p
   unresolved detail, including critical work and units marked for security review. Unreviewed plans
   retain full review. Code review and certification are separate in all cases.
 - **Corrections** — One targeted recheck precedes escalation. A driver resolution permits a final
-  check. Remaining blockers stop the unit. Replace a lost unsubmitted registration through
+  check. Remaining blockers stop the unit. Only the owner's explicit decision can authorise
+  `design-decision` on a separate corrected note. It binds one independent verification to
+  that revision. The unit stays blocked until that check clears. Replace a lost unsubmitted registration through
   `retire-spawn --design`, keeping the reviewer minimum. A matching focus review can be reused
   on restart with `design-scope --mode focus --from-run OLD --design-note FILE` and the same
   anchor and reason. This requires identical reviewed inputs and clean source commit.

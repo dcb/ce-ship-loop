@@ -162,3 +162,51 @@ class DesignScope(GatesHarness):
             self.assertEqual(self.claim(), "DESIGN_NOT_REVIEWED")
             self.assertEqual(self.scope(), "REFUSED")
         self.assertEqual(self.spawn("--resolution", "again")[0], "DESIGN_STOPPED")
+
+    def decision(self, approval="approve the correction and one check"):
+        return self.action("design-decision", "--note", str(self.note), "--approval", approval,
+                           "--resolution", "serialize the two writers")[0]
+
+    def stopped(self):
+        self.assertEqual(self.decision(), "REFUSED")
+        self.test_bounded_corrections_never_clear_blockers()
+        self.assertEqual(self.decision(), "REFUSED")
+        old = self.note
+        self.note = self.tmp / "corrected.md"
+        self.note.write_text("both writers take the same lock")
+        self.assertEqual(self.decision(" "), "REFUSED")
+        old.write_text("changed")
+        self.assertEqual(self.decision(), "REFUSED")
+        old.write_text("revision 2")
+        self.assertEqual(self.decision(), "DESIGN_DECISION_RECORDED")
+        self.assertEqual(self.decision(), "REFUSED")
+        self.assertEqual(self.claim(), "DESIGN_NOT_REVIEWED")
+
+    def test_owner_decision_permits_only_one_bound_independent_verification(self):
+        self.stopped()
+        original = self.note.read_text()
+        self.note.write_text("unapproved replacement")
+        self.assertEqual(self.spawn()[0], "DESIGN_STOPPED")
+        self.note.write_text(original)
+        key = self.spawn()[1]["key"]
+        self.assertEqual(self.spawn()[0], "REFUSED")
+        self.assertEqual(self.check(), "REFUSED")
+        self.assertEqual(self.submit(key, []), "SUBMITTED")
+        self.assertEqual(self.spawn()[0], "REFUSED")
+        self.note.write_text("mutated")
+        self.assertEqual(self.check(), "DESIGN_STOPPED")
+        self.note.write_text(original)
+        self.assertEqual(self.check(), "DESIGN_CLEAR")
+        self.assertEqual(self.claim(), "CLAIMED")
+        state = self.manifest()["unit_state"][UNIT]
+        self.assertEqual([len(x["blocking"]) for x in state["design_checks"]], [1, 1, 1, 0])
+        self.assertEqual(state["design_decision"]["digest"], state["design_checks"][3]["digest"])
+        self.assertEqual(self.spawn()[0], "DESIGN_STOPPED")
+
+    def test_owner_decision_does_not_override_remaining_blockers(self):
+        self.stopped()
+        self.assertEqual(self.submit(self.spawn()[1]["key"], [blocking("unresolved")]), "SUBMITTED")
+        self.assertEqual(self.check(), "DESIGN_STOPPED")
+        self.assertEqual(self.claim(), "DESIGN_NOT_REVIEWED")
+        self.assertEqual(self.decision(), "REFUSED")
+        self.assertEqual(self.spawn()[0], "DESIGN_STOPPED")

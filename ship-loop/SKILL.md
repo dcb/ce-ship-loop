@@ -302,8 +302,12 @@ Run `design-check --note FILE` before editing. DESIGN_CLEAR opens build. DESIGN_
 gets one correction and one independent recheck of the findings and regressions only.
 At DESIGN_ESCALATE the driver resolves outstanding issues before one final reviewer
 (`spawn --resolution "<specific decision>"`). DESIGN_STOPPED holds the unit for the
-owner. Never restart to clear findings. Code, quality, acceptance and certification gates
-are unchanged.
+owner. Never restart to clear findings.
+
+Only with explicit owner approval, preserve the stopped note and run
+`design-decision --run-id R --unit U --approval "owner's words" --resolution "agreed corrections" --note NEW`.
+Register one independent reviewer of NEW with `--design-note NEW`. Check only those
+corrections and regressions. Remaining blockers stop the unit.
 
 ## Step 4: ship each unit through `ship-unit`
 
