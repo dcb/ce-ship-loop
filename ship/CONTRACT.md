@@ -30,7 +30,10 @@ sentences: what is missing, then `Next:` and the exact command that moves on. Wi
 
 `ship` refuses only these: a plan it cannot build in order; a unit whose dependencies are not committed or whose area check
 failed; a unit's code without a finished review; a commit whose required checks did not pass on that exact code. An `upgrade`
-with a unit open is refused because it would change the rules halfway through a unit.
+with a unit open is refused because it would change the rules halfway through a unit, and a unit beyond `open_units` waits for one
+of the open ones to finish.
+
+A run uses the version it started with: a call made with another version hands itself over to `~/.local/share/ship/<version>/ship/ship.py`.
 
 ## 2. Project settings: `ship.toml` at the repository root
 
@@ -51,7 +54,15 @@ usability = ["web/**"]
 security = ["auth/**"]
 ```
 
-Check commands run at the root of the checkout being checked, with these variables:
+The settings and the plan are read from the tip of the run's branch, never from a checkout, so a unit cannot change its own checks.
+`checkouts` is relative to the checkout the run was started from, and defaults to `../checkouts`. `tmp` reaches every command as `TMPDIR`.
+
+`setup` runs at the root of the new checkout with `SHIP_SOURCE`, the checkout the run was started from. Files that are not in git, such
+as the settings of that build's own database server, are copied from there. It must be safe to run again after a failure.
+
+An area or step check gets a checkout of its own at the tip of the branch, made and set up like a unit's and removed afterwards, so
+units can commit meanwhile. The other checks run in the unit's or the lead's checkout. Check commands run at the root of the checkout
+being checked, with these variables. Exit `126` or `127` means the command could not be run, which is recorded as neither pass nor failure.
 
 | Variable | Set for | Meaning |
 |---|---|---|
@@ -60,7 +71,7 @@ Check commands run at the root of the checkout being checked, with these variabl
 | `SHIP_AREA` | `check_area` | The area |
 | `SHIP_DEADLINE` | `check` | Unix time at which the check must have ended |
 | `SHIP_POSTPONED_OUT` | `check` | File to write postponed checks to, one per line, in the project's own words |
-| `SHIP_POSTPONED_IN` | `check_area`, `check_step` | The collected lines from the units checked. All of them must run |
+| `SHIP_POSTPONED_IN` | `check_area`, `check_step` | File with the collected lines from the units checked and from lead commits. All of them must run |
 
 Exit `0` means everything required passed. A postponed check never makes `check` fail and is never reported as passed.
 
@@ -77,9 +88,9 @@ line cut short by a crash is ignored. Briefs, submitted results and check logs a
 | `review_asked` | `review` (number), `kind`, `change`, `reviewers`: `[{role, key_sha256, brief}]`, `replaces` |
 | `review_submitted` | `review`, `role`, `result` (file), `blocking` (count) |
 | `exit_chosen` | `exit`, `reason` |
-| `check_run` | `scope` (`unit`, `contract`, `lead`, `area`, `step`), `tree`, `ok`, `seconds`, `postponed`, `log` |
+| `check_run` | `scope` (`unit`, `contract`, `lead`, `area`, `step`), `tree`, `ok`, `seconds`, `postponed` (list of lines), `log`; for an area or step also `covers`: the `seq` of each `check_run` whose postponed lines it was given |
 | `contract_committed`, `unit_committed`, `lead_committed` | `commit`; for a unit also `written_lines`, `reviews`, `minutes` |
-| `area_checked`, `step_checked` | `area`, `ok`, `seconds` |
+| `area_checked`, `step_checked` | `area`, `ok`, `seconds`, `commit` (the commit checked) |
 | `upgraded` | `from`, `to` |
 | `run_closed` | `reason` |
 
@@ -101,7 +112,7 @@ counts towards the two fix checks. `change` identifies the unit's own change and
 
 `blocks` is `requirement`, `data`, `cost`, `security`, `stuck` (a person cannot go on) or `null`. A finding with `null` is
 recorded and never reopens a review. `earlier` is required for `fix`, `edit` and `last` and answers every open blocking finding.
-`ship` gives each finding its id: `R<review>-<role>-<n>`. Roles are `lead`, `database`, `usability` and `security`.
+`ship` gives each finding its id: `R<review>-<role>-<n>`, with `n` counted from 1 in the order of the result. Roles are `lead`, `database`, `usability` and `security`.
 
 ## 5. Plan files
 
@@ -110,7 +121,7 @@ without a leading list dash; `**Kind:** contract` marks a contract unit and `**D
 `S<step>U<number>` names a unit of an earlier step and counts as done. A unit heading the reader does not understand, such as
 `U8a`, is refused by name.
 
-A commit belongs to a unit through its trailer `Plan-Unit: U12`. A contract commit carries `Plan-Contract: U12` instead, a lead
+A commit belongs to a unit through its trailer `Plan-Unit: U12`, on a line of its own anywhere in the message. A contract commit carries `Plan-Contract: U12` instead, a lead
 commit `Plan-Lead: yes`.
 
 ## 6. Recorded histories
