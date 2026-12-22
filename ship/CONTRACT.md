@@ -15,7 +15,7 @@ stops and lists them.
 | `ship plan PLAN` | anyone | Check that the plan can be built in order; list units over the planned size |
 | `ship start PLAN [--branch B] [--base COMMIT]` | lead | Open a run. `--base` is the run's start commit, default the branch tip |
 | `ship next [UNIT]` | lead | Without a unit: what can start, and why the rest cannot. With one, also one that was set aside: open it, make its checkout, run setup, print its plan text and the requirements it cites |
-| `ship review UNIT [--contract] [--replace ROLE]` | lead | Write the briefs for the review the unit needs now and print one key per reviewer. The tool decides which review that is |
+| `ship review UNIT [--contract] [--replace ROLE]` | lead | Write the briefs for the review the unit needs now and print one key per reviewer. The tool decides which review that is. Refused inside a checkout `ship` made, because a builder must not see a reviewer's key |
 | `ship review UNIT --exit cut\|change\|builder\|set-aside --reason R` | lead | Choose the way out when both fix checks are used and a blocking finding is open: `cut`, `change` or `builder`. `set-aside` is offered once the last check has failed too. It is accepted at any time with a reason, for example to wait for an answer or for an open unit that is no longer in the plan, but never suggested before that |
 | `ship submit --key KEY FILE` | reviewer | Hand in a result (section 4) |
 | `ship commit UNIT --message-file F [--contract]` | builder | Rebase, check, commit. `--contract` commits only the unit's contract and does not finish the unit |
@@ -27,7 +27,9 @@ stops and lists them.
 
 Exit codes: `0` done, `1` refused, `2` wrong use or a broken environment, `3` a project check failed. Every refusal is one or two
 sentences: what is missing, then `Next:` and a command that works as printed. Where no command can help, the sentence says what to do
-and `next` is `null`. With `--json`, stdout is one JSON object with
+and `next` is `null`. A refused `ship commit` never gives a review command: it says what is missing and "Tell the lead", with the `kind` of the
+review that is due, the exits `offered` or the roles it is `waiting` for as fields. Waiting for a reviewer is no step either, so `ship review`
+and `ship status` put the command that asks again into the sentence. With `--json`, stdout is one JSON object with
 `ok`, `code`, `message`, `next` and the command's own fields.
 
 `ship` refuses only these: a plan it cannot build in order; a unit whose dependencies are not committed or whose area check
@@ -93,6 +95,9 @@ Exit `0` means everything required passed. A postponed check never makes `check`
 
 ## 3. The run record
 
+One repository has one state folder. The commit hook, shared by all its checkouts, looks into the folder of the `ship` that ran last, so runs in
+another one would go unguarded.
+
 `${SHIP_STATE:-~/.local/state/ship}/runs/<run>/record.jsonl` (use an absolute path for `SHIP_STATE`): one JSON object per line, only ever appended to, each with `seq`,
 `at` (UTC) and `event`. Progress is computed from it and from the `Plan-Unit:` trailers of commits after the run's base. An
 entry counts once its line is ended, so what a crash cut short is ignored. Briefs, submitted results and check logs are files beside it, named in the events.
@@ -140,6 +145,7 @@ change, and only the newest key of a role counts.
 recorded and never reopens a review. The lead reviewer's `earlier` answers every blocking finding that was open when the review was
 asked, whatever its kind; the brief lists them.
 `ship` gives each finding its id: `R<review>-<role>-<n>`, with `n` counted from 1 in the order of the result. Roles are `lead`, `database`, `usability` and `security`.
+Fields a reviewer adds are kept, but never replace those of `ship`.
 
 ## 5. Plan files
 
@@ -149,7 +155,8 @@ A field that `ship` reads may stand only once in a unit. `S<step>U<number>` name
 `U8a`, is refused by name.
 
 A commit belongs to a unit through its trailer `Plan-Unit: U12`, on a line of its own anywhere in the message. A contract commit carries `Plan-Contract: U12` instead, a lead
-commit `Plan-Lead: yes` and `Plan-Reason:` with the reason. `ship` adds these lines, and takes out any the message already has.
+commit `Plan-Lead: yes` and `Plan-Reason:` with the reason. `ship` adds these lines, and takes out any the message already has. It refuses the
+commit when git's own settings for trailers would change them.
 
 ## 6. Recorded histories
 
@@ -163,8 +170,11 @@ and, where it matters, `kind`, `offered` or `next`. Histories describe what happ
 `full`, whose lead reviewer answers what the design review left open. The design note, `DESIGN-U12.md` at the root of the checkout, has to be
 deleted before that. With a blocking finding open the next one is `fix`, twice at most, then the lead's choice and `last`. Without one it is
 `edit` if the code changed since the last review, and none if it did not. A unit set aside after its `last` review and taken up again gets two new fix checks. A review
-of findings is refused while neither the code nor the unit's plan text has changed. A finding that is wrong is answered with a test or a
-comment in the code.
+of findings, also of a contract's, is refused while neither the code nor the unit's plan text has changed. A finding that is wrong is answered
+with a test or a comment in the code.
+
+**Specialists** join the `full` review by the paths of the change. One whose paths are first touched later joins the check of that fix or edit
+and reads the unit's whole change for its part, because nobody has. After that the lead reviewer checks its findings.
 
 **A dependency** is met when the unit's own commit or its contract commit is on the branch. When an area fails its check, the units that depend
 on it wait until it passes, those already open too: they can be reviewed, but not committed.
@@ -184,6 +194,6 @@ A lead commit that changes `ship.toml` is checked with the new settings. One of 
 while the branch fails its check. It counts as no passed check for anything.
 
 **The commit hook** (`commit-msg`, in the hook folder all checkouts share) refuses a plain `git commit` on the branch of an open run and in the
-checkouts it made. Every other commit goes to the hook that was there before, kept as `commit-msg.before-ship`. `ship start`, `ship status` and
-`ship commit` put it back when it was replaced. If the tool or its record cannot be read, the hook says so and lets the commit pass to the older one.
+checkouts it made. Every other commit goes to the hook that was there before, kept as `commit-msg.before-ship`. Only the hook of `ship-loop`, the retired
+tool, is replaced and not kept. `ship start`, `ship status` and `ship commit` put this hook back when it was replaced. If the tool or its record cannot be read, the hook says so and lets the commit pass to that other hook.
 `ship commit` itself starts no git hooks: what must hold belongs in `check`.
