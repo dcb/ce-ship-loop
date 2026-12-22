@@ -143,7 +143,8 @@ def need(run, unit, now, contract=False):
     what, due = "The contract of " * contract + unit, "contract" if contract else "edit"
     if "full" not in kinds and not (contract and kinds):
         return "contract" if contract else "full", what + " has not been reviewed", {}
-    found, seen = blocking(run, unit, contract), same_change(run.repo, last.change, now)
+    found = blocking(run, unit, contract)
+    seen = same_change(run.repo, last.change, now, *() if found else WRITTEN)
     if not seen and not contract and needs_no_reader(run, unit, asked, found, now):
         return None, "", {}
     if not found:

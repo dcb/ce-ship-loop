@@ -168,7 +168,7 @@ and, where it matters, `kind`, `offered` or `next`. Histories describe what happ
 **Which review comes next** follows from the record and the unit's checkout. The first is `design` where the plan names one, then
 `full`, whose lead reviewer answers what the design review left open. The design note, `DESIGN-U12.md` at the root of the checkout, has to be
 deleted before that. With a blocking finding open the next one is `fix`, twice at most, then the lead's choice and `last`. Without one it is
-`edit` if the code changed since the last review, and none if it did not. None is due either, after a clean review or after a `fix`, for a change
+`edit` if the code changed since the last review, and none if it did not or only generated files did. None is due either, after a clean review or after a `fix`, for a change
 of up to 100 written lines since then. What that `fix` left open then stays on the record as open. A review is still due for a unit with a
 `**Critical:**` line or of `**Kind:** contract`, for a change to the paths of `contract` or to those of a specialist who has not seen the unit, for
 the first fix of a finding, and after a way out was chosen. A unit set aside after its `last` review and taken up again gets two new fix checks. A review

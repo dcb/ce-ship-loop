@@ -282,6 +282,22 @@ def test_a_small_edit_after_a_clean_review_needs_no_reader(project):
     project.land("U4")
 
 
+def test_a_change_of_generated_files_alone_needs_no_reader(project):
+    """In a contract, where every other late edit is read. Here another unit's contract changed the same generated file."""
+    with (project.repo / "ship.toml").open("a") as out:
+        out.write('contract = ["api", "x.gen"]\n')
+    project.commit("settings", {".gitattributes": "*.gen linguist-generated\n", "x.gen": "one\n"})
+    project.start()
+    project.open("U1", api="bread\n")
+    (project.path / "x.gen").write_text("one bread\n")
+    project.review("U1", args=["--contract"])
+    project.write(api="breads\n")
+    assert project.land("U1", "--contract", code=1)["kind"] == "contract"
+    project.write(api="bread\n")
+    (project.path / "x.gen").write_text("one bread and soup\n")
+    project.land("U1", "--contract")
+
+
 def test_a_design_review_comes_first_where_the_plan_names_one(project):
     text = (project.repo / "plan.md").read_text().replace("Write the table.", "**Design review:** required\n\nWrite the table.")
     project.commit("plan", {"plan.md": text})
