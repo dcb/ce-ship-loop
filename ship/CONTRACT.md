@@ -14,13 +14,14 @@ stops and lists them.
 |---|---|---|
 | `ship plan PLAN` | anyone | Check that the plan can be built in order; list units over the planned size |
 | `ship start PLAN [--branch B] [--base COMMIT]` | lead | Open a run. `--base` is the run's start commit, default the branch tip |
-| `ship next [UNIT]` | lead | Without a unit: what can start, and why the rest cannot. With one: make its checkout, run setup, print its plan text and the requirements it cites |
+| `ship next [UNIT]` | lead | Without a unit: what can start, and why the rest cannot. With one, also one that was set aside: open it, make its checkout, run setup, print its plan text and the requirements it cites |
 | `ship review UNIT [--contract] [--replace ROLE]` | lead | Write the briefs for the review the unit needs now and print one key per reviewer. The tool decides which review that is |
 | `ship review UNIT --exit cut\|change\|builder\|set-aside --reason R` | lead | Choose the way out when both fix checks are used and a blocking finding is open: `cut`, `change` or `builder`. `set-aside` is offered once the last check has failed too. It is accepted at any time with a reason, for example to wait for an answer or for an open unit that is no longer in the plan, but never suggested before that |
 | `ship submit --key KEY FILE` | reviewer | Hand in a result (section 4) |
 | `ship commit UNIT --message-file F [--contract]` | builder | Rebase, check, commit. `--contract` commits only the unit's contract and does not finish the unit |
 | `ship commit --lead --reason R --message-file F PATH...` | lead | Commit named plan, status or process files. The run's plan file alone needs no project check, only a plan that can be built in order |
 | `ship area AREA` / `ship area --step` | lead | Run and record an area check or the end-of-step check. A step check that passes closes the run, unless something was committed or changed meanwhile |
+| `ship status UNIT` | anyone | One unit, read-only: its state (not started, open and what it waits for, set aside and why, committed), its open findings in full, its plan text and the requirements it cites. This is how a builder reads its unit |
 | `ship status [--close REASON]` | anyone | Progress, open findings, test minutes, postponed tests, the folder of the instructions this run follows, and installed files that were edited. `--close` ends a run that will not be finished |
 | `ship upgrade VERSION` | lead | Move the run to another installed version while no unit is open |
 
