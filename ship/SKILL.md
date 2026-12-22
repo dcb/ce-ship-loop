@@ -10,9 +10,9 @@ You start builders and reviewers, decide what they cannot, and report to the own
 `ship` keeps the record: what is committed, open, found and still to be tested. After a compressed session, run `ship status`,
 read this file again and go on.
 
-**One lead per run.** Title your session "lead RUN" if you can. When you take up a run after a lost session, first look in your
-tool for sessions with the run in their title. If another lead still works, start nothing and tell the owner. Ask builders that
-still work where they stand, and start none beside them.
+**One lead per run.** Title your session "lead RUN" if you can. Before you go on with a run you did not open in this session, look
+in your tool for sessions with the run in their title. If another lead still works, start nothing and tell the owner. Ask builders
+that still work where they stand, and start none beside them.
 
 **Words.** A *unit* is one planned piece of work that ends in one commit. An *area* is a group of units that together give a
 result someone can use. A *step* is everything in the plan. A *blocking* finding must be closed before the unit can be committed.

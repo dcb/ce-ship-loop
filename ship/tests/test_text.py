@@ -35,12 +35,12 @@ def commands(text):
     prose = re.sub(r"^```.*?\n.*?^```", "", text, flags=re.S | re.M)
     spans = [span for part in re.split(r"\n\s*\n", prose) for span in re.findall(r"`([^`]+)`", part)]
     lines = [line for block in blocks for line in block.splitlines()] + spans
-    single = [command for line in lines for command in re.split(r"&&|\|\||;|\s\|\s", line)]
+    single = [command for line in lines for command in re.split(r"&&?|\|\||;|\s\|\s", line)]
     return [command.split() for command in single if re.match(r"\s*ship\s", command)]
 
 
 def options_in(words):
-    return {option for word in words for option in re.findall(r"^--?[a-z][a-z-]*", word)}
+    return {option for word in words for option in re.findall(r"^\[?(--?[A-Za-z][A-Za-z-]*)", word)}
 
 
 def known():
@@ -105,8 +105,8 @@ def test_what_these_tests_are_there_to_catch():
     assert wrong_commands("Run `ship --run RUN --json status`, then `ship review U1 --exit cut --reason R`.", tool) == []
     assert wrong_commands("Run `ship finish U1`.", tool) == ["ship finish U1"]
     assert wrong_commands("```\nship status --all\n```", tool) == ["ship status --all"]
-    assert wrong_commands("Run `ship status -x`.", tool) == ["ship status -x"]
-    assert wrong_commands("Run `ship status && ship finish U1`.", tool) == ["ship finish U1"]
+    assert wrong_commands("Run `ship status -x`, `ship status [-Q]`.", tool) == ["ship status -x", "ship status [-Q]"]
+    assert wrong_commands("Run `ship status && ship finish U1 & ship end`.", tool) == ["ship finish U1", "ship end"]
     assert wrong_commands("Run `cd there; ship finish U1 | tail`.", tool) == ["ship finish U1"]
     assert wrong_commands("Run `ship status --json`.", tool) == ["ship status --json"]  # it goes before the command
     assert wrong_commands("Run `ship commit U1\n--force`.", tool) == ["ship commit U1 --force"]

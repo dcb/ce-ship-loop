@@ -55,6 +55,7 @@ there.
    least sure of first.
 2. Then count the written lines: code, tests and fixtures, without generated files. If the unit will pass 1,500, finish this piece
    so that it is useful on its own, and leave the rest. Your report names what is left, and the lead plans it as a new unit.
+3. Otherwise build the rest piece by piece, each with its test.
 
 **Tests while you build.** Run the tests of the packages and screens you change, the unit's own acceptance tests, and lint. Choose
 the narrowest run that answers your question, and do not repeat it on unchanged code. Leave the project's full checks and the
@@ -80,7 +81,7 @@ see a clearly better way:
    unbroken again. A bug whose test you saw fail before the fix needs no second proof. Nothing else asks for faults on purpose.
 2. **Read your whole diff** as a reviewer would, new files included. Remove what the unit does not need.
 3. **Answer each question of the checklist** with the place in the code or the test that settles it, or with why it does not
-   apply. "Probably" means that you have not looked. Fix what you find.
+   apply. "Probably" means that you have not looked. Fix what you find, and run the tests of what you changed again.
 
 ## 5. Report to the lead, and stop
 
@@ -107,7 +108,7 @@ key reaches you, tell the lead and do not use it.
 4. If a finding is wrong, show it with a test, or with a comment at that place that gives the reason. The next reviewer sees only
    the code, not your report.
 5. Fix only blocking findings. The others are on the record, and the lead decides about them.
-6. Report as in section 5, with one line for each finding instead of each requirement.
+6. Report as in section 5, with one line for each finding instead of each requirement. For a contract say "contract ready" again.
 
 If you are the new builder for a last attempt, start from the one failing case the lead gave you. Understand why the earlier fixes
 did not hold before you change anything.
