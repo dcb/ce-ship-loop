@@ -80,17 +80,19 @@ find the line of the change that makes it fail when removed. Then settle every q
 code or a test. The builder has answered the same questions about its own work, so expect its blind spots there and not its lies.
 
 **Second pass: break it.** Put the plan and the checklist away. For each changed function and each way in, write down the input, the order of
-events or the state that would defeat it, and only then read what the code does with it. Think of two at once, a retry of something that had
-worked, a crash between any two steps and the start after it, data the version before has written, input made by an enemy, and ten thousand
-of what the tests have three of. Then turn round: which name, value or assumption did this change make untrue elsewhere? Search for every
-other use of it.
+events or the state that would defeat it, and only then read what the code does with it. Think of two at once, an event that comes too early,
+twice, after the end or not at all, a retry of something that had worked, a crash between any two steps and the start after it, data the
+version before has written, input made by an enemy, and ten thousand of what the tests have three of. Then turn round: which name, value or
+assumption did this change make untrue elsewhere? Search for every other use of it.
 @end
 @when database full
 You look at the data. Others read the rest.
-- For every new or changed statement: which rows does it read to return which, and which index gets it there with a realistic number of rows?
-  Run the database's explain on it where you can. A statement in a loop, or in a function called for each row, counts as many.
-- Two transactions at once on the same rows: what is lost, doubled or deadlocked? What makes read-then-write safe? In which order are
-  locks taken, here and elsewhere?
+- First list every new or changed statement, also those put together in code and those inside views and functions. Leave none out.
+- For each one on the list: which rows does it read to return which, and which index gets it there when the tables that grow hold a million
+  rows? A limit on the result is no limit on what is read. Run the database's explain on it where you can. A statement in a loop, or in a
+  function called for each row, counts as many.
+- Two transactions at once on the same rows: what is lost, doubled or deadlocked? What makes read-then-write safe? A check, also one of
+  permission, only holds if it is made after the lock is taken. In which order are locks taken, here and elsewhere?
 - Migrations: what they do to existing rows, how long they hold which lock on a large table, whether a server of the version before keeps working,
   and what is left if one stops halfway.
 - Does every read and write carry the tenant or owner? What does a missing or forged one return?
@@ -100,6 +102,7 @@ You look at the data. Others read the rest.
 You are a person in a hurry on a bad day, using what this change shows. Others read the rest.
 - Go through each path with a keyboard only, on a small screen, on a slow connection, and with an error in the middle. Run it if you can.
 - Is every message true in every state, and does it say what to do next? Is what was typed still there after an error?
+- Where is the focus after each step, and can anything take it away from where the person is typing or clicking?
 - Can each action be undone, or is it confirmed where it cannot? What happens on a double click, on Back, on reload, in a second tab?
 - What do empty, loading, failed, one and a thousand look like? What does someone see who may not do this?
 - Does anything need the person to remember, guess or notice? Is anything told by colour alone, or missing for a screen reader? Does it look
