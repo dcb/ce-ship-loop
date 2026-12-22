@@ -459,7 +459,25 @@ expect RESOLVED 0 -- versions_resolve --role orchestrator
 [ "$(jget "['target']['providerInstanceId']")" = second ] || fail "a newer version beats the account order"
 expect RESOLVED 0 -- versions_resolve --role builder
 [ "$(jget "['target']['providerInstanceId']")" = first ] || fail "the order must not admit an account that cannot run the task"
+# An account without the wanted effort does not hide one that has it. A newer version without it is refused, not replaced by an older one.
+cat >"$WORK/efforts.json" <<'EOF'
+{"inheritedProviderInstanceId":"first","providers":[
+ {"providerInstanceId":"first","driverKind":"codex","canRunChildTask":true,"canRunCrossProviderChildTask":true,"models":[{"id":"gpt-8-astra","options":[{"id":"reasoningEffort","values":["low"]}]},{"id":"gpt-9-sol"}]},
+ {"providerInstanceId":"second","driverKind":"codex","canRunChildTask":true,"canRunCrossProviderChildTask":true,"models":[{"id":"gpt-8-astra","options":[{"id":"reasoningEffort","values":["low","high"]}]},{"id":"gpt-8-sol","options":[{"id":"reasoningEffort","values":["high"]}]}]}]}
+EOF
+expect ACCOUNTS 0 -- invoke accounts first second
+expect SET 0 -- invoke set --harness t3 --role builder --model codex:astra@high --model codex:astra@low --model codex:sol@high
+efforts_resolve() { invoke resolve --harness t3 --role builder --roster "$WORK/efforts.json" "$@"; }
+expect RESOLVED 0 -- efforts_resolve
+[ "$(jget "['target']")" = "{'model': 'gpt-8-astra', 'options': {'reasoningEffort': 'high'}, 'providerInstanceId': 'second'}" ] || fail "the account with the effort should win: $LAST_OUT"
+expect RESOLVED 0 -- efforts_resolve --step 2
+[ "$(jget "['target']['providerInstanceId']")" = first ] || fail "the order decides when both accounts have the effort"
+expect NO_MATCH 1 -- efforts_resolve --step 3
+[ "$(jget "['search']")" = sol ] && [ "$(jget "['model']")" = gpt-9-sol ] || fail "a refused effort should name the search and the model"
+expect ACCOUNTS 0 -- invoke accounts excluded first
 expect RESET 0 -- invoke reset
+expect RESOLVED 0 -- invoke resolve --harness t3 --role exceptional --roster "$WORK/efforts.json"
+expect REFUSED 1 -- invoke resolve --harness t3 --role exceptional --step 2 --roster "$WORK/efforts.json"   # a second choice is the owner's to set
 expect SHOWN 0 -- invoke show
 [ "$(jget "['accounts']")" = "['excluded', 'first']" ] || fail "reset of the mapping should keep the account order"
 expect SYNTAX 1 -- invoke accounts first first

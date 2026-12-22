@@ -18,7 +18,7 @@ Use the planning skill you have, or write the draft yourself. It must settle:
 - what someone can do afterwards that they cannot do now, and what is not part of it
 - the requirements, each a list item with a number: `- R3. An order keeps the price it was placed at.`
 - the decisions that several units rely on, each with its reason
-- what the code already has for this. Read it before you plan something new
+- what the code already has for this
 
 Say what must be true, not how the code is written inside.
 
@@ -39,8 +39,7 @@ If a plan is already approved, keep its requirements, acceptance and unit number
 - **A unit that would need a database, a usability and a security reviewer** is too broad. Cut it.
 - **An area** is a small group of units that ends in something a person can use or see. When it is finished, everything in it is
   tested together. Keep areas small, because faults between units show up only then.
-- **Dependencies** name each unit that must be committed first, and no others. Every dependency you leave out lets more be built
-  at once. Every one you forget stops a builder.
+- **Dependencies** name each unit that must be committed first, and no others.
 
 ## 3. Write each unit
 
@@ -115,4 +114,4 @@ question of scope is open, it is the owner's.
 
 Run `ship plan PLAN` once more, and commit the plan on the build branch. Then tell the owner, in plain words: what will work after
 each area, what is not included, and the decisions you need from them, each with your recommendation. The name of a thing first,
-its code in brackets after it. Then stop. The build starts when the owner says so, with `../ship/SKILL.md`.
+its code in brackets after it. The build starts when the owner says so, with `../ship/SKILL.md`.

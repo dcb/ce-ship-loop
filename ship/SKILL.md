@@ -5,12 +5,14 @@ description: Lead the build of a plan, unit by unit, with separate builders and 
 
 # Lead a build
 
-You start builders and reviewers, decide what they cannot, and report to the owner. You do not write a unit's code and do not
-review it.
+You start builders and reviewers, decide what they cannot, and report to the owner. You neither write nor review a unit's code.
 
 `ship` keeps the record: what is committed, open, found and still to be tested. After a compressed session, run `ship status`,
-read this file again and go on. After a lost one, also look in your tool for the sessions with the run in their title, and ask the
-builder of each open unit where it stands.
+read this file again and go on.
+
+**One lead per run.** Title your session "lead RUN" if you can. When you take up a run after a lost session, first look in your
+tool for sessions with the run in their title. If another lead still works, start nothing and tell the owner. Ask builders that
+still work where they stand, and start none beside them.
 
 **Words.** A *unit* is one planned piece of work that ends in one commit. An *area* is a group of units that together give a
 result someone can use. A *step* is everything in the plan. A *blocking* finding must be closed before the unit can be committed.
@@ -22,7 +24,8 @@ a single test stay, and nobody raises them. When `ship` refuses, do what its `Ne
 
 ## 1. Open the run, or go on with it
 
-1. `ship status` shows the open run. If there is one, go to section 2.
+1. `ship status` shows the open run. If you were only asked how the build stands, report that and stop. Otherwise go on with the
+   open run in section 2.
 2. If there is none, go to the checkout of the build branch. If the plan describes a sequence or a hold in prose, turn each real
    one into a dependency, drop the rest and commit that. Then run `ship plan PLAN` and `ship start PLAN`. Units already committed
    for this plan count when you give the commit before the first of them: `ship start PLAN --base COMMIT`.
@@ -38,17 +41,16 @@ Repeat until the run is closed:
 1. Run `ship status` and look at what your agents have reported.
 2. First move open units on: findings to their builders, finished work to review, clean units to commit.
 3. Then run the area checks that are due.
-4. Then start new units, as many as `ship` allows. It goes by the dependencies, so any unit it offers may start. Take first the
-   one most others wait for.
+4. Then start new units, as many as `ship` allows. Any unit it offers may start. Take first the one most others wait for.
 
-**Waiting.** Start agents and long commands so that your tool wakes you when they end, then end your turn. Do not sleep, and do
-not ask for status in a loop. Run `ship area` in the background.
+**Waiting.** Start agents and long commands so that your tool wakes you when they end, then end your turn. Do not sleep or ask for
+status in a loop. Run `ship area` in the background.
 
 **Stopping** is right only when the run is closed, or when everything left waits for the owner.
 
 ## 3. Start a unit
 
-1. `ship next U12` makes the unit's own checkout and prints its text.
+1. `ship next U12` makes the unit's own checkout.
 2. Choose the account and model for the role `builder` as `../ship-models/SKILL.md` says under "Choose an agent".
 3. Start one new session, titled "U12 builder RUN", with this message, filled in:
 
@@ -63,11 +65,10 @@ The builder comes back with one of these:
 | It says | You do |
 |---|---|
 | Design ready | `ship review U12`. Pass the findings on, and the builder builds with them: a design is reviewed once. Blocking ones stay open until the lead reviewer of the full review closes them |
-| Contract ready | `ship review U12 --contract`. When it is clean, tell the builder to commit the contract and go on with the rest at once. If the plan keeps a list of contract commits, add this one (section 6). Units that build on it can then start. If a committed contract has to change, it takes the same way again, and you tell the builders of open units that use it |
+| Contract ready | `ship review U12 --contract`. Blocking findings go to the builder, then the same command again, until it is clean. Then the builder commits the contract and goes on at once, and units that build on it can start. If the plan lists contract commits, add this one (section 6). A committed contract changes the same way, and you tell the builders of open units that use it |
 | Ready for review | Section 4 |
 | This will get too large. This piece works, that part is left | Put the rest in the plan as a new unit (section 6). Then section 4 for the piece |
 | I must depart from the plan | Decide it (section 7) |
-| Committed | Go on with the round |
 | A service or database is missing or wrong | Put it right, then let the builder go on |
 | The commit check fails and it is not this unit's fault | If it may be chance, such as load or timing, let the builder commit once more. If the same check fails again, or the branch is broken, add a unit that repairs it (section 6) |
 
@@ -77,10 +78,11 @@ The builder comes back with one of these:
 key.
 
 - Start a new session for every reviewer at every review, with the role `reviewer` and a title such as "U12 reviewer lead R2 RUN".
-  Never use the builder's session or an earlier reviewer's.
+  It starts empty: never a copy or fork of yours, the builder's session or an earlier reviewer's.
 - Its message is the printed line and nothing else. Do not say what to look for, what to ignore, or what you think of the code.
-- A key goes only to its own reviewer, in that message. Never write it to a file, and never show it to a builder.
-- Reviewers of the same review work side by side. The builder does not touch the code until all have handed in.
+- The key is no password. It only lets this reviewer hand in this one result, once, so it may stand in the message. It goes to
+  nobody else, into no file, and never to a builder.
+- Reviewers of the same review work side by side.
 
 When all have handed in, `ship status` shows what is open:
 
@@ -93,7 +95,7 @@ When all have handed in, `ship status` shows what is open:
   new unit.
 
 You cannot overrule a finding. If the builder shows that one is wrong, the reviewer of the fix closes it. The lead reviewer is the
-last to read a unit's change. You do not read it again.
+last to read a unit's change.
 
 ## 5. When findings do not go away
 
@@ -103,23 +105,20 @@ is open after the second, choose one way out and say why:
 | Way out | When | What happens |
 |---|---|---|
 | `ship review U12 --exit cut --reason R` | The rest is useful without the failing part | Move the failing part to a new unit (section 6), then the builder takes it out |
-| `ship review U12 --exit change --reason R` | The findings come from one choice in the design | Write the new approach into the unit's text in the plan, in a few sentences, then the same builder makes the change |
+| `ship review U12 --exit change --reason R` | The findings come from one choice in the design | Write the new approach into the unit's text in the plan, then the same builder makes the change |
 | `ship review U12 --exit builder --reason R` | The approach is right and the fixes keep failing | Start one new builder with the role `exceptional`, on another provider than the first. Give it the message of section 3 and the one case that fails |
 
-When the builder reports, run `ship review U12` for one last check. If a blocking finding is still open, set the unit aside, go on
-with the units that do not need it, and tell the owner:
+When the builder reports, run `ship review U12` for one last check. If a blocking finding is still open, set the unit aside with
+`ship review U12 --exit set-aside --reason R`, go on with the units that do not need it, and tell the owner.
 
-`ship review U12 --exit set-aside --reason R`
-
-This also works at any other time, for a unit that has to wait for the owner's answer. `ship next U12` takes a unit up again with
-its work. If the owner drops it, take it out of the plan, because the step cannot be checked while a planned unit is missing.
+Setting aside also works at any other time, for a unit that has to wait for the owner's answer. `ship next U12` takes a unit up
+again with its work. If the owner drops it, take it out of the plan, because the step cannot be checked while a planned unit is
+missing.
 
 ## 6. Change the plan
 
 You may add, split and correct units yourself as long as the requirements stay the same. Edit the plan in the checkout the run was
-started from, then commit it:
-
-`ship commit --lead --reason R --message-file F docs/plan.md`
+started from, then commit it with `ship commit --lead --reason R --message-file F docs/plan.md`.
 
 `ship` reads only the committed plan, and reviewers judge a unit by its text there. So commit the change before the review of a
 unit it touches. A commit of the plan file alone does not run the project's check, so a repair can be planned while the branch is
@@ -129,7 +128,8 @@ broken.
 - When you move work out of a unit, move its requirements and test scenarios too, and say in the old unit what it no longer
   covers.
 - Every unit that needs the moved part must now depend on the new unit.
-- A repair after a failed area check belongs to that area. After a failed step check, to the area where the fault is.
+- A repair after a failed area check belongs to that area. After a failed step check, to the area where the fault is. If every
+  place in `open_units` holds a unit that waits, set one aside and take it up again after the repair.
 
 ## 7. Decide, or ask the owner
 
@@ -141,7 +141,6 @@ is: in `--reason`, or in the unit's text in the plan.
 
 When a builder must depart from the plan:
 
-- Requirements, stored data and interfaces of other units stay the same: agree. The builder names it in the commit message.
 - Stored data or an interface another unit uses would change: get one second opinion first, from a new session with the role
   `alternate-reviewer`, or `reviewer` if no other provider is free. Give it the unit's text, the proposal and the question. Then
   decide, and write it into the unit's text.
@@ -160,19 +159,19 @@ Work the plan asks for after a unit's commit, such as a receipt or a check of th
 - If the code failed, add one unit that fixes it to the plan. Do not repeat the check before that unit is committed.
 
 When every unit is committed and every area has passed, tell the owner in one line that the long check of the step starts, and run
-`ship area --step` without waiting for an answer. A pass closes the run. After that:
+`ship area --step` without waiting for an answer. If something was committed meanwhile, a pass leaves the run open: go on with the
+round. When `ship` says that the run is closed:
 
-1. **Mutation testing**, if the project's step check includes it, broke code on purpose and lists what no test noticed. It runs
-   only there, and it has no score to reach. Sort the list once. Gaps that matter become tests, all in one unit of the next plan,
-   which runs only those faults again. Record the harmless ones there too, so that nobody sorts them again. If it has found no
-   product bug and no gap that matters in two steps in a row, recommend in your report to remove it.
+1. **Mutation testing**, if the project's step check includes it, lists faults that no test noticed. It runs only there, with no
+   score to reach. Sort the list once. Gaps that matter become tests, all in one unit of the next plan, which runs only those
+   faults again. Record the harmless ones there too. If it has found no product bug and no gap that matters in two steps in a row,
+   recommend in your report to remove it.
 2. **Lessons.** Look through the blocking findings once. A kind that came back in several units becomes a check in the project, as
    a unit of the next plan. If no check can catch it, propose a question for `checklist.md`, and the one it replaces, in your
    report. Do not change skills or process while a run is open.
-3. Report to the owner.
 
 If a run will not be finished, end it with `ship status --close REASON`. `ship upgrade VERSION` moves the run to another installed
-version. Use it when the owner asks, or when a newer version fixes something that holds you up.
+version. Use it when the owner asks, or when it fixes something that holds you up.
 
 ## 9. When an agent fails
 
@@ -180,10 +179,11 @@ version. Use it when the owner asks, or when a newer version fixes something tha
   message of section 3. The checkout still holds the work, and `ship` the findings.
 - **A reviewer ended without a result, reached its account's limit, or its key was lost or reached someone else:**
   `ship review U12 --replace ROLE`, with the reviewer's role in that review, such as `lead`. Start a new session with the new
-  brief and key. Never pass the old key on.
+  brief and key.
 - **An agent refuses the task:** do not reword the task to get around it. Give it once to another provider and tell the owner in
   your next report. For a builder, take the role `exceptional`. If that one refused, take the next choice of the role. For a
-  reviewer, use `--replace`, then the role `alternate-reviewer`. If the second one refuses too, set the unit aside.
+  reviewer, use `--replace`, then the role `alternate-reviewer`. If there is no next choice, or it refuses too, set the unit
+  aside.
 - **A builder's account has reached its limit:** choose again without it, as `../ship-models/SKILL.md` says, and start a new
   session that goes on where the old one stopped. If no account is left, tell the owner when the first one is free again, and go
   on then.

@@ -25,32 +25,28 @@ LIMITS = {
     "questions of the checklist": r"\b(?:12|twelve)\b(?=[ -]questions?)",
 }
 MODEL = re.compile(
-    r"\b(?:claude|opus|sonnet|haiku|fable|gpt|sol|terra|luna|astra|gemini|neon|carbon|grok|glm)(?:[ -][a-z]+)?[ -]?v?\d", re.I
+    r"\b(?:(?:claude|opus|sonnet|haiku|fable|gpt|sol|terra|luna|astra|gemini|neon|carbon|grok|glm)(?:[ -][a-z]+)?[ -]?v?\d|o\d\b)", re.I
 )
 
 
 def commands(text):
-    """Every `ship ...` in a code span or on a line of a code block."""
+    """Every `ship ...` in a code span or on a line of a code block, also one that follows another command there."""
     blocks = re.findall(r"^```.*?\n(.*?)^```", text, re.S | re.M)
     prose = re.sub(r"^```.*?\n.*?^```", "", text, flags=re.S | re.M)
     spans = [span for part in re.split(r"\n\s*\n", prose) for span in re.findall(r"`([^`]+)`", part)]
     lines = [line for block in blocks for line in block.splitlines()] + spans
-    return [line.split() for line in lines if re.match(r"\s*ship\s", line)]
+    single = [command for line in lines for command in re.split(r"&&|\|\||;|\s\|\s", line)]
+    return [command.split() for command in single if re.match(r"\s*ship\s", command)]
 
 
 def options_in(words):
-    return {option for word in words for option in re.findall(r"^\[?(--[a-z][a-z-]*)", word)}
+    return {option for word in words for option in re.findall(r"^--?[a-z][a-z-]*", word)}
 
 
 def known():
-    """{command: its options}, from the tool. A command it does not have yet comes from the contract's table."""
-    rows = re.findall(r"^\| (`ship .*?) \| \w+ \|", (SHIP / "CONTRACT.md").read_text(encoding="utf-8"), re.M)
-    found = {}
-    for words in commands("\n\n".join(rows)):
-        found.setdefault(words[1], set()).update(options_in(words))
-    top = ship.parser()
-    sub = next(a for a in top._actions if isinstance(a, argparse._SubParsersAction))
-    return found | {name: {o for a in p._actions for o in a.option_strings} for name, p in sub.choices.items()}
+    """{command: its options}, from the tool."""
+    sub = next(a for a in ship.parser()._actions if isinstance(a, argparse._SubParsersAction))
+    return {name: {o for a in p._actions for o in a.option_strings} for name, p in sub.choices.items()}
 
 
 def wrong_commands(text, tool):
@@ -109,9 +105,12 @@ def test_what_these_tests_are_there_to_catch():
     assert wrong_commands("Run `ship --run RUN --json status`, then `ship review U1 --exit cut --reason R`.", tool) == []
     assert wrong_commands("Run `ship finish U1`.", tool) == ["ship finish U1"]
     assert wrong_commands("```\nship status --all\n```", tool) == ["ship status --all"]
+    assert wrong_commands("Run `ship status -x`.", tool) == ["ship status -x"]
+    assert wrong_commands("Run `ship status && ship finish U1`.", tool) == ["ship finish U1"]
+    assert wrong_commands("Run `cd there; ship finish U1 | tail`.", tool) == ["ship finish U1"]
     assert wrong_commands("Run `ship status --json`.", tool) == ["ship status --json"]  # it goes before the command
     assert wrong_commands("Run `ship commit U1\n--force`.", tool) == ["ship commit U1 --force"]
     assert list(repeated_limits({"a": "at most 1,500 lines", "b": "past 1500"})) == ["written lines at which a unit is split"]
     assert repeated_limits({"a": "at most 1,500 lines, never 1,500"}) == {}
-    assert all(MODEL.search(name) for name in ("claude-opus-9", "Opus 9.1", "gpt-9", "Sonnet 9", "gemini 9"))
+    assert all(MODEL.search(name) for name in ("claude-opus-9", "Opus 9.1", "gpt-9", "Sonnet 9", "gemini 9", "o4-mini"))
     assert not MODEL.search("Claude, `ship-models` and section 2")

@@ -8,7 +8,7 @@ description: Find the cause of a bug and explain it before anything is changed, 
 The bug is in the message or the arguments. The result is an explanation and a proposal, not a change.
 
 If the arguments contain `mode:pipeline`, read `pipeline-mode.md` beside this file as well. It says what replaces step 5. Builders
-of the `ship` process do not need this skill, because their own text covers fixes.
+of the `ship` process have this in their own text.
 
 ## 1. See it fail, then trace it
 

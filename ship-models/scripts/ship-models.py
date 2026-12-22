@@ -76,7 +76,7 @@ DEFAULTS = {
         "reviewer": ["claudeAgent:opus"],
         "alternate-reviewer": ["codex:astra@high"],
         "scout": ["claudeAgent:haiku", "claudeAgent:sonnet"],
-        "exceptional": ["codex:astra@high", "claudeAgent:fable"],
+        "exceptional": ["codex:astra@high"],
     },
 }
 
@@ -482,24 +482,15 @@ def _option_values(opt: dict) -> list:
     return [v.get("id", v.get("value")) if isinstance(v, dict) else v for v in opt.get("values") or []]
 
 
-def t3_options(model: dict, effort: str | None, alias: str) -> dict:
-    """Map an effort to the model's option, refusing when the model lists options but none accepts it."""
-    opts = model.get("options")
+def t3_options(model: dict, effort: str | None) -> dict | None:
+    """The model's option for an effort, or None when it has none for it."""
     if effort is None:
         return {}
-    if not opts:
-        # A requested effort that cannot be applied must not vanish silently.
-        refuse("NO_MATCH", "model %s lists no options, so effort %r cannot be applied; re-run orchestrator_capabilities with search=%s." % (model.get("id"), effort, alias), alias=alias, effort=effort, model=model.get("id"))
+    opts = model.get("options")
     for opt in opts if isinstance(opts, list) else []:
         if isinstance(opt, dict) and opt.get("id") in T3_EFFORT_OPTION_IDS and effort in _option_values(opt):
             return {opt["id"]: effort}
-    refuse(
-        "NO_MATCH",
-        "model %s lists options but none accepts effort %r." % (model.get("id"), effort),
-        alias=alias,
-        effort=effort,
-        model=model.get("id"),
-    )
+    return None
 
 
 def t3_target(entry: str, roster_path: str | None, without: list) -> tuple[dict, str, list]:
@@ -537,14 +528,22 @@ def t3_target(entry: str, roster_path: str | None, without: list) -> tuple[dict,
         candidates.extend((prov, m) for m in entries
                           if not m.get("disabledReason") and match(leaf_of(m["id"])))
     if candidates:
-        # The newest version wins. For equal ones the owner's account order decides, then the catalog's.
+        # The newest version wins. Of the accounts that offer it with the effort, the owner's order decides, then the catalog's.
         prov, model = max(candidates, key=lambda pair: (
-            version_key(pair[1]["id"]), -rank.get(pair[0]["providerInstanceId"], len(rank))))
-        return {
-            "providerInstanceId": prov["providerInstanceId"],
-            "model": model["id"],
-            "options": t3_options(model, effort, alias),
-        }, model["id"], unknown
+            version_key(pair[1]["id"]), t3_options(pair[1], effort) is not None, -rank.get(pair[0]["providerInstanceId"], len(rank))))
+        options = t3_options(model, effort)
+        if options is None:  # a requested effort must not vanish silently
+            refuse(
+                "NO_MATCH",
+                "no usable account lists effort %r for model %s. Re-run orchestrator_capabilities with search=%r, save it, and pass that file."
+                % (effort, model["id"], alias),
+                driver=driver,
+                alias=alias,
+                search=alias,
+                effort=effort,
+                model=model["id"],
+            )
+        return {"providerInstanceId": prov["providerInstanceId"], "model": model["id"], "options": options}, model["id"], unknown
     refuse(
         "NO_MATCH",
         "no eligible %s instance lists a model for alias %r%s. Re-run orchestrator_capabilities with search=%r, save it, and pass that file."

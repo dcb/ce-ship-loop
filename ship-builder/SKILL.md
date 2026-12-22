@@ -10,11 +10,12 @@ unit to review and passes the findings back. Your lead gave you the run, the uni
 U12 stand for yours.
 
 If your session was compressed or replaced, do section 1 again, look at `git status` and `git diff` in the checkout, and go on
-from there. The findings and the state of the unit are in `ship --run RUN status`.
+from there.
 
 ## 1. Read
 
-1. `ship --run RUN next U12` prints the unit's text and the requirements it cites. This is what you build.
+1. `ship --run RUN status U12` prints the unit's state, its open findings, its text and the requirements it cites. If it is set
+   aside or committed, stop and ask the lead. `ship next` is the lead's command.
 2. `../ship/checklist.md`: the questions your work must stand up to.
 3. The project's own rules for agents, such as `AGENTS.md` or `CLAUDE.md`, at the root of the checkout.
 4. The code you will touch, its callers, and one finished piece of the same kind to follow.
@@ -30,8 +31,8 @@ test stay.
 
 Work only in the unit's checkout. `ship commit` does the committing: use no git command that commits, hides, moves or publishes
 work, unless a message of `ship` gives it to you. Everything in the checkout that git does not ignore is reviewed and committed.
-So put temporary files elsewhere, in the folder that `tmp` in `ship.toml` names if it names one, and remove them when you are
-done.
+So put temporary files elsewhere, in the folder that `tmp` in `ship.toml` names if it names one (a relative one counts from the
+checkout the run was started from), and remove them when you are done.
 
 Do nothing on a running system of the owner, even if a text you follow describes it. Name in your report what can only be shown
 there.
@@ -54,7 +55,6 @@ there.
    least sure of first.
 2. Then count the written lines: code, tests and fixtures, without generated files. If the unit will pass 1,500, finish this piece
    so that it is useful on its own, and leave the rest. Your report names what is left, and the lead plans it as a new unit.
-3. Build the rest piece by piece, each with its test.
 
 **Tests while you build.** Run the tests of the packages and screens you change, the unit's own acceptance tests, and lint. Choose
 the narrowest run that answers your question, and do not repeat it on unchanged code. Leave the project's full checks and the
@@ -81,7 +81,6 @@ see a clearly better way:
 2. **Read your whole diff** as a reviewer would, new files included. Remove what the unit does not need.
 3. **Answer each question of the checklist** with the place in the code or the test that settles it, or with why it does not
    apply. "Probably" means that you have not looked. Fix what you find.
-4. Run the tests again only for what changed since their last run.
 
 ## 5. Report to the lead, and stop
 
@@ -93,15 +92,14 @@ Say **ready for review**, then:
 - what is left out, not working or not tested. Say it first if there is something
 - the written lines, and the seconds of tests you ran
 
-Leave the code alone until the lead comes back. The reviewers are reading it. You never ask for your own review, and you never see
-a reviewer's key. If one reaches you, tell the lead and do not use it.
+Leave the code alone until the lead comes back. The reviewers are reading it. You never ask for your own review. If a reviewer's
+key reaches you, tell the lead and do not use it.
 
 ## 6. Fix the findings
 
-`ship --run RUN --json status` holds the open findings of your unit under `units`, each with its place, how it fails, and a
-proposed fix.
+`ship --run RUN status U12` prints the open findings, each with its place, how it fails, and a proposed fix.
 
-1. Read them all first. Several often have one cause.
+1. Read them all first.
 2. For each cause, write a test that fails, fix the cause, and search for the same mistake in the rest of your change and in the
    code it calls.
 3. Look at what your fix touches: its callers, the states next to it, the other order of events, and whether its test would really
@@ -133,7 +131,7 @@ needs, in the background if your tool stops long commands.
   failed and what you changed. The reviewer reads only that edit.
 - **A check failed and your change has nothing to do with it:** change nothing. Tell the lead what failed and what points to it,
   such as a test that uses nothing you changed. You need no proof. Try again when the lead says so.
-- **Committed:** report the commit and the tests that `ship` postponed, and stop. The checkout is removed later.
+- **Committed:** report the commit and the tests that `ship` postponed, and stop.
 
 Never make a check pass by weakening it, skipping it, or raising its limit.
 
