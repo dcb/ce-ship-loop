@@ -124,7 +124,7 @@ words, and where you departed from the plan. Add the lines that the project's ru
 It puts your work on top of the build branch, runs the project's check on exactly that code, and commits. Give it the time it
 needs, in the background if your tool stops long commands.
 
-- **Refused:** the message says what is missing. Do what `Next:` says.
+- **Refused:** the message says what is missing. Do what `Next:` says. If there is no `Next:`, tell the lead.
 - **Conflict:** your work is saved. Bring the conflict into the checkout with the command given, resolve it so that both changes
   keep their meaning, and run the tests of these files. Then report "ready for review: conflict resolved". The reviewer reads only
   that.
