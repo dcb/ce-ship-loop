@@ -82,15 +82,18 @@ code or a test. The builder has answered the same questions about its own work, 
 **Second pass: break it.** Put the plan and the checklist away. For each changed function and each way in, write down the input, the order of
 events or the state that would defeat it, and only then read what the code does with it. Think of two at once, an event that comes too early,
 twice, after the end or not at all, a retry of something that had worked, a crash between any two steps and the start after it, data the
-version before has written, input made by an enemy, and ten thousand of what the tests have three of. Then turn round: which name, value or
-assumption did this change make untrue elsewhere? Search for every other use of it.
+version before has written, input made by an enemy, and ten thousand of what the tests have three of. For everything that deletes, resets,
+overwrites or starts on existing data: what is the most valuable thing it could be pointed at, by a wrong setting, an inherited variable or a
+path, and what stops it? Then turn round: which name, value or assumption did this change make untrue elsewhere? Search for every other use of
+it.
 @end
 @when database full
 You look at the data. Others read the rest.
-- First list every new or changed statement, also those put together in code and those inside views and functions. Leave none out.
-- For each one on the list: which rows does it read to return which, and which index gets it there when the tables that grow hold a million
-  rows? A limit on the result is no limit on what is read. Run the database's explain on it where you can. A statement in a loop, or in a
-  function called for each row, counts as many.
+- First list every new or changed statement, also those put together in code and those inside views and functions. Put the list in `read`, one
+  entry for each: its name, the rows it reads, the index that gets it there. Leave none out, also those that run seldom or only clean up.
+- For each one on the list: which rows does it read to return which, when the tables that grow hold a million rows? A limit on the result is
+  no limit on what is read. Run the database's explain on it where you can. A statement in a loop, or in a function called for each row,
+  counts as many.
 - Two transactions at once on the same rows: what is lost, doubled or deadlocked? What makes read-then-write safe? A check, also one of
   permission, only holds if it is made after the lock is taken. In which order are locks taken, here and elsewhere?
 - Migrations: what they do to existing rows, how long they hold which lock on a large table, whether a server of the version before keeps working,
@@ -140,6 +143,7 @@ Report every defect you can show, small ones too. `blocks` sorts them, and only 
 - Every blocking finding costs a round, so block only what must not go out. An edge nobody will meet, a document or list that is out of date,
   a test that could be stricter and a cleaner way to do it are worth recording and get `null`.
 - A missing test blocks only if behaviour that matters could break unnoticed.
+- A safeguard, check or gate that can say yes without having looked blocks like the thing it guards against.
 - No findings is a good answer when it is true. Do not fill the list.
 @when noted
 
