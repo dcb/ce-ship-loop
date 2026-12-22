@@ -94,8 +94,8 @@ Exit `0` means everything required passed. A postponed check never makes `check`
 ## 3. The run record
 
 `${SHIP_STATE:-~/.local/state/ship}/runs/<run>/record.jsonl` (use an absolute path for `SHIP_STATE`): one JSON object per line, only ever appended to, each with `seq`,
-`at` (UTC) and `event`. Progress is computed from it and from the `Plan-Unit:` trailers of commits after the run's base. A last
-line cut short by a crash is ignored. Briefs, submitted results and check logs are files beside it, named in the events.
+`at` (UTC) and `event`. Progress is computed from it and from the `Plan-Unit:` trailers of commits after the run's base. An
+entry counts once its line is ended, so what a crash cut short is ignored. Briefs, submitted results and check logs are files beside it, named in the events.
 
 | `event` | Fields besides the unit |
 |---|---|
@@ -177,7 +177,9 @@ that has to change after its commit goes the same way a second time.
 added. The checked tree has to be the committed one, so a check during which files changed has failed. `ship commit` moves the unit on top of the
 branch first. On a conflict it saves the builder's work as a commit, names the files and gives the command that brings the conflict into
 the checkout. The next review shows how it was resolved. Where the build branch is checked out, that checkout moves along with it. Edits there stay, and
-a commit that would touch an edited file is refused before the check. No commit may leave a `ship.toml` or a plan that `ship` cannot read.
+a commit that would touch an edited file is refused before the check. A file there that already is as the commit has it is no edit, and one that is
+missing is put back. git finishes such an update also when `ship` is killed, and the next try waits for it. Only if git itself was killed, or the machine went
+down, its `index.lock` stays behind. The refusal then names the file to remove. No commit may leave a `ship.toml` or a plan that `ship` cannot read.
 A lead commit that changes `ship.toml` is checked with the new settings. One of the plan alone is not checked, so that a repair can be planned
 while the branch fails its check. It counts as no passed check for anything.
 
