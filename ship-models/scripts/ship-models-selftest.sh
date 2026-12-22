@@ -269,47 +269,14 @@ SHIP_MODELS_PATH="$NEST" expect SHOWN 0 -- invoke show
 SHIP_MODELS_PATH="$NEST" expect SET 0 -- invoke set --harness openai --role builder --model terra
 [ -f "$NEST" ] || fail "set did not create nested path"
 
-# --------------------------------------------------------------- grep gates (U3–U5)
+# --------------------------------------------------------------- the text names its script and no model version
 SKILLS_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-SLUG_RE='gpt-5\.6-|gpt-6-|GLM-|fable|opus|sonnet|astra|luna|terra'
-for f in \
-  "$SKILLS_ROOT/ship-loop/SKILL.md" \
-  "$SKILLS_ROOT/ship-unit/SKILL.md"
-do
-  [ -f "$f" ] || fail "missing $f"
-  if grep -E "$SLUG_RE" "$f" >/dev/null; then
-    fail "model slug in $f"
-  fi
-done
-if grep -n 'AGENTS.md' "$SKILLS_ROOT/ship-loop/SKILL.md" \
-     "$SKILLS_ROOT/ship-unit/SKILL.md" >/dev/null; then
-  fail "consumer still cites AGENTS.md"
-fi
-spawn_pin_ok() {
-  grep -q 'returned alias as the `Agent`' "$1" \
-    || grep -q 'set the `model` argument of `sessions.create` to that return' "$1"
-}
-for f in ship-loop ship-unit; do
-  path="$SKILLS_ROOT/$f/SKILL.md"
-  grep -q 'ship-models.py' "$path" || fail "$f missing ship-models.py"
-  grep -q 'resolve' "$path" || fail "$f missing resolve"
-  spawn_pin_ok "$path" || fail "$f missing spawn-pin phrase"
-done
-grep -q '^\*\*Critical code\*\*' \
-  "$SKILLS_ROOT/ship-unit/SKILL.md" || fail "ship-unit missing critical-code rule"
-grep -q 'A missing or exhausted role fails closed' "$SKILLS_ROOT/ship-unit/SKILL.md" \
-  || fail "ship-unit missing missing-tier fail-closed"
-grep -q '`alternate-reviewer`, \*\*adversarial\*\*' "$SKILLS_ROOT/ship-unit/SKILL.md" \
-  || fail "ship-unit missing independent (alternate-reviewer) review"
-grep -q 'ship-unit' "$SKILLS_ROOT/ship-loop/SKILL.md" \
-  || fail "ship-loop does not cite ship-unit"
-grep -q 'ship-models.py' "$SKILLS_ROOT/ship-models/SKILL.md" \
-  || fail "ship-models skill missing script name"
-if grep -E "$SLUG_RE" "$SKILLS_ROOT/ship-models/SKILL.md" >/dev/null; then
+grep -q 'ship-models.py' "$SKILLS_ROOT/ship-models/SKILL.md" || fail "ship-models skill missing script name"
+if grep -E 'gpt-5\.6-|gpt-6-|GLM-|fable|opus|sonnet|astra|luna|terra' "$SKILLS_ROOT/ship-models/SKILL.md" >/dev/null; then
   fail "compiled slugs in ship-models SKILL.md"
 fi
 
-# --------------------------------------------------------------- U6: sessions.models roster, family, spawn-wording gate
+# --------------------------------------------------------------- sessions.models roster, family
 SESSIONS="$WORK/sessions-models.json"
 cat >"$SESSIONS" <<'JSONEOF'
 {"instanceId":"wonderful-pi","driver":"pi","models":[
@@ -370,21 +337,6 @@ done
 expect SYNTAX 1 -- invoke family --model "has space"
 expect RESOLVED 0 -- invoke resolve --harness claude --role builder
 [ "$(jget "['family']")" = "claude" ] || fail "alias family on claude"
-for f in ship-loop ship-unit; do
-  spawn_pin_ok "$SKILLS_ROOT/$f/SKILL.md" || fail "$f spawn wording gate"
-  sed -e 's/returned alias as the `Agent`/a model for the/' -e 's/set the `model` argument of `sessions.create` to that return/pick a model/' \
-    "$SKILLS_ROOT/$f/SKILL.md" >"$WORK/$f-stripped.md"
-  if spawn_pin_ok "$WORK/$f-stripped.md"; then fail "$f gate accepted text without the spawn wording"; fi
-done
-printf 'x set the `model` argument of `sessions.create` to that return y\n' >"$WORK/newwording.md"
-spawn_pin_ok "$WORK/newwording.md" || fail "the sessions.create wording should pass the gate"
-# Claude Code install: spawning is the Agent tool; the Pi roster step (sessions.models) is not documented.
-grep -q '`Agent` tool' "$SKILLS_ROOT/ship-unit/SKILL.md" || fail "ship-unit SKILL.md should name the Agent tool"
-if grep -q 'sessions.models' "$SKILLS_ROOT/ship-unit/SKILL.md"; then fail "ship-unit SKILL.md still names sessions.models"; fi
-for f in ship-models ship-unit ship-loop; do
-  if grep -q 'list_agent_models' "$SKILLS_ROOT/$f/SKILL.md"; then fail "$f SKILL.md still names list_agent_models"; fi
-done
-
 # --- t3 harness: <driver>:<alias>[@<effort>], model ids from the live catalog ---
 T3CAPS="$WORK/caps.json"
 cat >"$T3CAPS" <<'EOF'

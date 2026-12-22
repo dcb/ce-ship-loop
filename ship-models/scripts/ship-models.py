@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ship-models - fail-closed role-to-model routing for ship-loop / ship-unit.
+"""ship-models - which model and account runs each role of a build.
 
 Owns compiled-in defaults, write-time validation, and
 ~/.claude/ship-models.json, with the owner's account order in
@@ -605,8 +605,6 @@ def cmd_resolve(args):
         # catalog, on a provider other than the author's. The model above is the
         # fallback for a run with one provider (plain Claude Code).
         body["provider_rule"] = "other-than-author"
-        if (Path(__file__).resolve().parents[2] / "ship-loop/scripts/t3-review-target.py").exists():
-            body["resolve_with"] = "ship-loop/scripts/t3-review-target.py --author-provider <p> --author-model <m> < capabilities.json"
     return "RESOLVED", body
 
 

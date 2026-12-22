@@ -63,7 +63,7 @@ def test_a_result_that_is_not_in_the_agreed_form_can_be_corrected(project):
     project.open()
     reviewer = project.ship("review", "U1")["reviewers"][0]
     assert "`read`" in project.submit(reviewer, read=[], code=2)["wrong"][0]
-    bad = {"title": "", "where": "U1.py", "blocks": "taste", "failure": "x", "fix": "y"}
+    bad = {"title": 5, "where": "U1.py", "blocks": "taste", "failure": "x", "fix": "y"}
     wrong = project.submit(reviewer, findings=[bad, "salt"], earlier=[{"id": "R9-lead-1", "closed": True, "why": ""}], code=2)["wrong"]
     for word in ("finding 1 is", "`title`, `where`, `blocks`, `from_fix`", "finding 2 is", "`earlier`"):
         assert word in "; ".join(wrong)

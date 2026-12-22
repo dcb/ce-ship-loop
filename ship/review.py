@@ -15,7 +15,7 @@ HERE = Path(__file__).resolve().parent
 FIX_CHECKS = 2
 CHECKS = ("fix", "edit", "last")  # the kinds in which the lead reviewer reads only what changed
 BLOCKS = ("requirement", "data", "cost", "security", "stuck", None)
-WAYS = ("cut", "change", "builder", "set-aside")  # what each means: SKILL.md
+WAYS = ("cut", "change", "builder", "set-aside")  # what each means: ship-loop/SKILL.md
 
 
 # What the record says
@@ -337,7 +337,7 @@ def what_is_wrong(given, found):
     texts = {"title": r"\S", "where": r"^.+:[1-9]\d*(-\d+)?$", "failure": r"\S", "fix": r"\S"}
     for n, finding in enumerate(given["findings"], 1):
         finding = finding if isinstance(finding, dict) else {}
-        bad = [key for key, form in texts.items() if not re.search(form, str(finding.get(key) or ""))]
+        bad = [key for key, form in texts.items() if not (isinstance(finding.get(key), str) and re.search(form, finding[key]))]
         bad += ["blocks"] * (finding.get("blocks", "") not in BLOCKS) + ["from_fix"] * (type(finding.get("from_fix")) is not bool)
         if bad:
             wrong.append("finding %d is missing or misusing `%s`" % (n, "`, `".join(bad)))

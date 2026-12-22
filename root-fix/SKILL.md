@@ -1,14 +1,11 @@
 ---
 name: root-fix
-description: Find the cause of a bug and explain it before anything is changed, and refuse fixes that only hide it. Use when someone reports or looks into a bug. It waits for approval before editing. With mode:pipeline it works unattended for the older ship-unit skill.
+description: Find the cause of a bug and explain it before anything is changed, and refuse fixes that only hide it. Use when someone reports or looks into a bug. It waits for approval before editing.
 ---
 
 # Find the cause first
 
 The bug is in the message or the arguments. The result is an explanation and a proposal, not a change.
-
-If the arguments contain `mode:pipeline`, read `pipeline-mode.md` beside this file as well. It says what replaces step 5. Builders
-of the `ship` process have this in their own text.
 
 ## 1. See it fail, then trace it
 

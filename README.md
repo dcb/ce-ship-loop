@@ -15,14 +15,14 @@ It works in Claude Code, Codex and Google Antigravity, also mixed, and with T3 C
 
 1. Give the repository a `ship.toml` with the build branch and three commands of your own: the check before a commit, the one at
    the end of an area, and the one at the end of the step. The [contract](ship/CONTRACT.md) describes it in section 2.
-2. Ask for the skill `ship-planner` to turn your draft into units, with one review of the plan.
-3. Ask for the skill `ship` to build it. Ask it again at any time, in any session, how the build stands.
+2. Ask for the skill `ship-plan` to turn your draft into units, with one review of the plan.
+3. Ask for the skill `ship-loop` to build it. Ask it again at any time, in any session, how the build stands.
 
 | Part | For |
 |---|---|
-| [`ship/SKILL.md`](ship/SKILL.md) | The lead |
+| [`ship-loop/SKILL.md`](ship-loop/SKILL.md) | The lead |
 | [`ship-builder/SKILL.md`](ship-builder/SKILL.md) | The builder |
-| [`ship-planner/SKILL.md`](ship-planner/SKILL.md) | Whoever prepares the plan |
+| [`ship-plan/SKILL.md`](ship-plan/SKILL.md) | Whoever prepares the plan |
 | [`ship/checklist.md`](ship/checklist.md) | What builders check before a review, and lead reviewers in it |
 | [`ship-models/SKILL.md`](ship-models/SKILL.md) | Which model and account runs each role. It always takes the newest version |
 | [`root-fix/SKILL.md`](root-fix/SKILL.md) | Finding the cause of a bug together with you. Not part of a build |
@@ -31,34 +31,27 @@ It works in Claude Code, Codex and Google Antigravity, also mixed, and with T3 C
 
 ## Install
 
-### The new process, one version beside another
-
-`ship`, `ship-builder` and `ship-planner` replace the skills of the earlier process step by step. They are installed by version,
-from a clean checkout:
+From a clean checkout of this repository, with Python 3.11 or newer, git and flock:
 
 ```bash
-bash install.sh --version v2.0
+bash install.sh                  # the newest version in this checkout
+bash install.sh --version v2.1   # that version
 ```
 
-A version is a tag of this repository, named `v` and numbers. Its files go read-only into `~/.local/share/ship/<version>/` and are
-never changed there. A build keeps the version it started with until `ship upgrade`, so installing is safe while builds run. It
-needs Python 3.11 or newer, git and flock.
+A version is a tag, named `v` and numbers. Its files go read-only into `~/.local/share/ship/<version>/` and are never changed
+there. A build keeps the version it started with until `ship upgrade`, so installing is safe while builds run.
 
 - `~/.local/bin/ship` starts the newest version installed, which hands a call over to the version of the build at hand.
-- `~/.claude`, every other `~/.claude*` folder with a `.claude.json`, Codex and Antigravity get the three skills as a short text
-  that leads to the instructions of that version, through `ship status`. The older skills are not touched.
+- `~/.claude`, every other `~/.claude*` folder with a `.claude.json`, Codex and Antigravity get the five skills as short texts that
+  lead to the instructions of the right version. What lay in their place, also the skills of the process before version 2, is
+  moved to `<skills folder>.bak/`. `ship-unit` goes there too: the lead starts a `ship-builder` instead.
 - Installing the same version again changes nothing. It restores files that were edited and keeps the edited copy in
   `~/.local/share/ship/.edited/`. `ship status` names such files.
 - Refused are a checkout with uncommitted changes, a tag that has moved since it was installed, a version that lacks a file or does
-  not start, and a skill or command called `ship`, `ship-builder` or `ship-planner` that came from somewhere else.
+  not start, and a command called `ship` that came from somewhere else.
 
-### The earlier process
-
-`ship-loop`, `ship-unit` and `ship-plan` stay until the last build that uses them has finished. `bash install.sh` without
-`--version` installs them for each harness it finds, together with `ship-models`, `root-fix` and the Compound Engineering plugin.
-`bash install.sh --help` lists the options. They are described in [`ship-loop/SKILL.md`](ship-loop/SKILL.md) and
-[run-tooling](ship-loop/references/run-tooling.md), and the settings of its mutation runs in an earlier version of this file:
-`git show 0d02fda:README.md`.
+The process before version 2 is in the history: `git show 0d02fda:README.md`. The first `ship` command in a repository removes its
+commit hook there.
 
 ## Change it
 
@@ -70,8 +63,7 @@ python3 -m pytest ship evals
 bash ship-models/scripts/ship-models-selftest.sh
 ```
 
-The tests of the text check its size, the commands it names, and that no limit stands in two places. The tests of the earlier
-process are in `ship-loop/tests` and `ship-loop/scripts/*-selftest.sh`.
+The tests of the text check its size, the commands it names, and that no limit stands in two places.
 
 ## License
 

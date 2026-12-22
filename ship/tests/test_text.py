@@ -8,9 +8,9 @@ import ship
 from conftest import SHIP
 
 ROOT = SHIP.parent
-SKILLS = [ROOT / name / "SKILL.md" for name in ("ship", "ship-builder", "ship-planner", "ship-models", "root-fix")]
+SKILLS = [ROOT / name / "SKILL.md" for name in ("ship-loop", "ship-builder", "ship-plan", "ship-models", "root-fix")]
 CHECKLIST = SHIP / "checklist.md"
-INSTRUCTIONS = [*SKILLS, CHECKLIST, ROOT / "root-fix/pipeline-mode.md"]
+INSTRUCTIONS = [*SKILLS, CHECKLIST]
 TEXTS = [*INSTRUCTIONS, *sorted((SHIP / "briefs").glob("*.md"))]
 READ_BY_PEOPLE = [ROOT / "README.md"]
 

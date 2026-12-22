@@ -10,7 +10,7 @@ import pytest
 import version as versions
 
 SOURCE = Path(__file__).resolve().parents[2]
-SKILLS = ("ship", "ship-builder", "ship-planner")
+SKILLS = ("ship-loop", "ship-plan", "ship-builder", "ship-models", "root-fix")
 OLD = ("ship-loop", "ship-unit", "ship-plan", "ship-models", "root-fix")
 HOMES = (".claude", ".claude_work", ".codex", ".gemini/config")
 # Kills the installer at a step of its Python part, named as Python's audit events name it.
@@ -51,7 +51,7 @@ class Machine:
         (self.home / ".claude_work/.claude.json").write_text("{}")
         (self.home / ".claude-other-tool").mkdir()
         (self.home / ".claude/CLAUDE.md").write_text("mine\n")
-        for name in ("ship", "ship-models"):
+        for name in ("ship", "ship-models"):  # its SKILL.md is replaced by `release`
             shutil.copytree(SOURCE / name, self.repo / name, ignore=shutil.ignore_patterns("__pycache__"))
         for name in ("hook.sh", "briefs/review.md", "briefs/fix-check.md"):  # not all of them are written yet
             (self.repo / "ship" / name).parent.mkdir(exist_ok=True)
@@ -128,7 +128,7 @@ def machine(tmp_path):
 def test_an_installed_version_is_its_tag_and_read_only(machine):
     machine.install("v1")
     folder = machine.versions / "v1"
-    tagged = machine.run("git", "ls-tree", "-r", "--name-only", "v1", "--", "ship", "ship-builder", "ship-planner", "ship-models").split()
+    tagged = machine.run("git", "ls-tree", "-r", "--name-only", "v1", "--", "ship", *SKILLS).split()
     wanted = {f for f in tagged if not f.startswith("ship/tests/") and "selftest" not in f}
     files = {p.relative_to(folder).as_posix() for p in folder.rglob("*") if p.is_file()}
     assert files == wanted | {"files.json"} and {"ship/ship.py", "ship/version.py", "ship-models/scripts/ship-models.py"} <= files
@@ -138,16 +138,46 @@ def test_an_installed_version_is_its_tag_and_read_only(machine):
     assert machine.run("ship", "plan", "plan.md", cwd=machine.bakery()).startswith("1 units")
 
 
-def test_the_old_skills_stay_as_they_are_and_every_harness_gets_the_same_new_ones(machine):
-    old = [machine.home / home / "skills" / name for home in HOMES for name in OLD] + [machine.home / ".claude/CLAUDE.md"]
-    before = snapshot(*old)
+def test_every_harness_gets_the_same_texts_and_what_was_there_is_kept(machine):
+    for home in HOMES[2:]:  # what v2.0 left, and somebody's own skill of that name
+        text = machine.home / home / "skills/ship-planner/SKILL.md"
+        text.parent.mkdir()
+        text.write_text("This is a signpost, written by install.sh. The instructions are kept per version, because a build keeps the version it started with.")
+    own = machine.home / ".claude/skills/ship/SKILL.md"
+    own.parent.mkdir()
+    own.write_text("mine")
     machine.install("v1")
-    assert snapshot(*old) == before
     for home in HOMES:
         assert machine.texts(home) == machine.texts(".claude")
-        assert {p.name for p in (machine.home / home / "skills").iterdir()} == {*OLD, *SKILLS}
-    assert "description: ship-planner of v1\n---" in machine.texts(".claude")["ship-planner"]
+        there = {p.name for p in (machine.home / home / "skills").iterdir()}
+        assert there == {*SKILLS, "ship"} if home == ".claude" else there == {*SKILLS}
+        kept = {p.name[:-len(p.name.split("-2")[-1]) - 2]: p for p in (machine.home / home / "skills.bak").iterdir()}
+        assert set(kept) == {*OLD}
+        if home == ".claude_work":  # links, to skills that have moved too
+            assert all(p.is_symlink() for p in kept.values())
+        else:
+            assert all((p / "SKILL.md").read_text() == "old %s\n" % name for name, p in kept.items())
+    assert "description: ship-plan of v1\n---" in machine.texts(".claude")["ship-plan"]
+    assert own.read_text() == "mine" and (machine.home / ".claude/CLAUDE.md").read_text() == "mine\n"
     assert not list((machine.home / ".claude-other-tool").iterdir())
+
+
+def test_the_skills_used_outside_a_build_name_the_newest_version(machine):
+    machine.install("v1")
+    machine.release("v2")
+    machine.install("v2")
+    for name in ("ship-models", "root-fix"):
+        path = machine.texts(".codex")[name].split("Read `")[1].split("`")[0]
+        assert "Rules of v2." in Path(path.replace("~", str(machine.home))).read_text()
+
+
+def test_without_a_version_the_newest_one_of_the_checkout_is_installed(machine):
+    for version in ("v9", "v10"):
+        machine.release(version)
+    machine.run("git", "tag", "vnext")
+    assert "installed v10" in machine.run("bash", "install.sh")
+    machine.run("git", "checkout", "-q", "v9")
+    assert "installed v9" in machine.run("bash", "install.sh")
 
 
 def test_installing_again_changes_nothing(machine):
@@ -165,7 +195,7 @@ def test_an_older_version_installed_later_does_not_take_over(machine):
     (machine.versions / "v99").mkdir(parents=True)  # not a whole version, so not the newest
     for version in ("v10", "v9"):
         machine.install(version)
-    assert "of v10" in machine.texts(".codex")["ship"]
+    assert "of v10" in machine.texts(".codex")["ship-loop"]
     assert os.readlink(machine.home / ".local/bin/ship") == str(machine.versions / "v10/ship/ship.py")
 
 
@@ -187,18 +217,19 @@ def test_refusals_leave_the_home_as_it_was(machine):
         edited.write("# edited\n")
     refused(machine, "v1", " M ship/plan.py")
     machine.run("git", "commit", "-qam", "edited")
-    own = machine.home / ".codex/skills/ship"
-    own.mkdir()
-    (own / "SKILL.md").write_text("somebody's own skill")
-    refused(machine, "v1", "not from this installer")
-    shutil.rmtree(own)
+    machine.run("git", "rm", "-q", "-r", "ship-loop")
+    (machine.repo / "ship/SKILL.md").write_text("as in v2.0")
+    machine.run("git", "add", "-A")
+    machine.run("git", "commit", "-qm", "before")
+    machine.run("git", "tag", "v0")
+    refused(machine, "v0", "older than this installer")
     (machine.home / ".local/bin").mkdir(parents=True)
     (machine.home / ".local/bin/ship").write_text("somebody's own command")
     refused(machine, "v1", "not from this installer")
 
 
 def test_a_version_that_lacks_a_file_is_refused(machine):
-    for number, name in enumerate(("ship-planner/SKILL.md", "ship/version.py", "ship/briefs/review.md"), 2):
+    for number, name in enumerate(("ship-plan/SKILL.md", "ship/version.py", "ship/briefs/review.md"), 2):
         machine.run("git", "rm", "-q", name)
         machine.run("git", "commit", "-q", "-m", "less")
         machine.run("git", "tag", "v%d" % number)
@@ -208,14 +239,14 @@ def test_a_version_that_lacks_a_file_is_refused(machine):
 
 def test_a_version_that_cannot_be_used_leaves_the_ones_there_working(machine):
     machine.install("v1")
-    tool, text = machine.repo / "ship/ship.py", machine.repo / "ship-planner/SKILL.md"
+    tool, text = machine.repo / "ship/ship.py", machine.repo / "ship-plan/SKILL.md"
     header = "---\nname: %s\ndescription: %s\n---\n"
     why = {"v2": "does not start", "v3": "does not start", "v6": "no ship/checklist.md in its archive"}
     broken = {
         "v2": lambda: tool.write_text(tool.read_text().replace("\nimport json\n", "\nimport json, no_such_part\n")),
         "v3": lambda: tool.chmod(0o644),
-        "v4": lambda: text.write_text(header % ("ship-plan", "Plans.")),
-        "v5": lambda: text.write_text(header % ("ship-planner", "|-\nother: x")),
+        "v4": lambda: text.write_text(header % ("ship-planner", "Plans.")),
+        "v5": lambda: text.write_text(header % ("ship-plan", "|-\nother: x")),
         "v6": lambda: (machine.repo / ".gitattributes").write_text("ship/checklist.md export-ignore\n"),
     }
     places = [machine.versions / "v1", machine.home / ".local/bin", *(machine.home / home / "skills" for home in HOMES)]
@@ -257,7 +288,7 @@ def test_an_interrupted_install_leaves_no_version_or_a_whole_one(machine, at):
     assert [versions.changed(p / "files.json") for p in versions_there] == [[]] * len(versions_there)
     machine.install("v1")
     assert versions.edited(machine.versions / "v1") == [] and not (machine.versions / ".new").exists()
-    assert "Rules" not in machine.texts(".claude")["ship"]
+    assert "Rules" not in machine.texts(".claude")["ship-loop"]
 
 
 def test_an_edited_version_is_restored_and_the_edit_kept(machine):
@@ -268,11 +299,11 @@ def test_an_edited_version_is_restored_and_the_edit_kept(machine):
     (folder / "ship/plan.py").write_text("edited")
     (folder / "ship/ship.py").chmod(0o444)
     folder.chmod(0o755)
-    (folder / "ship-planner").chmod(0o755)
-    shutil.rmtree(folder / "ship-planner")
+    (folder / "ship-plan").chmod(0o755)
+    shutil.rmtree(folder / "ship-plan")
     (folder / "ship").chmod(0o755)
     (folder / "ship/toml.py").write_text("added")
-    lost = [str(folder / name) for name in ("ship-planner/SKILL.md", "ship/plan.py", "ship/ship.py", "ship/toml.py")]
+    lost = [str(folder / name) for name in ("ship-plan/SKILL.md", "ship/plan.py", "ship/ship.py", "ship/toml.py")]
     assert sorted(versions.edited(folder)) == lost
     said = machine.install("v1")
     assert [name for name in lost if name not in said] == [] and versions.edited(folder) == []
@@ -299,22 +330,21 @@ def test_an_interrupted_repair_leaves_the_version_working_and_its_origin_known(m
 
 
 def test_nothing_is_written_through_a_link_that_lies_in_a_skill_folder(machine):
-    old = machine.home / ".claude/skills/ship-models/SKILL.md"
+    old = machine.home / "notes.md"
+    old.write_text("mine")
     for home in HOMES:
-        skill = machine.home / home / "skills/ship"
+        skill = machine.home / home / "skills/ship-builder"
         skill.mkdir()
-        (skill / "SKILL.md.new").symlink_to(old)
+        (skill / "SKILL.md").symlink_to(old)
     machine.install("v1")
-    assert old.read_text() == "old ship-models\n"
+    assert old.read_text() == "mine" and machine.texts(".codex") == machine.texts(".claude")
 
 
-def test_a_text_that_lost_its_mark_is_not_overwritten_and_the_way_on_works(machine):
+def test_a_text_that_lost_its_mark_is_kept_beside_the_skills(machine):
     machine.install("v1")
-    skill = machine.home / ".codex/skills/ship"
-    (skill / "SKILL.md").write_text("mine now")
-    assert "Move %s to a place outside" % skill in machine.install("v1", code=1)
-    skill.rename(machine.home / "kept")
+    (machine.home / ".codex/skills/ship-builder/SKILL.md").write_text("mine now")
     machine.install("v1")
+    assert [p.read_text() for p in (machine.home / ".codex/skills.bak").glob("ship-builder-*/SKILL.md")] == ["mine now"]
     assert versions.edited(machine.versions / "v1") == []
 
 
@@ -325,8 +355,8 @@ def test_a_build_keeps_its_version_until_it_is_upgraded(machine):
     machine.run("ship", "start", "plan.md", cwd=repo)
     machine.release("v2")
     machine.install("v2")
-    assert "of v2" in machine.texts(".claude")["ship"]
-    assert [machine.rules(repo, name) for name in SKILLS] == ["Rules of v1."] * 3
+    assert "of v2" in machine.texts(".claude")["ship-loop"]
+    assert [machine.rules(repo, name) for name in SKILLS[:3]] == ["Rules of v1."] * 3
     assert json.loads(machine.run("ship", "--json", "status", cwd=repo))["instructions"] == str(machine.versions / "v1")
 
     machine.run("ship", "next", "U1", cwd=repo)
@@ -337,7 +367,7 @@ def test_a_build_keeps_its_version_until_it_is_upgraded(machine):
     assert machine.rules(repo) == "Rules of v2."
 
 
-@pytest.mark.parametrize("name", [".local/share/ship/v1/ship/plan.py", ".claude_work/skills/ship/SKILL.md"])
+@pytest.mark.parametrize("name", [".local/share/ship/v1/ship/plan.py", ".claude_work/skills/ship-loop/SKILL.md"])
 def test_status_reports_an_edited_installed_file(machine, name):
     repo = machine.bakery()
     machine.install("v1")
