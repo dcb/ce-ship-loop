@@ -106,8 +106,9 @@ install_version() {  # install_version <tag> <folder of this script>
   edited="$(git -C "$source" status --porcelain --untracked-files=all)"
   [ -z "$edited" ] || die "$source has changes that are not committed, so nothing was installed. Commit them, or use a fresh clone:"$'\n'"$edited"
   commit="$(git -C "$source" rev-parse --verify --quiet "refs/tags/$version^{commit}")" || die "there is no tag $version in $source"
-  for name in ship/{ship.py,version.py,hook.sh,checklist.md,briefs/review.md,briefs/fix-check.md} \
-    ship-models/{SKILL.md,scripts/ship-models.py} "${names[@]/%//SKILL.md}"; do
+  local needed=(ship/{ship.py,version.py,hook.sh,checklist.md,briefs/review.md,briefs/fix-check.md}
+    ship-models/{SKILL.md,scripts/ship-models.py} "${names[@]/%//SKILL.md}")
+  for name in "${needed[@]}"; do
     git -C "$source" cat-file -e "$commit:$name" 2>/dev/null || die "$version has no $name, so it cannot be installed"
   done
   while IFS= read -r line; do folders+=("$line"); done < <(skill_folders)
@@ -136,6 +137,9 @@ install_version() {  # install_version <tag> <folder of this script>
   mkdir -p "$stage"
   git -C "$source" archive --format=tar "$commit" -- ship ship-models "${names[@]:1}" ':(exclude)ship/tests' ':(exclude)*selftest*' |
     tar -xf - -C "$stage"
+  for name in "${needed[@]}"; do
+    [ -f "$stage/$name" ] || die "$version has no $name in its archive, so it cannot be installed. See export-ignore in .gitattributes"
+  done
   for name in "${names[@]}"; do
     stub "$stage/$name/SKILL.md" "$name" >/dev/null ||
       die "$name/SKILL.md of $version does not begin with a header between two --- lines that has 'name: $name' and a description"

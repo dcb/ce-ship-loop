@@ -38,9 +38,16 @@ def changed(listing):
     return [str(listing.parent / f) for f, s in found["files"].items() if state(listing.parent / f) != s] if found else [str(listing)]
 
 
+def added(folder):
+    """The files in a version's folder that its list does not name, without Python's own caches."""
+    found, there = read(folder / FILES), (p.relative_to(folder) for p in folder.rglob("*") if p.is_symlink() or not p.is_dir())
+    known = [*found["files"], FILES] if found else []
+    return sorted(p.as_posix() for p in there if known and p.as_posix() not in known and "__pycache__" not in p.parts)
+
+
 def edited(folder):
-    """Every changed file of the version installed in this folder, and of the skill texts that lead to it."""
-    return changed(folder / FILES) + changed(folder.parent / SKILLS)
+    """Every changed or added file of the version installed in this folder, and every changed skill text that leads to it."""
+    return changed(folder / FILES) + [str(folder / name) for name in added(folder)] + changed(folder.parent / SKILLS)
 
 
 # For install.sh
@@ -75,15 +82,19 @@ def repair(stage, target, kept):
     if theirs["commit"] != ours["commit"]:
         why = "%s was installed from commit %s, but its tag is now at %s. A version never changes: give the new files a new tag"
         sys.exit("ship-loop: " + why % (version, theirs["commit"], ours["commit"]))
-    different = [name for name in [*ours["files"], FILES] if state(target / name) != state(stage / name)]
+    more = added(target)
+    different = [name for name in [*ours["files"], FILES] if state(target / name) != state(stage / name)] + more
     for folder in [target, *(p for p in target.rglob("*") if p.is_dir())] if different else []:
         folder.chmod(0o755)
     for name in different:
         (kept / name).parent.mkdir(parents=True, exist_ok=True)
-        (target / name).parent.mkdir(parents=True, exist_ok=True)
-        if (target / name).exists():
-            os.link(target / name, kept / name)
-        os.replace(stage / name, target / name)
+        if name in more:
+            os.replace(target / name, kept / name)
+        else:
+            (target / name).parent.mkdir(parents=True, exist_ok=True)
+            if (target / name).exists():
+                os.link(target / name, kept / name)
+            os.replace(stage / name, target / name)
         print(target / name)
 
 

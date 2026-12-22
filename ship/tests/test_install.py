@@ -210,20 +210,23 @@ def test_a_version_that_cannot_be_used_leaves_the_ones_there_working(machine):
     machine.install("v1")
     tool, text = machine.repo / "ship/ship.py", machine.repo / "ship-planner/SKILL.md"
     header = "---\nname: %s\ndescription: %s\n---\n"
+    why = {"v2": "does not start", "v3": "does not start", "v6": "no ship/checklist.md in its archive"}
     broken = {
         "v2": lambda: tool.write_text(tool.read_text().replace("\nimport json\n", "\nimport json, no_such_part\n")),
         "v3": lambda: tool.chmod(0o644),
         "v4": lambda: text.write_text(header % ("ship-plan", "Plans.")),
         "v5": lambda: text.write_text(header % ("ship-planner", "|-\nother: x")),
+        "v6": lambda: (machine.repo / ".gitattributes").write_text("ship/checklist.md export-ignore\n"),
     }
     places = [machine.versions / "v1", machine.home / ".local/bin", *(machine.home / home / "skills" for home in HOMES)]
     before = snapshot(*places)
     for version, breaks in broken.items():
         machine.run("git", "checkout", "-q", "--detach", "v1")
         breaks()
-        machine.run("git", "commit", "-qam", "broken")
+        machine.run("git", "add", "-A")
+        machine.run("git", "commit", "-qm", "broken")
         machine.run("git", "tag", version)
-        assert ("does not start" if version in ("v2", "v3") else "and a description") in machine.install(version, code=1)
+        assert why.get(version, "and a description") in machine.install(version, code=1)
         assert snapshot(*places) == before
         assert {p.name for p in machine.versions.iterdir()} == {"v1", "skills.json", "install.lock"}
 
@@ -267,11 +270,14 @@ def test_an_edited_version_is_restored_and_the_edit_kept(machine):
     folder.chmod(0o755)
     (folder / "ship-planner").chmod(0o755)
     shutil.rmtree(folder / "ship-planner")
-    lost = [str(folder / name) for name in ("ship-planner/SKILL.md", "ship/plan.py", "ship/ship.py")]
+    (folder / "ship").chmod(0o755)
+    (folder / "ship/toml.py").write_text("added")
+    lost = [str(folder / name) for name in ("ship-planner/SKILL.md", "ship/plan.py", "ship/ship.py", "ship/toml.py")]
     assert sorted(versions.edited(folder)) == lost
     said = machine.install("v1")
     assert [name for name in lost if name not in said] == [] and versions.edited(folder) == []
-    assert (folder / "ship/plan.py").read_text() == whole
+    assert (folder / "ship/plan.py").read_text() == whole and not (folder / "ship/toml.py").exists()
+    assert [p.read_text() for p in machine.versions.glob(".edited/*/ship/toml.py")] == ["added"]
     assert not [p for p in [folder, *folder.rglob("*")] if p.stat().st_mode & 0o222]
     assert [p.read_text() for p in machine.versions.glob(".edited/*/ship/plan.py")] == ["edited"]
 
