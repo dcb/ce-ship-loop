@@ -19,7 +19,7 @@ stops and lists them.
 | `ship review UNIT --exit cut\|change\|builder\|set-aside --reason R` | lead | Choose the way out when both fix checks are used and a blocking finding is open: `cut`, `change` or `builder`. `set-aside` is offered once the last check has failed too. It is accepted at any time with a reason, for example to wait for an answer or for an open unit that is no longer in the plan, but never suggested before that |
 | `ship submit --key KEY FILE` | reviewer | Hand in a result (section 4) |
 | `ship commit UNIT --message-file F [--contract]` | builder | Rebase, check, commit. `--contract` commits only the unit's contract and does not finish the unit |
-| `ship commit --lead --reason R --message-file F PATH...` | lead | Commit named plan, status or process files |
+| `ship commit --lead --reason R --message-file F PATH...` | lead | Commit named plan, status or process files. The run's plan file alone needs no project check, only a plan that can be built in order |
 | `ship area AREA` / `ship area --step` | lead | Run and record an area check or the end-of-step check. A step check that passes closes the run, unless something was committed or changed meanwhile |
 | `ship status [--close REASON]` | anyone | Progress, open findings, test minutes, postponed tests, the folder of the instructions this run follows, and installed files that were edited. `--close` ends a run that will not be finished |
 | `ship upgrade VERSION` | lead | Move the run to another installed version while no unit is open |
@@ -67,7 +67,7 @@ The settings and the plan are read from the tip of the run's branch, never from 
 command as `TMPDIR`.
 
 `setup` runs at the root of the new checkout with `SHIP_SOURCE`, the checkout the run was started from. Files that are not in git, such
-as the settings of that build's own database server, are copied from there. It must be safe to run again after a failure.
+as the settings of that build's own database server, are copied from there. It must be safe to run again after a failure. Git must ignore what it makes, or it becomes part of the unit's change.
 
 Every attempt to make a checkout gets a new path, recorded before it is made. `ship` removes only checkouts its own record names. One
 that was given to a builder goes after the unit's commit, and only when it has no uncommitted files and no commits of its own. Files
@@ -75,8 +75,8 @@ that git ignores do not count and are deleted with it, because builds and setup 
 `git update-index --assume-unchanged` are not seen and go too. A checkout that no builder was given goes at once.
 
 An area or step check gets a checkout of its own at the tip of the branch, made and set up like a unit's and removed afterwards, so
-units can commit meanwhile. The check of a unit or contract runs in the unit's checkout. That of a lead commit runs in the lead's
-checkout when it holds nothing but that commit's files, and in a checkout of its own when other edits lie there. Check commands run at the root of the checkout
+units can commit meanwhile. So does the check of a lead commit, because other edits may lie in the lead's checkout. The check of a unit or
+contract runs in the unit's checkout. Check commands run at the root of the checkout
 being checked, with these variables. They must not call `ship`, which can be locked while they run. Exit `126` or `127` means the command could not be run, which is recorded as neither pass nor failure.
 
 | Variable | Set for | Meaning |
@@ -102,10 +102,10 @@ line cut short by a crash is ignored. Briefs, submitted results and check logs a
 | `checkout_added` | `checkout`, `for` (the unit, or `check`); written before the checkout is made |
 | `unit_opened` | `checkout`, `base`; written when setup is done |
 | `review_asked` | `review` (number), `kind`, `change`, `reviewers`: `[{role, key_sha256, brief}]`, `replaces` |
-| `review_submitted` | `review`, `role`, `result` (file), `blocking` (count of new blocking findings), `test_minutes` if the reviewer gave them |
+| `review_submitted` | `review`, `role`, `result` (file), `blocking` (count of new blocking findings) |
 | `exit_chosen` | `exit`, `reason` |
-| `check_run` | `scope` (`unit`, `contract`, `lead`, `area`, `step`), `tree`, for a unit, contract or lead also `parent` (the commit it goes on top of), `ok`, `seconds`, `postponed` (list of lines), `log`; for an area also `area`; for an area or step also `commit` (the commit checked) and `covers`: the `seq` of each `check_run` whose postponed lines it was given |
-| `contract_committed`, `unit_committed`, `lead_committed` | `commit`; for a unit also `written_lines` (added lines without files that git attributes mark `linguist-generated`), `reviews` (passes, without those of its contract), `minutes` (of tests: checks and what its reviewers ran) |
+| `check_run` | `scope` (`unit`, `contract`, `lead`, `area`, `step`), `tree`, for a unit, contract or lead also `parent` (the commit it goes on top of), `ok`, `seconds`, `postponed` (list of lines), `log`, `why` if `ship` itself failed it (past its deadline, or files changed while it ran); for an area also `area`; for an area or step also `commit` (the commit checked) and `covers`: the `seq` of each `check_run` whose postponed lines it was given |
+| `contract_committed`, `unit_committed`, `lead_committed` | `commit`; `checked`, false for a lead commit of the plan alone, which runs no check; for a unit also `written_lines` (added lines without files that git attributes mark `linguist-generated`), `reviews` (passes, without those of its contract), `minutes` (of its checks; the project counts other test runs) |
 | `upgraded` | `from`, `to` |
 | `run_closed` | `reason` |
 
@@ -137,7 +137,7 @@ change, and only the newest key of a role counts.
 
 `blocks` is `requirement`, `data`, `cost`, `security`, `stuck` (a person cannot go on) or `null`. A finding with `null` is
 recorded and never reopens a review. The lead reviewer's `earlier` answers every blocking finding that was open when the review was
-asked, whatever its kind; the brief lists them. `test_minutes`, a number, may say how long the reviewer's own tests ran.
+asked, whatever its kind; the brief lists them.
 `ship` gives each finding its id: `R<review>-<role>-<n>`, with `n` counted from 1 in the order of the result. Roles are `lead`, `database`, `usability` and `security`.
 
 ## 5. Plan files
@@ -148,7 +148,7 @@ A field that `ship` reads may stand only once in a unit. `S<step>U<number>` name
 `U8a`, is refused by name.
 
 A commit belongs to a unit through its trailer `Plan-Unit: U12`, on a line of its own anywhere in the message. A contract commit carries `Plan-Contract: U12` instead, a lead
-commit `Plan-Lead: yes` and `Plan-Reason:` with the reason. `ship` adds these lines, and refuses a message that already has others.
+commit `Plan-Lead: yes` and `Plan-Reason:` with the reason. `ship` adds these lines, and takes out any the message already has.
 
 ## 6. Recorded histories
 
@@ -158,21 +158,27 @@ and, where it matters, `kind`, `offered` or `next`. Histories describe what happ
 
 ## 7. What a review and a commit look at
 
-**Which review comes next** follows from the record and the unit's checkout. The first is `design` where the plan names one, then `full`.
-With a blocking finding open it is `fix`, twice at most, then the lead's choice and `last`. Without one it is `edit` if the code changed
-since the last review, and none if it did not. A unit set aside after its `last` review and taken up again gets two new fix checks. A review
+**Which review comes next** follows from the record and the unit's checkout. The first is `design` where the plan names one, then
+`full`, whose lead reviewer answers what the design review left open. The design note, `DESIGN-U12.md` at the root of the checkout, has to be
+deleted before that. With a blocking finding open the next one is `fix`, twice at most, then the lead's choice and `last`. Without one it is
+`edit` if the code changed since the last review, and none if it did not. A unit set aside after its `last` review and taken up again gets two new fix checks. A review
 of findings is refused while neither the code nor the unit's plan text has changed. A finding that is wrong is answered with a test or a
 comment in the code.
 
+**A dependency** is met when the unit's own commit or its contract commit is on the branch. When an area fails its check, the units that depend
+on it wait until it passes, those already open too: they can be reviewed, but not committed.
+
 **A contract** is told from other code by its paths: all of the change must match `contract` in `ship.toml`. Other work in the checkout
-has to be put away first, and the refusal gives the command. A contract with a blocking finding gets another `contract` review.
+has to be put away first, and the refusal gives the command. A contract with a blocking finding gets another `contract` review. One
+that has to change after its commit goes the same way a second time.
 
 **The tree that is reviewed and committed** is everything in the unit's checkout that git does not ignore, plus ignored files the builder
 added. The checked tree has to be the committed one, so a check during which files changed has failed. `ship commit` moves the unit on top of the
 branch first. On a conflict it saves the builder's work as a commit, names the files and gives the command that brings the conflict into
 the checkout. The next review shows how it was resolved. Where the build branch is checked out, that checkout moves along with it. Edits there stay, and
 a commit that would touch an edited file is refused before the check. No commit may leave a `ship.toml` or a plan that `ship` cannot read.
-A lead commit that changes `ship.toml` is checked with the new settings.
+A lead commit that changes `ship.toml` is checked with the new settings. One of the plan alone is not checked, so that a repair can be planned
+while the branch fails its check. It counts as no passed check for anything.
 
 **The commit hook** (`commit-msg`, in the hook folder all checkouts share) refuses a plain `git commit` on the branch of an open run and in the
 checkouts it made. Every other commit goes to the hook that was there before, kept as `commit-msg.before-ship`. `ship start`, `ship status` and
