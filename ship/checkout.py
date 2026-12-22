@@ -15,8 +15,8 @@ REFUSED, BROKEN, CHECK_FAILED = 1, 2, 3  # exit codes, CONTRACT.md section 1
 
 UNIT_TRAILER = re.compile(r"^Plan-Unit:[ \t]*(U\d+)[ \t]*$", re.M)
 CONTRACT_TRAILER = re.compile(r"^Plan-Contract:[ \t]*(U\d+)[ \t]*$", re.M)
-# Set by git while it runs a hook. They would point every call here at the hook's repository.
 NO_HOOKS = ("-c", "core.hooksPath=/dev/null")
+# Set by git while it runs a hook. They would point every call here at the hook's repository.
 GIT_VARIABLES = {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"}
 
 
@@ -139,10 +139,6 @@ def checkouts(repo):
     return {Path(entry.split("\0")[0].removeprefix("worktree ")): entry.split("\0")[1:] for entry in listed}
 
 
-def is_checkout(repo, path):
-    return Path(path).resolve() in checkouts(repo)
-
-
 def checkout_on(repo, branch):
     """The checkout in which a branch is checked out, or None."""
     return next((path for path, what in checkouts(repo).items() if "branch refs/heads/" + branch in what and path.is_dir()), None)
@@ -155,7 +151,7 @@ def add_checkout(repo, path, commit, lock):
 
 def discard_checkout(repo, path):
     """Delete a checkout with everything in it. Only for one named in the run's record that no builder was ever given."""
-    if is_checkout(repo, path):
+    if Path(path).resolve() in checkouts(repo):
         if os.path.lexists(path):
             shutil.rmtree(path)
         git(repo, "worktree", "remove", "--force", "--force", path)
@@ -165,16 +161,13 @@ def remove_checkout(repo, path, branch):
     """Remove a checkout that holds no work of its own. Ignored files do not count. Returns why it was kept, or None."""
     if not Path(path).exists():
         return None
-    if not is_checkout(repo, path):
+    if Path(path).resolve() not in checkouts(repo):
         return "it is not a checkout of this project"
     if git(path, "status", "--porcelain", "--untracked-files=normal", check=False) != "":
         return "it has uncommitted work"
     if git(repo, "merge-base", "--is-ancestor", git(path, "rev-parse", "HEAD"), "refs/heads/" + branch, check=False) is None:
         return "it has commits that are not on %s" % branch
     return "git could not remove it" if git(repo, "worktree", "remove", path, check=False) is None else None
-
-
-# A unit's change
 
 
 def tree_with(checkout, tree, *paths):
@@ -216,13 +209,10 @@ def replay(repo, change, onto):
     return tree, conflicts
 
 
-def same_change(repo, was, now, tip):
+def same_change(repo, was, now):
     """Whether `now` is the change `was`, perhaps moved to another commit by a clean rebase."""
-    for onto in (now + "^", tip):
-        tree, conflicts = replay(repo, was, onto)
-        if not conflicts and tree == replay(repo, now, onto)[0]:
-            return True
-    return False
+    tree, conflicts = replay(repo, was, now + "^")
+    return not conflicts and tree == tree_of(repo, now)
 
 
 def stand_on(checkout, commit):

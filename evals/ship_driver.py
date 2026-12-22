@@ -38,12 +38,15 @@ class ShipDriver:
         subprocess.run(["git", "-C", self.repo, *args], env=self.env, check=True, capture_output=True)
 
     def ship(self, *args):
-        """Run a command. `next` becomes the name of the step that moves on, as the histories give it."""
+        """Run a command. `next` becomes the name of the step that moves on, as the histories give it.
+
+        A refused commit gives no command for a review, which is the lead's, but the kind that is due or the exits."""
         done = subprocess.run([sys.executable, self.tool, "--json", *args], cwd=self.repo, env=self.env, capture_output=True, text=True)
         self.answer = answer = json.loads(done.stdout)
         said = (answer["next"] or "").split()
         steps = [name for name in ("review", "commit", "area") if name in said]
-        outcome = {"code": done.returncode, "next": "exit" if answer.get("offered") else steps[0] if steps else None}
+        steps = ["exit"] if answer.get("offered") else ["review"] if done.returncode == 1 and answer.get("kind") else steps
+        outcome = {"code": done.returncode, "next": steps[0] if steps else None}
         return outcome | {k: answer[k] for k in ("kind", "offered") if k in answer}
 
     def open(self, unit, specialists=()):

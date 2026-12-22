@@ -15,7 +15,7 @@ import commit
 import plan as plans
 import review
 import version as versions
-from checkout import BROKEN, CHECK_FAILED, REFUSED, Refused, git, is_checkout, remove_checkout, result, top_of
+from checkout import BROKEN, CHECK_FAILED, REFUSED, Refused, checkouts, git, remove_checkout, result, top_of
 from record import Run, append, command_line, locked, open_runs, private_dir, read_settings, state_dir, write_file
 
 HERE = Path(__file__).resolve()
@@ -88,9 +88,6 @@ def check_plan(run):
     return command_line("plan", value=str(Path(run.repo) / run.plan_path))
 
 
-# ship plan
-
-
 def cmd_plan(args):
     path = Path(args.plan)
     again = command_line("plan", value=args.plan)
@@ -108,9 +105,6 @@ def cmd_plan(args):
     message = "%d units in %d areas can be built in order." % (len(units), len(plan.areas()))
     facts = {"units": list(plan.units), "areas": plan.areas(), "over_size": large, "without_area": no_area}
     return result(message, command_line("start", value=args.plan), details, **facts)
-
-
-# ship start
 
 
 def cmd_start(args):
@@ -152,9 +146,6 @@ def cmd_start(args):
     return result(message, run.command("next"), warning.splitlines(), **facts)
 
 
-# ship next
-
-
 def list_units(args, run):
     can_start, units = run.can_start(), run.plan.units
     begun = run.open.keys() | run.set_aside.keys() | run.done.keys() | set(can_start)
@@ -190,7 +181,7 @@ def open_unit(args, run):
                 raise Refused("%d units are open, the most ship.toml allows: %s." % (len(run.open), listed), run.command("status"))
             remove_finished(run)
         last = next(reversed(run.of("unit_opened", unit=unit)), None)
-        if not last or not is_checkout(run.repo, last["checkout"]) or not Path(last["checkout"]).is_dir():
+        if not last or Path(last["checkout"]) not in checkouts(run.repo) or not Path(last["checkout"]).is_dir():
             log = run.new_file("logs", "setup-" + unit, ".log")
             last = {"checkout": str(run.prepare_checkout(unit, log, run.command("next", unit))), "base": run.tip}
         if last != run.open.get(unit):  # new, made again, or back from being set aside with its work
@@ -220,9 +211,6 @@ def remove_finished(run):
     paths = {e["checkout"] for e in run.of("unit_opened")} - {e["checkout"] for e in run.open.values()}
     reasons = {path: remove_checkout(run.repo, path, run.branch) for path in sorted(paths)}
     return {path: why for path, why in reasons.items() if why}
-
-
-# ship area
 
 
 def cmd_area(args):
@@ -281,9 +269,6 @@ def run_check(run, area):
         return result("The check of the step passed and run %s is closed." % run.id, None, ["Kept %s: %s." % item for item in kept.items()], kept=kept, **fields)
     late = "" if area else " Something was committed or changed while it ran, so the run stays as it is."
     return result("The check of %s passed.%s" % (name, late), run.command("status"), **fields)
-
-
-# ship status
 
 
 def cmd_status(args):
@@ -366,8 +351,9 @@ def what_next(run, states):
     if run.plan.problems:
         return [(problem, check_plan(run)) for problem in run.plan.problems]
     steps = []
-    for unit in [u for u in run.open if u not in run.plan.units]:
-        steps.append(("%s is open but no longer in the plan. Put it back in the plan or set it aside" % unit, review.way_command(run, unit, "set-aside")))
+    for unit in run.open:
+        what, hint, command = review.progress(run, unit)
+        steps.append(("%s %s%s" % (unit, what, hint), command))
     for area, state in states.items():
         log = run.unrepaired(area)
         if log:
@@ -379,12 +365,6 @@ def what_next(run, states):
     can_start = run.can_start()
     if can_start and room > 0:
         steps.append(("Start up to %d of: %s" % (room, ", ".join(can_start)), run.command("next", can_start[0])))
-    for unit in [u for u in run.open if u in run.plan.units]:
-        what, hint, command = review.progress(run, unit)
-        steps.append(("%s %s%s" % (unit, what, hint), command))
-    for unit, path in {e["unit"]: e["checkout"] for e in run.of("unit_opened")}.items():
-        if unit in run.done and Path(path).exists():
-            steps.append(("%s is committed but its checkout still exists. Opening the next unit removes it if it holds no work: %s" % (unit, path), None))
     if not run.why_no_step():
         log = run.unrepaired()
         repair = ("The step check failed. Add a unit to the plan that fixes it. Log: %s" % log, None)
@@ -406,9 +386,6 @@ def close(args, run):
     return result("Run %s is closed." % run.id, None, ["Kept %s: %s." % item for item in kept.items()], run=run.id, unfinished=unfinished, kept=kept)
 
 
-# ship upgrade
-
-
 def cmd_upgrade(args):
     run = current_run(args)
     if args.version not in installed():
@@ -421,9 +398,6 @@ def cmd_upgrade(args):
         if run.version != args.version:
             run.record({"event": "upgraded", "from": run.version, "to": args.version})
     return result("Run %s uses version %s." % (run.id, args.version), run.command("status"), run=run.id, version=args.version)
-
-
-# The command line
 
 
 class Parser(argparse.ArgumentParser):

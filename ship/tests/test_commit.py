@@ -59,18 +59,22 @@ def test_what_is_reviewed_and_checked_is_what_is_committed(project):
     assert not path.exists(), "it holds nothing of its own any more"
 
 
-def test_each_refusal_names_the_next_command(project):
+def test_each_refusal_says_what_is_missing(project):
     project.settings(check="test ! -e broken")
     project.commit("settings")
     project.start()
     project.open(broken="")
     refused = project.land(code=1)
-    assert "has not been reviewed" in refused["message"] and refused["next"] == "ship --run %s review U1" % project.run
-    project.review("U1", "data")
+    assert "has not been reviewed" in refused["message"] and refused["kind"] == "full" and refused["next"] is None
+    assert refused["message"].endswith("Tell the lead.")
+    reviewer = project.ship("review", "U1")["reviewers"][0]
     refused = project.land(code=1)
-    assert "R1-lead-1 still open" in refused["message"] and refused["next"].endswith("review U1")
+    assert refused["waiting"] == ["lead"] and refused["next"] is None and "--replace" not in json.dumps(refused)
+    project.submit(reviewer, "data")
+    refused = project.land(code=1)
+    assert "R1-lead-1 still open" in refused["message"] and refused["next"] is None
     project.write(U1_py="fixed")
-    assert "nobody has checked" in project.land(code=1)["message"]
+    assert "until a reviewer has checked the fix" in project.land(code=1)["message"]
     project.review("U1", closed=["R1-lead-1"])
     failed = project.land(code=3)
     assert "The check of U1 failed" in failed["message"] and failed["next"].endswith("commit U1 --message-file %s" % project.message())
@@ -136,7 +140,7 @@ def test_a_conflict_is_brought_into_the_checkout_and_its_resolution_reviewed(pro
     (path / "page").write_text("main and unit\n2\n")
     project.git("add", "page", cwd=path)
     asked = project.review("U1")
-    diff = Path(asked["diff"]).read_text()
+    diff = Path(asked["reviewers"][0]["diff"]).read_text()
     assert asked["kind"] == "edit" and "-<<<<<<<" in diff and "+main and unit" in diff and "other.py" not in diff
     project.land()
     assert project.git("show", "main:page") == "main and unit\n2"
@@ -272,13 +276,15 @@ def test_a_contract_is_committed_first_and_lets_dependents_start(project):
     project.start()
     path = project.open(api__order="id\n", gen__order="id\n", U1_py="half\n")
     (path / "old").unlink()
-    refused = project.ship("review", "U1", "--contract", code=1)
-    assert refused["other"] == ["U1.py", "old"]
-    subprocess.run(refused["next"], shell=True, env=project.env, check=True)
+    put_away = project.ship("review", "U1", "--contract", code=1)
+    assert put_away["other"] == ["U1.py", "old"]
+    subprocess.run(put_away["next"], shell=True, env=project.env, check=True)
     assert not (path / "U1.py").exists() and (path / "old").exists() and project.git("stash", "list") == ""
     assert "has not been reviewed" in project.land("U1", "--contract", code=1)["message"]
     asked = project.review("U1", "data", args=["--contract"])
     assert asked["kind"] == "contract" and "Paths that count as contract: api/**, gen/*" in Path(asked["reviewers"][0]["brief"]).read_text()
+    for refused in (project.land("U1", "--contract", code=1), project.ship("review", "U1", "--contract", code=1)):
+        assert refused["findings"] == ["R1-lead-1"] and "neither the code nor the plan" in refused["message"]
     project.write(api__order="id\nprice\n")
     assert project.review("U1", closed=["R1-lead-1"], args=["--contract"])["review"] == 2
     project.write(other_py="")
@@ -293,14 +299,14 @@ def test_a_contract_is_committed_first_and_lets_dependents_start(project):
     listed = project.ship("next")
     assert "U2" in listed["can_start"] and listed["open"] == ["U1"] and listed["done"] == []
     project.write(api__order="id\nprice\ntax\n")
-    assert project.land("U1", "--contract", code=1)["next"].endswith("review U1 --contract")
+    assert project.land("U1", "--contract", code=1)["kind"] == "contract"
     assert project.review("U1", args=["--contract"])["review"] == 3
     project.land("U1", "--contract")
     assert len(project.events("contract_committed")) == 2 and project.ship("next")["done"] == []
-    subprocess.run(refused["message"].split("`")[-2], shell=True, env=project.env, check=True, capture_output=True)
+    subprocess.run(put_away["message"].split("`")[-2], shell=True, env=project.env, check=True, capture_output=True)
     assert not (path / "old").exists()
     asked = project.review("U1")
-    assert asked["kind"] == "full" and "half" in Path(asked["diff"]).read_text() and "api/order" not in Path(asked["diff"]).read_text()
+    assert asked["kind"] == "full" and "half" in Path(asked["reviewers"][0]["diff"]).read_text() and "api/order" not in Path(asked["reviewers"][0]["diff"]).read_text()
     project.land()
     assert project.events("unit_committed")[0]["reviews"] == 1
     assert set(project.ship("status")["done"]) == {"U1"}
@@ -382,12 +388,44 @@ def test_a_branch_that_is_checked_out_nowhere_moves_too(project):
     assert project.git("log", "-1", "--format=%s", "main") == "Bake it"
 
 
+@pytest.mark.parametrize("key, value", [("trailer.ifmissing", "doNothing"), ("trailer.plan-unit.key", "Unit-Of")])
+def test_a_commit_never_lands_without_the_line_of_its_unit(project, key, value):
+    project.start()
+    ready(project)
+    project.git("config", key, value)
+    if value == "doNothing":
+        project.land()
+        assert project.ship("status")["done"].keys() == {"U1"}
+    else:
+        assert "Plan-Unit: U1" in project.land(code=2)["message"] and not project.events("check_run")
+
+
+def test_a_unit_whose_work_is_on_the_branch_already_is_told_the_way_out(project):
+    project.start()
+    ready(project)
+    project.commit("without ship", {"U1.py": "bake()\n"})
+    refused = project.land(code=1)
+    assert refused["next"] is None and "takes the unit out of the plan and then sets it aside" in refused["message"]
+
+
+def test_a_branch_that_was_locked_lands_with_the_next_try(project):
+    """git has written the files into the branch's checkout by then."""
+    project.start()
+    ready(project, a="new\n")
+    lock = project.repo / ".git/refs/heads/main.lock"
+    lock.touch()
+    assert "main could not be moved" in project.land(code=1)["message"]
+    assert (project.repo / "a").exists(), "this is the state the test is about"
+    lock.unlink()
+    project.land()
+    assert project.git("status", "--short") == "" and len(project.events("check_run")) == 1
+
+
 # The hook
 
-OLD_HOOK = """#!/bin/sh
-# installed by ship-loop plan-guard
+OTHER_HOOK = """#!/bin/sh
 echo "$@" >> "%s"
-case "$(pwd)" in *old-run) echo "the old tool refuses" >&2; exit 1;; esac
+case "$(pwd)" in *strict) echo "the other hook refuses" >&2; exit 1;; esac
 """
 
 
@@ -401,10 +439,10 @@ def plain(project, cwd=None):
 def test_the_hook_refuses_plain_commits_of_its_run_and_passes_the_others_on(project):
     seen, hook = project.root / "seen", project.repo / ".git/hooks/commit-msg"
     hook.parent.mkdir(exist_ok=True)
-    hook.write_text(OLD_HOOK % seen)
+    hook.write_text(OTHER_HOOK % seen)
     hook.chmod(0o755)
-    old, other = project.root / "old-run", project.root / "other"
-    for path in (old, other):
+    strict, other = project.root / "strict", project.root / "other"
+    for path in (strict, other):
         project.git("worktree", "add", "-q", "-b", path.name, str(path))
     project.start()
     path = project.open()
@@ -413,32 +451,52 @@ def test_the_hook_refuses_plain_commits_of_its_run_and_passes_the_others_on(proj
     code, said = plain(project, path)
     assert code == 1 and "ship --run %s commit U1 --message-file FILE" % project.run in said
     assert not seen.exists()
-    assert plain(project, old) == (1, "the old tool refuses\n") and plain(project, other) == (0, "")
+    assert plain(project, strict) == (1, "the other hook refuses\n") and plain(project, other) == (0, "")
     assert len(seen.read_text().splitlines()) == 2 and "COMMIT_EDITMSG" in seen.read_text()
 
-    # The old tool writes its own hook again when one of its runs is opened, and removes it with its last run.
+    # Somebody installs the other hook again.
     ours = hook.read_text()
-    assert "# installed by ship-loop plan-guard" in ours, "so the old tool replaces it without complaint"
-    hook.write_text(OLD_HOOK % seen)
+    hook.write_text(OTHER_HOOK % seen)
     assert plain(project)[0] == 0
     project.ship("status")
-    assert hook.read_text() == ours and plain(project)[0] == 1 and plain(project, old)[0] == 1
-    hook.unlink()
-    project.review("U1")
-    project.land()
-    assert hook.read_text() == ours and plain(project)[0] == 1 and plain(project, old) == (0, "")
+    assert hook.read_text() == ours and plain(project)[0] == 1 and plain(project, strict)[0] == 1
 
-    # What the hook cannot read must not hold up anybody's commit.
+    # What the hook cannot read must not hold up anybody's commit, and the other hook still has its say.
     whole = project.record.read_text()
     project.record.write_text("{broken\n" + whole)
     code, said = plain(project)
     assert code == 0 and "did not check this commit" in said
+    code, said = plain(project, strict)
+    assert code == 1 and "did not check this commit" in said and "the other hook refuses" in said
     project.record.write_text(whole)
     hook.write_text(ours.replace("commit.py", "gone.py"))
     code, said = plain(project)
     assert code == 0 and "is missing" in said
+    code, said = plain(project, strict)
+    assert code == 1 and "is missing" in said and "the other hook refuses" in said
     project.ship("status", "--close", "enough")
     assert plain(project)[0] == 0
+
+
+def test_the_hook_of_the_retired_tool_is_replaced_for_good(project):
+    hook = project.repo / ".git/hooks/commit-msg"
+    saved = hook.with_name("commit-msg.before-ship")
+    retired = "#!/bin/sh\n# installed by ship-loop plan-guard\necho retired >&2\nexit 1\n"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text(retired)
+    hook.chmod(0o755)
+    project.start()
+    assert plain(project)[0] == 1 and not saved.exists()
+    project.git("switch", "-q", "-c", "elsewhere")
+    assert plain(project) == (0, "")
+    # The version before this one kept it, and had its mark in its own hook.
+    ours = hook.read_text()
+    hook.write_text(ours.replace("tool=", "# installed by ship-loop plan-guard\ntool=", 1))
+    saved.write_text(retired)
+    saved.chmod(0o755)
+    assert plain(project)[0] == 1
+    project.ship("status")
+    assert hook.read_text() == ours and not saved.exists() and plain(project) == (0, "")
 
 
 def test_a_hook_folder_of_the_project_is_left_alone(project):
@@ -506,6 +564,39 @@ def test_a_unit_set_aside_during_its_check_is_not_committed(project, checking):
     project.ship("review", "U1", "--exit", "set-aside", "--reason", "the owner has to choose")
     said, code = checking()
     assert code == 2 and "U1 is not open" in said and project.git("log", "-1", "--format=%s") == "settings"
+
+
+def test_an_area_that_fails_during_the_check_holds_the_commit(project):
+    project.settings(check="touch ../began; while [ ! -e ../go ]; do sleep 0.02; done")
+    project.commit("settings")
+    project.start()
+    project.finish("U1")
+    project.finish("U2")
+    ready(project, "U3")
+    process = begin(project, "commit", "U3", "--message-file", project.message())
+    wait_for((project.root / "units/began").exists)
+    tip = project.git("rev-parse", "main")
+    failed = {"scope": "area", "area": "orders", "commit": tip, "tree": "t", "ok": False}
+    project.append({"event": "check_run", **failed, "seconds": 1, "postponed": [], "covers": [], "log": "l"})
+    (project.root / "units/go").touch()
+    said = process.communicate()[1]
+    assert process.returncode == 1 and "waits for area orders" in said and project.git("rev-parse", "main") == tip
+
+
+def test_an_ignored_file_that_appears_during_the_check_is_not_overwritten(project):
+    project.settings(check="touch ../began; while [ ! -e ../go ]; do sleep 0.02; done")
+    project.commit("settings", {".gitignore": "*.local\n"})
+    project.start()
+    path = project.open()
+    (path / "my.local").write_text("the unit's\n")
+    project.git("add", "-f", "my.local", cwd=path)
+    project.review("U1")
+    process = begin(project, "commit", "U1", "--message-file", project.message())
+    wait_for((project.root / "units/began").exists)
+    (project.repo / "my.local").write_text("the lead's\n")
+    (project.root / "units/go").touch()
+    assert "main could not be moved" in process.communicate()[1] and process.returncode == 1
+    assert (project.repo / "my.local").read_text() == "the lead's\n"
 
 
 def test_a_branch_that_moved_during_the_check_is_not_moved_back(project, checking):

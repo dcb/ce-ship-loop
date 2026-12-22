@@ -14,7 +14,7 @@ from record import locked, open_runs, read_settings, state_dir, write_file
 from review import checkout_of, need, rounds
 
 HERE = Path(__file__).resolve().parent
-UNREVIEWED = {"edit": "changed since its last review", "fix": "has fixes nobody has checked", "last": "has fixes nobody has checked"}
+OLD_TOOL = b"# installed by ship-loop plan-guard"  # in its hook, which is replaced for good, as the tool is
 PLAIN_COMMIT = 9  # the hook's exit code for a commit it refuses
 
 
@@ -44,11 +44,12 @@ def commit_unit(args, run, look):
     if tree == tree_of(run.repo, run.tip):
         if args.contract and unit in run.contracts:
             return landed(run, unit, run.contracts[unit], scope)
-        raise Refused("The checkout of %s holds no change to commit: %s" % (unit, path), run.command("next", unit))
-    kind = need(run, unit, now, args.contract)
-    if kind:
-        why = "The contract of " * args.contract + "%s %s. The lead asks for that." % (unit, UNREVIEWED.get(kind, "has not been reviewed"))
-        raise Refused(why, run.command("review", unit, *["--contract"] * args.contract))
+        why = "%s holds nothing that %s does not have. If the work of %s came there with another commit, the lead " \
+              "takes the unit out of the plan and then sets it aside. Tell the lead."
+        raise Refused(why % (path, run.branch, unit))
+    kind, why, fields = need(run, unit, now, args.contract)
+    if why:  # what to do about it is the lead's, so the builder gets no command: it would show it a reviewer's key
+        raise Refused(why + ". Tell the lead.", kind=kind, **{k: v for k, v in fields.items() if k != "commands"})
     if conflicts:
         stand_on(path, now)
         here = "git -C %s " % shlex.quote(str(path))
@@ -110,7 +111,11 @@ def read_message(path, *trailers):
     if not text:
         raise Refused("The message in %s is empty. Say there what changed and why." % path, code=BROKEN)
     options = [word for trailer in trailers for word in ("--trailer", trailer)]
-    return git(".", "interpret-trailers", "--no-divider", *options, text=text + "\n") + "\n"
+    text = git(".", "interpret-trailers", "--no-divider", "--if-missing", "add", *options, text=text + "\n") + "\n"
+    if not {*trailers} <= {*text.splitlines()}:
+        why = "git's settings for trailers change the lines %s. `git config --get-regexp ^trailer` shows them."
+        raise Refused(why % ", ".join(trailers), code=BROKEN)
+    return text
 
 
 def require_ready(run, unit):
@@ -237,13 +242,13 @@ def restore_hook(repo):
         hook.parent.mkdir(exist_ok=True)
         there = hook.read_bytes() if hook.exists() else b""
         saved = hook.with_name("commit-msg.before-ship")
+        if saved.exists() and OLD_TOOL in saved.read_bytes():
+            saved.unlink()  # an earlier version kept it
         if there == text and os.access(hook, os.X_OK):
             return ""
-        if there and first not in there:
+        if there and first not in there and OLD_TOOL not in there:
             saved.write_bytes(there)
             saved.chmod(hook.stat().st_mode)
-        elif not there and saved.exists() and b"# installed by ship-loop plan-guard" in saved.read_bytes():
-            saved.unlink()  # the older tool removes its hook with its last run, and then it must not come back either
         write_file(hook, text.decode(), 0o755)
     except OSError as error:
         return "The commit hook could not be installed: %s.\n" % error

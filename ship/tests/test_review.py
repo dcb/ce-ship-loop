@@ -28,7 +28,7 @@ def test_the_brief_holds_the_change_the_plan_and_no_key(project):
     assert "Write the table." in text and "one order survives a restart" in text and str(project.path) in text
     assert "break it.**" in text and "{{" not in text and "@when" not in text and "attacker" not in text
     assert str(Path(__file__).parents[1] / "checklist.md") in text
-    assert "+first" in Path(asked["diff"]).read_text() and asked["diff"] in text
+    assert "+first" in Path(asked["reviewers"][0]["diff"]).read_text() and asked["reviewers"][0]["diff"] in text
     key = asked["reviewers"][0]["key"]
     everything = [p for folder in (project.state, project.repo, project.path) for p in folder.rglob("*") if p.is_file()]
     assert not [p for p in everything if key.encode() in p.read_bytes()], "the builder can read all of this"
@@ -43,8 +43,12 @@ def test_a_result_needs_the_unused_key_of_its_review(project):
     reviewer = project.ship("review", "U1")["reviewers"][0]
     assert "given this key" in project.submit({"key": "guess"}, code=1)["message"]
     waiting = project.ship("review", "U1", code=1)
-    assert waiting["waiting"] == ["lead"] and waiting["next"].endswith("review U1 --replace lead")
-    second = project.ship(*shlex.split(waiting["next"])[1:])
+    assert waiting["waiting"] == ["lead"] and waiting["next"] is None, "waiting is not a step"
+    again, = waiting["commands"]
+    assert again.endswith("review U1 --replace lead") and "Only if that reviewer is gone" in waiting["message"]
+    step = project.ship("status")["to_do"][0]
+    assert step["command"] is None and again in step["what"]
+    second = project.ship(*shlex.split(again)[1:])
     assert (second["review"], second["kind"]) == (1, "full")
     assert "no longer counts" in project.submit(reviewer, code=1)["message"]
     project.submit(second["reviewers"][0], None)
@@ -85,9 +89,31 @@ def test_specialists_join_by_the_paths_of_the_change(project):
     assert "waits for the result of database" in waiting["message"]
     project.submit(asked["reviewers"][1], "data")
     assert any("U1 is open (R1-database-1 still open)" in step["what"] for step in project.ship("status")["to_do"])
-    project.write(web__order_html="", U1_py="fixed\n")
-    asked = project.ship("review", "U1")
+    project.write(U1_py="fixed\n")
+    (project.path / "db/orders").write_text("table 2\n")
+    asked = project.review("U1", closed=["R1-database-1"])
     assert [r["role"] for r in asked["reviewers"]] == ["lead"], "only the lead reviewer checks fixes"
+
+
+def test_a_specialist_whose_paths_come_later_reads_the_whole_change(project):
+    with_specialists(project)
+    project.start()
+    project.open(a_py="first\n")
+    project.review("U1")
+    project.write(auth__login="open\n")
+    asked = project.ship("review", "U1")
+    assert (asked["kind"], [r["role"] for r in asked["reviewers"]]) == ("edit", ["lead", "security"])
+    again = project.ship("review", "U1", "--replace", "security")["reviewers"][0]
+    for text, diff in ((brief(asked, "security"), asked["reviewers"][1]["diff"]), (Path(again["brief"]).read_text(), again["diff"])):
+        assert "You are the attacker" in text and "{{" not in text
+        assert "+first" in Path(diff).read_text() and "+open" in Path(diff).read_text()
+    assert "a check of what changed" in brief(asked) and "+first" not in Path(asked["reviewers"][0]["diff"]).read_text()
+    project.submit(asked["reviewers"][0])
+    project.submit(again, "security")
+    project.write(auth__login="closed\n", web__page_html="")
+    (project.path / "web/page.html").write_text("")
+    asked = project.review("U1", closed=["R2-security-1"])
+    assert (asked["kind"], [r["role"] for r in asked["reviewers"]]) == ("fix", ["lead", "usability"]), "nobody comes twice"
 
 
 def test_a_unit_that_needs_all_reviewers_is_called_too_broad(project):
@@ -107,7 +133,7 @@ def test_a_fix_check_holds_the_fix_and_the_open_findings_only(project):
     assert "neither the code nor the plan" in refused["message"] and refused["findings"] == ["R1-lead-1"]
     project.write(a_py="one\nthree\n")
     asked = project.ship("review", "U1")
-    diff, text = Path(asked["diff"]).read_text(), brief(asked)
+    diff, text = Path(asked["reviewers"][0]["diff"]).read_text(), brief(asked)
     assert asked["kind"] == "fix" and "-two\n+three" in diff and "untouched" not in diff
     assert "R1-lead-1. too salty" in text and "eating it, one is thirsty" in text and "R1-lead-2. " not in text
     assert "leave them out" in text and "Is each finding closed" in text and "What did the edit break" not in text
@@ -121,7 +147,43 @@ def test_a_finding_can_be_answered_by_changing_the_plan(project):
     project.open()
     project.review("U1", "requirement")
     project.commit("smaller", {"plan.md": (project.repo / "plan.md").read_text().replace("Write the table.", "Write half the table.")})
-    assert project.ship("review", "U1")["kind"] == "fix"
+    asked = project.ship("review", "U1")
+    text = brief(asked)
+    assert asked["kind"] == "fix" and "The plan changed too" in text and "Write half the table." in text
+    assert "had deleted a file" not in text and Path(asked["reviewers"][0]["diff"]).read_text() == "\n"
+
+
+def test_taking_the_last_lines_out_of_the_plan_is_a_change_of_it(project):
+    text = (project.repo / "plan.md").read_text()
+    project.commit("longer", {"plan.md": text + "\nPrint a poster.\n"})
+    project.start()
+    project.open("U4")
+    project.review("U4", "requirement")
+    project.commit("cut", {"plan.md": text})
+    assert project.ship("review", "U4")["kind"] == "fix"
+
+
+def test_what_a_reviewer_adds_to_a_finding_does_not_replace_what_the_tool_says_of_it(project):
+    project.start()
+    project.open()
+    own = {"id": "F1", "review": "R1", "closed": True}
+    finding = {"title": "salty", "where": "a:1", "blocks": "data", "failure": "thirst", "fix": "water", "from_fix": False}
+    project.submit(project.ship("review", "U1")["reviewers"][0], findings=[{**finding, **own}])
+    found, = project.ship("status", "U1")["blocking"]
+    assert (found["id"], found["review"], found["closed"]) == ("R1-lead-1", 1, False)
+    fix(project, 1)
+    project.review("U1", closed=["R1-lead-1"])
+    project.land()
+
+
+def test_only_the_lead_asks_for_reviews(project):
+    project.start()
+    path = project.open()
+    (path / "deep").mkdir()
+    for here in (path, path / "deep"):
+        refused = project.ship("review", "U1", code=1, cwd=here)
+        assert refused["next"] is None and "Only the lead" in refused["message"]
+    assert not project.events("review_asked")
 
 
 def test_the_first_review_never_leads_to_a_way_out(project):
@@ -146,15 +208,19 @@ def test_two_fix_checks_then_a_way_out_then_one_last_check(project):
         fix(project, n)
         assert project.review("U1", still=["R1-lead-1"])["kind"] == "fix"
     fix(project, 3)
-    for refused in (project.ship("review", "U1", code=1), project.land(code=1)):
-        assert refused["offered"] == ["cut", "change", "builder"] and refused["next"] is None
-    assert "set-aside" not in refused["message"]
+    landing = project.land(code=1)
+    assert landing["offered"] == ["cut", "change", "builder"] and "commands" not in landing
+    assert "ship" not in landing["message"] and landing["message"].endswith("Tell the lead.")
+    refused = project.ship("review", "U1", code=1)
+    assert refused["offered"] == ["cut", "change", "builder"] and refused["next"] is None
+    assert "set-aside" not in refused["message"] and refused["commands"][2] in refused["message"]
     project.ship(*shlex.split(refused["commands"][2])[1:])
     asked = project.review("U1", still=["R1-lead-1"])
     assert asked["kind"] == "last" and "**builder: R1-lead-1 still open**" in brief(asked)
     fix(project, 4)
     refused = project.ship("review", "U1", code=1)
     assert refused["offered"] == ["set-aside"] and "--exit set-aside" in refused["next"]
+    assert project.land(code=1)["next"] is None
     assert project.ship("review", "U1", "--exit", "cut", "--reason", "x", code=1)["offered"] == ["set-aside"]
     project.ship(*shlex.split(refused["next"])[1:])
     assert project.ship("next")["set_aside"] == ["U1"]
@@ -184,9 +250,10 @@ def test_an_edit_after_a_clean_review_is_read_alone_and_costs_no_fix_check(proje
         project.review("U1", **({"still": ["R1-lead-1"]} if n == 1 else {"closed": ["R1-lead-1"]}))
     assert "reviewed as it is now" in project.ship("review", "U1", code=1)["message"]
     project.write(b_py="edited\n")
-    assert project.land(code=1)["next"].endswith("review U1")
+    refused = project.land(code=1)
+    assert refused["next"] is None and refused["kind"] == "edit" and "changed since its last review" in refused["message"]
     asked = project.review("U1", "data")
-    diff = Path(asked["diff"]).read_text()
+    diff = Path(asked["reviewers"][0]["diff"]).read_text()
     assert asked["kind"] == "edit" and "+edited" in diff and "a.py" not in diff
     assert project.ship("review", "U1", code=1)["offered"] == ["cut", "change", "builder"]
 
@@ -210,6 +277,16 @@ def test_a_design_review_comes_first_where_the_plan_names_one(project):
         assert project.review("U1", still=["R2-lead-1"])["kind"] == "fix", "the design review used up no fix check"
 
 
+def test_a_way_out_is_refused_while_only_the_contract_was_reviewed(project):
+    with (project.repo / "ship.toml").open("a") as out:
+        out.write('contract = ["api"]\n')
+    project.commit("settings")
+    project.start()
+    project.open(api="id\n")
+    project.review("U1", "data", args=["--contract"])
+    assert project.ship("review", "U1", "--exit", "cut", "--reason", "x", code=1)["offered"] == []
+
+
 def test_a_review_of_nothing_is_refused(project):
     project.start()
     project.ship("next", "U1")
@@ -223,7 +300,7 @@ def test_generated_files_are_named_and_not_shown(project):
     project.open(U1_py="bake()\n")
     (project.path / "api.gen").write_text("generated code\n")
     asked = project.ship("review", "U1")
-    assert "- api.gen" in brief(asked) and "generated code" not in Path(asked["diff"]).read_text()
+    assert "- api.gen" in brief(asked) and "generated code" not in Path(asked["reviewers"][0]["diff"]).read_text()
 
 
 def test_a_unit_can_be_read_in_full_without_changing_anything(project):
@@ -281,7 +358,9 @@ def test_reviewers_of_one_review_do_not_answer_for_each_other(project):
     project.start()
     project.open(db__orders="")
     lead, database = project.ship("review", "U1")["reviewers"]
-    project.submit(database, "data")
+    project.submit(database, "data", None)
+    lead = project.ship("review", "U1", "--replace", "lead")["reviewers"][0]
+    assert "R1-database-1" not in Path(lead["brief"]).read_text() and "too salty" not in Path(lead["brief"]).read_text()
     project.submit(lead, "cost")  # needs no answer to what the other one found meanwhile
     project.write(U1_py="fixed\n")
     lead = project.ship("review", "U1")["reviewers"][0]
@@ -297,7 +376,7 @@ def test_a_reviewer_asked_again_reads_the_same_change(project):
     first = project.ship("review", "U1")
     project.write(U1_py="edited meanwhile\n")
     second = project.ship("review", "U1", "--replace", "lead")
-    assert Path(first["diff"]).read_text() == Path(second["diff"]).read_text()
+    assert Path(first["reviewers"][0]["diff"]).read_text() == Path(second["reviewers"][0]["diff"]).read_text()
     project.submit(second["reviewers"][0])
     assert project.ship("review", "U1")["kind"] == "edit"
 

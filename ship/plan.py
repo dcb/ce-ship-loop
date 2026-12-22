@@ -27,7 +27,6 @@ class Unit:
     size: int | None = None
     dependencies: list = field(default_factory=list)
     requirements: list = field(default_factory=list)
-    contract: bool = False
     design_review: str = ""
 
 
@@ -86,7 +85,6 @@ def parse(text):
             size=int(re.sub(r"\D", "", size.group())) if size else None,
             dependencies=list(dict.fromkeys(UNIT_REF.findall(depends))),
             requirements=list(dict.fromkeys(CITED.findall(fields.get("Requirements", "")))),
-            contract=fields.get("Kind", "").strip("` ").lower().startswith("contract"),
             design_review=fields.get("Design review", ""),
         )
     if not units:

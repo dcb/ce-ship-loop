@@ -241,7 +241,8 @@ class Run:
                     found[answer["id"]]["closed"] = answer["closed"]
             for n, finding in enumerate(result["findings"], 1):
                 id = "R%s-%s-%d" % (e["review"], e["role"], n)
-                found[id] = {"id": id, "review": e["review"], **finding, "closed": False}
+                # The tool's own fields come last: a reviewer may have written an `id` too.
+                found[id] = {**finding, "id": id, "review": e["review"], "closed": False}
         return [f for f in found.values() if not f["closed"]]
 
     def says(self, unit):

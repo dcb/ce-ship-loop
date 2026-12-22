@@ -15,7 +15,7 @@ def test_reads_fields_with_and_without_dashes():
         "### U1. First\n\n**Area:** a\n**Kind:** contract\n**Size:** ~1,200 lines (700/0/500)\n"
         "### U2. Second\n- **Area:** b\n- **Dependencies:** U1, S2U3 and\n  the menu\n- **Design review:** required. Look at the lock.\n\nU7 is mentioned here.\n"
     ).units
-    assert (units["U1"].area, units["U1"].contract, units["U1"].size) == ("a", True, 1200)
+    assert (units["U1"].area, units["U1"].size) == ("a", 1200)
     assert (units["U2"].area, units["U2"].dependencies) == ("b", ["U1"])
     assert units["U2"].design_review == "required. Look at the lock."
 
