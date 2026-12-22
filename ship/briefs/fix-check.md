@@ -63,7 +63,7 @@ Do not search the rest of the unit again. If you come across a blocking defect t
 
 ## What counts as a finding
 
-`blocks` sorts them, and only these block: `requirement` (it breaks a requirement or the unit's text), `data` (it loses, damages or exposes data),
+`blocks` sorts them, and only these block: `requirement` (something a requirement or the unit's text promises does not happen in real use), `data` (it loses, damages or exposes data),
 `cost` (it costs money it should not), `security` (it opens a hole), `stuck` (it leaves a person unable to go on). Anything else is `null`:
 recorded, and nobody has to act on it.
 

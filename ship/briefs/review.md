@@ -123,7 +123,7 @@ Report every defect you can show, small ones too. `blocks` sorts them, and only 
 
 | `blocks` | Meaning |
 |---|---|
-| `requirement` | It breaks a requirement or the unit's text |
+| `requirement` | Something a requirement or the unit's text promises does not happen, in a case that will come up in real use |
 | `data` | It loses, damages or exposes data |
 | `cost` | It costs money it should not |
 | `security` | It opens a hole |
@@ -134,6 +134,8 @@ Report every defect you can show, small ones too. `blocks` sorts them, and only 
   further until you can, or leave it out. "Could be a problem" is not a finding. Where a short test or script can show it, run it.
 - Report a cause once, and name every place it occurs. The builder then fixes the whole class instead of one line.
 - Say what to change in `fix`, as small as it can be. Do not ask for options, layers or tests nobody needs.
+- Every blocking finding costs a round, so block only what must not go out. An edge nobody will meet, a document or list that is out of date,
+  a test that could be stricter and a cleaner way to do it are worth recording and get `null`.
 - A missing test blocks only if behaviour that matters could break unnoticed.
 - No findings is a good answer when it is true. Do not fill the list.
 @when noted
