@@ -41,8 +41,8 @@ limit is left out with `--without ACCOUNT`.
 tool as the model. It always means the newest version.
 
 `family` in the answer is the provider's. For `exceptional` and `alternate-reviewer` take the first step whose `family` differs
-from the one that wrote the code. If there is none, that way is not open, and you say so in your report. Only when that agent
-refuses the task, take the next step after it, whatever its `family`.
+from the one that wrote the code. Only when that agent refuses the task, take the next step after it, whatever its `family`. If no
+step differs, that way is not open, and you say so in your report. A second opinion then comes from the role `reviewer`.
 
 The newest version on any usable account wins. If several accounts offer the same one, the owner's order decides, and without an
 order the one that T3 lists first. `accounts_not_in_catalog` names accounts of the order that T3 does not list: a wrong name or

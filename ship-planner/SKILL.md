@@ -20,7 +20,7 @@ Use the planning skill you have, or write the draft yourself. It must settle:
 - the decisions that several units rely on, each with its reason
 - what the code already has for this. Read it before you plan something new
 
-Say what must be true, not how the code is written inside. A wrong detail in the plan becomes a wrong detail in every unit.
+Say what must be true, not how the code is written inside.
 
 If a plan is already approved, keep its requirements, acceptance and unit numbers, and change only what stops it from being built.
 
@@ -75,6 +75,8 @@ A customer cancels an order that has not been sent. The stock is free again and 
   of use.
 - `**Critical:**` only for a safeguard whose failure loses money or data, or lets someone in. Its tests are proved by breaking the
   code on purpose, which costs time.
+- `**Contract first:** yes` when the unit commits its own interface before the rest. The builder goes by this line only.
+- Nothing that has to happen after the unit's commit. That belongs to the check of its area.
 - The test scenarios name the failures that matter: twice, at once, interrupted, not allowed, malformed. One test for each is
   enough.
 - Do not add `**Design review:**` to new units, because section 5 does that work for the whole plan. Leave it where an approved
@@ -82,11 +84,12 @@ A customer cancels an order that has not been sent. The stock is free again and 
 
 ## 4. Check the order
 
-`ship plan PLAN` says whether the units can be built in order, and which are too large. Correct the plan and repeat it
-until nothing is listed. In a plan that is already approved, units listed as too large may stay. They are split during the build.
+`ship plan PLAN` says whether the units can be built in order, and which are too large. Correct the plan and repeat it until
+nothing is listed. In a plan that is already approved, units listed as too large may stay. The builder splits one only when it
+really grows too large.
 
 If the repository has no `ship.toml`, write one as `../ship/CONTRACT.md` describes in section 2. If the project lacks one of the
-three check commands, the first unit makes them.
+three check commands, make it. Both go into an ordinary commit before the build starts, not into a unit.
 
 ## 5. Have it reviewed, once
 
@@ -105,12 +108,11 @@ Give each this message, filled in:
 > goes wrong and when, and the smallest correction. If there are none, say so.
 
 Correct the plan for all findings in one go. Where a finding is wrong, write down why. Then let one new session check only the
-corrections: give it the findings, your answers and the changed text. Correct what it still finds. That was the last review.
-Another round would find other things, and the review of each unit is still to come. If a question of scope is open, it is the
-owner's.
+corrections: give it the findings, your answers and the changed text. Correct what it still finds. That was the last review. If a
+question of scope is open, it is the owner's.
 
 ## 6. Hand it over
 
-Run `ship plan PLAN` once more, and commit the plan and `ship.toml` on the build branch. Then tell the owner, in plain words: what
-will work after each area, what is not included, and the decisions you need from them, each with your recommendation. The name of
-a thing first, its code in brackets after it. Then stop. The build starts when the owner says so, with `../ship/SKILL.md`.
+Run `ship plan PLAN` once more, and commit the plan on the build branch. Then tell the owner, in plain words: what will work after
+each area, what is not included, and the decisions you need from them, each with your recommendation. The name of a thing first,
+its code in brackets after it. Then stop. The build starts when the owner says so, with `../ship/SKILL.md`.

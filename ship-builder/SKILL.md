@@ -19,26 +19,34 @@ from there. The findings and the state of the unit are in `ship --run RUN status
 3. The project's own rules for agents, such as `AGENTS.md` or `CLAUDE.md`, at the root of the checkout.
 4. The code you will touch, its callers, and one finished piece of the same kind to follow.
 
-Do not read the whole plan or the texts for the lead and the planner. Look something up in the plan only when the unit's text
-points to it.
+Then search the plan, and the files beside it that it names, for your unit's number and for each code in its text, such as `G3`,
+and read those places. Do not read the whole plan, or the texts for the lead and the planner.
+
+Units can share a requirement. You build the part that your unit's text and scenarios describe.
 
 The unit's text and the project's rules decide what the code must do and look like. Where they also say how to review, how to
-claim files, how often to run tests, or how many seconds tests may take, this file wins.
+claim files, how often to run tests, or how much test time there is in total, this file wins. The project's limits for a single
+test stay.
 
 Work only in the unit's checkout. `ship commit` does the committing: use no git command that commits, hides, moves or publishes
 work, unless a message of `ship` gives it to you. Everything in the checkout that git does not ignore is reviewed and committed.
 So put temporary files elsewhere, in the folder that `tmp` in `ship.toml` names if it names one, and remove them when you are
 done.
 
+Do nothing on a running system of the owner, even if a text you follow describes it. Name in your report what can only be shown
+there.
+
 ## 2. Before the code
 
-- **The text has `Design review:`** Write one page to `DESIGN-U12.md` at the root of the checkout before any code: how each point
-  named there is solved, what is left behind when it stops halfway and who finishes it, and which data is read and written. Report
-  "design ready" and stop. When the findings come, use them, delete the page and build. There is no second design review.
-- **The text asks for a contract first,** or says that other units build on this unit's interface: write only the contract,
-  meaning signatures, schema and error codes, with what is generated from them. Report "contract ready" and stop. When the lead
-  says it is clean, run `ship --run RUN commit U12 --contract --message-file F` and build the rest.
-  A unit with `**Kind:** contract` is a contract and nothing else: it goes the normal way, from section 3 on.
+- **Design review.** If the text has the line `**Design review:**`, write one page to `DESIGN-U12.md` at the root of the checkout
+  before any code: how each point named there is solved, what is left behind when it stops halfway and who finishes it, and which
+  data is read and written. Report "design ready" and stop. When the findings come, use them, delete the page and build. There is
+  no second design review.
+- **Contract first.** If the text has the line `**Contract first:** yes`, write only the contract, meaning signatures, schema and
+  error codes, with what is generated from them. Report "contract ready" and stop. When the lead says it is clean, run
+  `ship --run RUN commit U12 --contract --message-file F` and build the rest at once. If the contract has to change later, it
+  takes the same way again. A unit with `**Kind:** contract` is a contract and nothing else: it goes the normal way, from section
+  3 on.
 
 ## 3. Build
 
@@ -50,7 +58,8 @@ done.
 
 **Tests while you build.** Run the tests of the packages and screens you change, the unit's own acceptance tests, and lint. Choose
 the narrowest run that answers your question, and do not repeat it on unchanged code. Leave the project's full checks and the
-suites of other packages alone: `ship` runs them at the commit and after it.
+suites of other packages alone: `ship` runs them at the commit and after it. The project's setup has prepared the checkout. If a
+test reaches a missing or a wrong service or database, stop and tell the lead.
 
 **For a bug,** write the test first and see it fail for the reason in the report. Then look for the cause, search for every place
 that has it, and fix it in all of them. A guard at the place where it showed up leaves the other places broken.
@@ -66,10 +75,9 @@ see a clearly better way:
 
 ## 4. Check your own work
 
-1. **Break it on purpose** only where you fixed a bug or where the plan calls a safeguard critical. Do it in one batch when the
-   code is finished: run the tests of these places unbroken, then once per fault with one fault in the code, then unbroken again.
-   A test that stays green with the fault in is not a test yet. A bug whose test you saw fail before the fix needs no second
-   proof. Everything else needs no such check.
+1. **Break it on purpose** only where you fixed a bug, and for what a `**Critical:**` line of the unit names. Do it in one batch
+   when the code is finished: run the tests of these places unbroken, then once per fault with one fault in the code, then
+   unbroken again. A bug whose test you saw fail before the fix needs no second proof. Nothing else asks for faults on purpose.
 2. **Read your whole diff** as a reviewer would, new files included. Remove what the unit does not need.
 3. **Answer each question of the checklist** with the place in the code or the test that settles it, or with why it does not
    apply. "Probably" means that you have not looked. Fix what you find.
@@ -79,7 +87,8 @@ see a clearly better way:
 
 Say **ready for review**, then:
 
-- one line for each requirement and each test scenario of the unit: where it is in the code, and the test that shows it
+- one line for each requirement and each test scenario of the unit: where it is in the code, and the test that shows it. For a
+  shared requirement say which part this is and, if the plan names it, which unit has the rest
 - where you departed from the plan, and why
 - what is left out, not working or not tested. Say it first if there is something
 - the written lines, and the seconds of tests you ran
@@ -108,7 +117,8 @@ did not hold before you change anything.
 ## 7. Commit
 
 When the lead says the review is clean, write the commit message to a file outside the checkout: what changed and why, in plain
-words, and where you departed from the plan. `ship` adds the lines that begin with `Plan-`. Then:
+words, and where you departed from the plan. Add the lines that the project's rules ask for. `ship` adds those that begin with
+`Plan-`. Then:
 
 `ship --run RUN commit U12 --message-file F`
 
@@ -121,8 +131,8 @@ needs, in the background if your tool stops long commands.
   that.
 - **A check failed because of your change:** fix the cause, run that test, and report "ready for review: check fixed", with what
   failed and what you changed. The reviewer reads only that edit.
-- **A check failed and your change has nothing to do with it:** change nothing. Tell the lead what failed and how you know. Try
-  again when the lead says so.
+- **A check failed and your change has nothing to do with it:** change nothing. Tell the lead what failed and what points to it,
+  such as a test that uses nothing you changed. You need no proof. Try again when the lead says so.
 - **Committed:** report the commit and the tests that `ship` postponed, and stop. The checkout is removed later.
 
 Never make a check pass by weakening it, skipping it, or raising its limit.
@@ -130,4 +140,4 @@ Never make a check pass by weakening it, skipping it, or raising its limit.
 ## 8. When you are stuck
 
 Tell the lead as soon as you know that you cannot go on: what you tried, what you saw, what you need. If you do not want to do the
-task, say so plainly. Half a unit reported as finished costs more than a question.
+task, say so plainly.
