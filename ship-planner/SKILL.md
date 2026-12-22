@@ -82,8 +82,8 @@ A customer cancels an order that has not been sent. The stock is free again and 
 
 ## 4. Check the order
 
-`ship plan PLAN` says whether the units can be built in order, and which are too large. Repeat it until nothing is left to
-correct.
+`ship plan PLAN` says whether the units can be built in order, and which are too large. Correct the plan and repeat it
+until nothing is listed. In a plan that is already approved, units listed as too large may stay. They are split during the build.
 
 If the repository has no `ship.toml`, write one as `../ship/CONTRACT.md` describes in section 2. If the project lacks one of the
 three check commands, the first unit makes them.
