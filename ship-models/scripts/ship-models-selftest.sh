@@ -442,6 +442,33 @@ expect RESOLVED 0 -- invoke resolve --harness t3 --role orchestrator --roster "$
 [ "$(jget "['target']['providerInstanceId']")" = second ] || fail "wrong account for newest version"
 expect RESOLVED 0 -- invoke resolve --harness t3 --role builder --roster "$WORK/versions.json"
 [ "$(jget "['target']['providerInstanceId']")" = first ] || fail "preserve eligible account order on ties"
+# The owner's account order decides between equal versions, and only between those.
+expect ACCOUNTS 0 -- invoke accounts
+[ "$(jget "['accounts']")" = "[]" ] || fail "no account order by default"
+expect ACCOUNTS 0 -- invoke accounts second first elsewhere
+[ ! -e "$SHIP_MODELS_PATH" ] || fail "the account order must not be in the mapping: older versions refuse a key they do not know"
+versions_resolve() { invoke resolve --harness t3 --roster "$WORK/versions.json" "$@"; }
+expect RESOLVED 0 -- versions_resolve --role builder
+[ "$(jget "['target']['providerInstanceId']")" = second ] || fail "the owner's order should decide a tie"
+[ "$(jget "['accounts_not_in_catalog']")" = "['elsewhere']" ] || fail "an account the catalog lacks should be named"
+expect RESOLVED 0 -- versions_resolve --role builder --without second
+[ "$(jget "['target']['providerInstanceId']")" = first ] || fail "--without should leave an account out"
+expect NO_MATCH 1 -- versions_resolve --role builder --without second --without first
+expect ACCOUNTS 0 -- invoke accounts excluded first
+expect RESOLVED 0 -- versions_resolve --role orchestrator
+[ "$(jget "['target']['providerInstanceId']")" = second ] || fail "a newer version beats the account order"
+expect RESOLVED 0 -- versions_resolve --role builder
+[ "$(jget "['target']['providerInstanceId']")" = first ] || fail "the order must not admit an account that cannot run the task"
+expect RESET 0 -- invoke reset
+expect SHOWN 0 -- invoke show
+[ "$(jget "['accounts']")" = "['excluded', 'first']" ] || fail "reset of the mapping should keep the account order"
+expect SYNTAX 1 -- invoke accounts first first
+expect SYNTAX 1 -- invoke accounts --clear first
+printf '{not json' >"$WORK/ship-models-accounts.json"
+expect ACCOUNTS 1 -- versions_resolve --role builder
+expect ACCOUNTS 0 -- invoke accounts first
+expect ACCOUNTS 0 -- invoke accounts --clear
+[ ! -e "$WORK/ship-models-accounts.json" ] || fail "--clear should remove the order"
 # red: break the neon matcher in a copy; the same assertion must now fail
 BROKEN="$WORK/ship-models-broken.py"
 sed 's/ and "orchestrator" not in leaf//' "$SCRIPT" >"$BROKEN"

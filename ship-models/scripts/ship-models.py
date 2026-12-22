@@ -2,8 +2,9 @@
 """ship-models - fail-closed role-to-model routing for ship-loop / ship-unit.
 
 Owns compiled-in defaults, write-time validation, and
-~/.claude/ship-models.json. Tests set SHIP_MODELS_PATH; consumers
-must not.
+~/.claude/ship-models.json, with the owner's account order in
+ship-models-accounts.json beside it. Tests set SHIP_MODELS_PATH;
+consumers must not.
 
 Output contract
   success            status WORD on line 1, compact JSON on line 2, exit 0
@@ -75,7 +76,7 @@ DEFAULTS = {
         "reviewer": ["claudeAgent:opus"],
         "alternate-reviewer": ["codex:astra@high"],
         "scout": ["claudeAgent:haiku", "claudeAgent:sonnet"],
-        "exceptional": ["codex:astra@high"],
+        "exceptional": ["codex:astra@high", "claudeAgent:fable"],
     },
 }
 
@@ -180,6 +181,11 @@ def config_path() -> Path:
     return Path.home() / ".claude" / "ship-models.json"
 
 
+def accounts_path() -> Path:
+    # A file of its own: an installed older version refuses a mapping that has a key it does not know.
+    return config_path().with_name(config_path().stem + "-accounts.json")
+
+
 def refuse(word: str, message: str, **detail) -> None:
     payload = {"recovery": RECOVERY}
     payload.update(detail)
@@ -231,6 +237,20 @@ def load_overrides(path: Path) -> dict:
     return out
 
 
+def load_accounts() -> list:
+    """The owner's account order, best first. Without one, the order of the catalog decides."""
+    path = accounts_path()
+    if not path.exists():
+        return []
+    try:
+        order = json.loads(path.read_text(encoding="utf-8"))["accounts"]
+        if not isinstance(order, list) or not all(isinstance(item, str) and item for item in order):
+            raise ValueError("`accounts` is not a list of names")
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        refuse("ACCOUNTS", "cannot read the account order %s: %r. Give it again with `accounts <id> <id>`." % (path, exc), path=str(path))
+    return order
+
+
 def load_for_mutate(path: Path, *, scoped: bool) -> dict:
     try:
         return load_overrides(path)
@@ -263,6 +283,10 @@ def write_overrides(path: Path, overrides: dict) -> None:
         roles = overrides.get(harness) or {}
         if roles:
             payload["harnesses"][harness] = dict(roles)
+    write_json(path, payload)
+
+
+def write_json(path: Path, payload: dict) -> None:
     raw = json.dumps(payload, indent=2, sort_keys=True) + "\n"
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.parent / (path.name + ".tmp")
@@ -436,8 +460,22 @@ def cmd_show(args):
     return "SHOWN", {
         "path": str(path),
         "exists": path.exists(),
+        "accounts": load_accounts(),
         "harnesses": effective(overrides, harness),
     }
+
+
+def cmd_accounts(args):
+    path = accounts_path()
+    if args.clear:
+        if args.account:
+            refuse("SYNTAX", "give account ids or --clear, not both.")
+        unlink_config(path)
+    elif args.account:
+        if len(args.account) != len(set(args.account)) or not all(re.fullmatch(r"\S+", item) for item in args.account):
+            refuse("SYNTAX", "an account id stands in the order twice, is empty or holds a space.", accounts=args.account)
+        write_json(path, {"accounts": args.account})
+    return "ACCOUNTS", {"accounts": load_accounts(), "path": str(path)}
 
 
 def _option_values(opt: dict) -> list:
@@ -464,7 +502,8 @@ def t3_options(model: dict, effort: str | None, alias: str) -> dict:
     )
 
 
-def t3_target(entry: str, roster_path: str | None) -> tuple[dict, str]:
+def t3_target(entry: str, roster_path: str | None, without: list) -> tuple[dict, str, list]:
+    """The target, its model, and the accounts in the owner's order that the catalog does not have."""
     driver, alias, effort = parse_t3(entry)
     if not roster_path:
         refuse(
@@ -478,11 +517,16 @@ def t3_target(entry: str, roster_path: str | None) -> tuple[dict, str]:
         lead = doc.get("structuredContent", doc).get("inheritedProviderInstanceId")
     except (OSError, UnicodeError, ValueError, KeyError, AttributeError, TypeError) as exc:
         refuse("ROSTER", "cannot read the capabilities catalog %s: %s" % (roster_path, exc), path=roster_path)
+    order = load_accounts()
+    rank = {account: place for place, account in enumerate(order)}
+    unknown = [account for account in order if account not in {prov.get("providerInstanceId") for prov in providers}]
     match = T3_MATCHERS[alias]
     empty = None  # an eligible instance whose catalog lists no models at all
     candidates = []
     for prov in providers:
         if prov.get("driverKind") != driver or not prov.get("canRunChildTask"):
+            continue
+        if prov.get("providerInstanceId") in without:
             continue
         if prov.get("providerInstanceId") != lead and not prov.get("canRunCrossProviderChildTask"):
             continue
@@ -493,13 +537,14 @@ def t3_target(entry: str, roster_path: str | None) -> tuple[dict, str]:
         candidates.extend((prov, m) for m in entries
                           if not m.get("disabledReason") and match(leaf_of(m["id"])))
     if candidates:
-        # Compare eligible instances first. Catalog order breaks equal-version ties.
-        prov, model = max(candidates, key=lambda pair: version_key(pair[1]["id"]))
+        # The newest version wins. For equal ones the owner's account order decides, then the catalog's.
+        prov, model = max(candidates, key=lambda pair: (
+            version_key(pair[1]["id"]), -rank.get(pair[0]["providerInstanceId"], len(rank))))
         return {
             "providerInstanceId": prov["providerInstanceId"],
             "model": model["id"],
             "options": t3_options(model, effort, alias),
-        }, model["id"]
+        }, model["id"], unknown
     refuse(
         "NO_MATCH",
         "no eligible %s instance lists a model for alias %r%s. Re-run orchestrator_capabilities with search=%r, save it, and pass that file."
@@ -530,9 +575,9 @@ def cmd_resolve(args):
         )
     alias = models[step - 1]
     model = alias
-    target = None
+    target, unknown = None, []
     if harness == "t3":
-        target, model = t3_target(alias, args.roster_file)
+        target, model, unknown = t3_target(alias, args.roster_file, args.without)
     elif harness == "pi":
         if not args.roster_file:
             refuse(
@@ -554,12 +599,15 @@ def cmd_resolve(args):
     }
     if target is not None:
         body["target"] = target
+    if unknown:
+        body["accounts_not_in_catalog"] = unknown
     if (args.t3 or harness == "t3") and role in PROVIDER_ROLES:
         # In T3 the provider is part of the answer: the target comes from the live
         # catalog, on a provider other than the author's. The model above is the
         # fallback for a run with one provider (plain Claude Code).
         body["provider_rule"] = "other-than-author"
-        body["resolve_with"] = "ship-loop/scripts/t3-review-target.py --author-provider <p> --author-model <m> < capabilities.json"
+        if (Path(__file__).resolve().parents[2] / "ship-loop/scripts/t3-review-target.py").exists():
+            body["resolve_with"] = "ship-loop/scripts/t3-review-target.py --author-provider <p> --author-model <m> < capabilities.json"
     return "RESOLVED", body
 
 
@@ -647,7 +695,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--step", default="1")
     p.add_argument("--roster-file", "--roster", dest="roster_file", help="pi: live slug roster; t3: saved orchestrator_capabilities JSON")
     p.add_argument("--t3", action="store_true", help="T3 run: for alternate-reviewer and exceptional, add provider_rule other-than-author and the resolver to use")
+    p.add_argument("--without", action="append", default=[], metavar="ACCOUNT", help="t3: leave this account out, for example one that has reached its limit")
     p.set_defaults(func=cmd_resolve)
+
+    p = sub.add_parser("accounts", help="show or set which account is used first when several offer the same version")
+    p.add_argument("account", nargs="*", help="provider instance ids, first choice first")
+    p.add_argument("--clear", action="store_true", help="forget the order")
+    p.set_defaults(func=cmd_accounts)
 
     p = sub.add_parser("family", help="vendor family of one model slug")
     p.add_argument("--model", required=True)
