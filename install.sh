@@ -77,7 +77,9 @@ skill_folders() {
 }
 
 stub() {  # stub <SKILL.md of a version> <skill name>: the header a harness reads, then the way to the text
-  awk 'NR == 1 && $0 != "---" { exit } { print } NR > 1 && $0 == "---" { whole = 1; exit } END { exit !whole }' "$1" || return 1
+  awk -v name="name: $2" 'NR == 1 && $0 != "---" { exit } { print } NR > 1 && $0 == "---" { whole = named && described; exit }
+    $0 == name { named = 1 } /^[^ ]/ { open = /^description:/ }
+    open && /^description: *["\047]?[^ |>"\047]|^ +[^ ]/ { described = 1 } END { exit !whole }' "$1" || return 1
   cat <<EOF
 
 $STUB_MARK
@@ -92,7 +94,7 @@ EOF
 
 install_version() {  # install_version <tag> <folder of this script>
   local version="$1" source="$2" root="$HOME/.local/share/ship" link="$HOME/.local/bin/ship"
-  local target="$root/$1" stage="$root/.new/$1" commit was edited newest name file line folders=() texts=()
+  local target="$root/$1" stage="$root/.new/$1" commit edited newest name file line folders=()
   local names=(ship ship-builder ship-planner)
   [[ "$version" =~ ^v[0-9]+(\.[0-9]+)*$ ]] || die "a version is a tag such as v2.0, not '$version'"
   for name in git flock python3; do command -v "$name" >/dev/null || die "$name is required"; done
@@ -101,10 +103,11 @@ install_version() {  # install_version <tag> <folder of this script>
   # Everything that can refuse comes before the first change.
   [ "$(git -C "$source" rev-parse --show-prefix 2>/dev/null || echo none)" = "" ] && [ -f "$source/ship/version.py" ] ||
     die "--version installs from a git checkout of the skills repository. Clone it and run its install.sh"
-  edited="$(git -C "$source" status --porcelain)"
+  edited="$(git -C "$source" status --porcelain --untracked-files=all)"
   [ -z "$edited" ] || die "$source has changes that are not committed, so nothing was installed. Commit them, or use a fresh clone:"$'\n'"$edited"
   commit="$(git -C "$source" rev-parse --verify --quiet "refs/tags/$version^{commit}")" || die "there is no tag $version in $source"
-  for name in ship/ship.py ship-models/SKILL.md "${names[@]/%//SKILL.md}"; do
+  for name in ship/{ship.py,version.py,hook.sh,checklist.md,briefs/review.md,briefs/fix-check.md} \
+    ship-models/{SKILL.md,scripts/ship-models.py} "${names[@]/%//SKILL.md}"; do
     git -C "$source" cat-file -e "$commit:$name" 2>/dev/null || die "$version has no $name, so it cannot be installed"
   done
   while IFS= read -r line; do folders+=("$line"); done < <(skill_folders)
@@ -114,7 +117,7 @@ install_version() {  # install_version <tag> <folder of this script>
       file="$line/$name"
       # A folder without a SKILL.md is what an interrupted install leaves.
       if [ -L "$file" ] || [ -f "$file" ] || { [ -e "$file/SKILL.md" ] && ! grep -qF "$STUB_MARK" "$file/SKILL.md"; }; then
-        die "$file is there already and is not from this installer. Move it away, then install again"
+        die "$file is there already and is not from this installer, or its SKILL.md was edited. Move $file to a place outside $line, then install again"
       fi
     done
   done
@@ -125,58 +128,40 @@ install_version() {  # install_version <tag> <folder of this script>
   mkdir -p "$root" "$(dirname "$link")"
   exec 9>"$root/install.lock"
   flock 9
-  edited=""
-  if [ -d "$target" ]; then
-    was="$(sed -n 's/^ "commit": "\([0-9a-f]*\)",$/\1/p' "$target/files.json" 2>/dev/null || true)"
-    [ -z "$was" ] || [ "$was" = "$commit" ] ||
-      die "$version was installed from commit $was, but its tag is now at $commit. A version never changes: give the new files a new tag"
-    edited="$(python3 "$source/ship/version.py" "$target/files.json")"
-  fi
 
-  # Made in .new, where nothing looks for a version, and moved into place whole.
-  clear_new() { [ ! -d "$root/.new" ] || { chmod -R u+w "$root/.new"; rm -rf "$root/.new"; }; }
-  clear_new
+  # Made in .new, where nothing looks for a version, and moved into place whole. Read-only comes last: the move needs write access.
+  new="$root/.new"
+  rm -rf "$new"
+  trap 'rm -rf "$new"' EXIT
   mkdir -p "$stage"
   git -C "$source" archive --format=tar "$commit" -- ship ship-models "${names[@]:1}" ':(exclude)ship/tests' ':(exclude)*selftest*' |
     tar -xf - -C "$stage"
   for name in "${names[@]}"; do
-    stub "$stage/$name/SKILL.md" "$name" >/dev/null || die "$name/SKILL.md of $version does not begin with a header between two --- lines"
+    stub "$stage/$name/SKILL.md" "$name" >/dev/null ||
+      die "$name/SKILL.md of $version does not begin with a header between two --- lines that has 'name: $name' and a description"
   done
-  if [ ! -d "$target" ] || [ -n "$edited" ]; then
-    find "$stage" -type f -exec python3 "$source/ship/version.py" "$stage/files.json" "$commit" {} +
-    chmod -R a-w "$stage"/*
-    if [ -n "$edited" ]; then
-      line="$root/.edited/$version-$(date +%Y%m%d-%H%M%S)-$$"
-      mkdir -p "$root/.edited"
-      chmod u+w "$target"
-      mv "$target" "$line"
-      warn "$version had been edited. It is restored, and the edited copy is in $line:"$'\n'"$edited"
-    fi
+  python3 "$source/ship/version.py" describe "$stage" "$commit"
+  # Every call to `ship` starts in the newest version, so one that does not start would stop every build.
+  line="$(PYTHONDONTWRITEBYTECODE=1 "$stage/ship/ship.py" --help 2>&1)" || die "$version does not start, so it was not installed: ${line##*$'\n'}"
+  if [ -e "$target" ]; then
+    line="$root/.edited/$version-$(date +%Y%m%d-%H%M%S)-$$"
+    edited="$(python3 "$source/ship/version.py" repair "$stage" "$target" "$line")" || exit 1
+    [ -z "$edited" ] || warn "these files of $version had been changed. They are restored, and what was there is in $line:"$'\n'"$edited"
+    say "$version is already installed in $target"
+  else
     mv "$stage" "$target"
     say "installed $version in $target"
-  else
-    say "$version is already installed in $target"
   fi
-  chmod a-w "$target"  # not before the move: a read-only folder cannot be moved
+  chmod -R a-w "$target"
 
-  newest="$(cd "$root" && printf '%s\n' v*/ | tr -d / | sort -V | tail -n 1)"
+  newest="$(python3 "$source/ship/version.py" newest "$root")"
+  mkdir "$new/texts"
   for name in "${names[@]}"; do
-    stub "$root/$newest/$name/SKILL.md" "$name" >"$root/.new/$name.md"
-    for line in "${folders[@]}"; do
-      file="$line/$name/SKILL.md"
-      texts+=("$file")
-      if ! cmp -s "$root/.new/$name.md" "$file"; then
-        mkdir -p "$line/$name"
-        cp "$root/.new/$name.md" "$file.new"
-        mv -f "$file.new" "$file"
-      fi
-    done
+    stub "$root/$newest/$name/SKILL.md" "$name" >"$new/texts/$name.md" || die "$newest was edited. Install $newest again to restore it"
   done
-  python3 "$source/ship/version.py" "$root/.new/skills.json" "$newest" "${texts[@]}"
-  mv -f "$root/.new/skills.json" "$root/skills.json"
-  ln -s "$root/$newest/ship/ship.py" "$root/.new/link"
-  mv -f "$root/.new/link" "$link"
-  clear_new
+  python3 "$source/ship/version.py" connect "$root/$newest" "$new/texts" "${folders[@]}"
+  line="$root/$newest/ship/ship.py"
+  [ "$(readlink "$link")" = "$line" ] || { ln -s "$line" "$new/link"; mv -f "$new/link" "$link"; }
   say "\`ship\` starts $newest. The skills ${names[*]} are in: ${folders[*]}"
   [ "$(command -v ship)" = "$link" ] || warn "\`ship\` is not found as $link. Put $(dirname "$link") first on your PATH"
 }

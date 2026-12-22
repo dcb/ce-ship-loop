@@ -49,8 +49,8 @@ needs Python 3.11 or newer, git and flock.
   that leads to the instructions of that version, through `ship status`. The older skills are not touched.
 - Installing the same version again changes nothing. It restores files that were edited and keeps the edited copy in
   `~/.local/share/ship/.edited/`. `ship status` names such files.
-- Refused are a checkout with uncommitted changes, a tag that has moved since it was installed, and a skill or command called
-  `ship`, `ship-builder` or `ship-planner` that came from somewhere else.
+- Refused are a checkout with uncommitted changes, a tag that has moved since it was installed, a version that lacks a file or does
+  not start, and a skill or command called `ship`, `ship-builder` or `ship-planner` that came from somewhere else.
 
 ### The earlier process
 
