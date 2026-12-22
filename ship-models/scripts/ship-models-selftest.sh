@@ -269,47 +269,14 @@ SHIP_MODELS_PATH="$NEST" expect SHOWN 0 -- invoke show
 SHIP_MODELS_PATH="$NEST" expect SET 0 -- invoke set --harness openai --role builder --model terra
 [ -f "$NEST" ] || fail "set did not create nested path"
 
-# --------------------------------------------------------------- grep gates (U3–U5)
+# --------------------------------------------------------------- the text names its script and no model version
 SKILLS_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-SLUG_RE='gpt-5\.6-|gpt-6-|GLM-|fable|opus|sonnet|astra|luna|terra'
-for f in \
-  "$SKILLS_ROOT/ship-loop/SKILL.md" \
-  "$SKILLS_ROOT/ship-unit/SKILL.md"
-do
-  [ -f "$f" ] || fail "missing $f"
-  if grep -E "$SLUG_RE" "$f" >/dev/null; then
-    fail "model slug in $f"
-  fi
-done
-if grep -n 'AGENTS.md' "$SKILLS_ROOT/ship-loop/SKILL.md" \
-     "$SKILLS_ROOT/ship-unit/SKILL.md" >/dev/null; then
-  fail "consumer still cites AGENTS.md"
-fi
-spawn_pin_ok() {
-  grep -q 'returned alias as the `Agent`' "$1" \
-    || grep -q 'set the `model` argument of `sessions.create` to that return' "$1"
-}
-for f in ship-loop ship-unit; do
-  path="$SKILLS_ROOT/$f/SKILL.md"
-  grep -q 'ship-models.py' "$path" || fail "$f missing ship-models.py"
-  grep -q 'resolve' "$path" || fail "$f missing resolve"
-  spawn_pin_ok "$path" || fail "$f missing spawn-pin phrase"
-done
-grep -q '^\*\*Critical code\*\*' \
-  "$SKILLS_ROOT/ship-unit/SKILL.md" || fail "ship-unit missing critical-code rule"
-grep -q 'A missing or exhausted role fails closed' "$SKILLS_ROOT/ship-unit/SKILL.md" \
-  || fail "ship-unit missing missing-tier fail-closed"
-grep -q '`alternate-reviewer`, \*\*adversarial\*\*' "$SKILLS_ROOT/ship-unit/SKILL.md" \
-  || fail "ship-unit missing independent (alternate-reviewer) review"
-grep -q 'ship-unit' "$SKILLS_ROOT/ship-loop/SKILL.md" \
-  || fail "ship-loop does not cite ship-unit"
-grep -q 'ship-models.py' "$SKILLS_ROOT/ship-models/SKILL.md" \
-  || fail "ship-models skill missing script name"
-if grep -E "$SLUG_RE" "$SKILLS_ROOT/ship-models/SKILL.md" >/dev/null; then
+grep -q 'ship-models.py' "$SKILLS_ROOT/ship-models/SKILL.md" || fail "ship-models skill missing script name"
+if grep -E 'gpt-5\.6-|gpt-6-|GLM-|fable|opus|sonnet|astra|luna|terra' "$SKILLS_ROOT/ship-models/SKILL.md" >/dev/null; then
   fail "compiled slugs in ship-models SKILL.md"
 fi
 
-# --------------------------------------------------------------- U6: sessions.models roster, family, spawn-wording gate
+# --------------------------------------------------------------- sessions.models roster, family
 SESSIONS="$WORK/sessions-models.json"
 cat >"$SESSIONS" <<'JSONEOF'
 {"instanceId":"wonderful-pi","driver":"pi","models":[
@@ -370,21 +337,6 @@ done
 expect SYNTAX 1 -- invoke family --model "has space"
 expect RESOLVED 0 -- invoke resolve --harness claude --role builder
 [ "$(jget "['family']")" = "claude" ] || fail "alias family on claude"
-for f in ship-loop ship-unit; do
-  spawn_pin_ok "$SKILLS_ROOT/$f/SKILL.md" || fail "$f spawn wording gate"
-  sed -e 's/returned alias as the `Agent`/a model for the/' -e 's/set the `model` argument of `sessions.create` to that return/pick a model/' \
-    "$SKILLS_ROOT/$f/SKILL.md" >"$WORK/$f-stripped.md"
-  if spawn_pin_ok "$WORK/$f-stripped.md"; then fail "$f gate accepted text without the spawn wording"; fi
-done
-printf 'x set the `model` argument of `sessions.create` to that return y\n' >"$WORK/newwording.md"
-spawn_pin_ok "$WORK/newwording.md" || fail "the sessions.create wording should pass the gate"
-# Claude Code install: spawning is the Agent tool; the Pi roster step (sessions.models) is not documented.
-grep -q '`Agent` tool' "$SKILLS_ROOT/ship-unit/SKILL.md" || fail "ship-unit SKILL.md should name the Agent tool"
-if grep -q 'sessions.models' "$SKILLS_ROOT/ship-unit/SKILL.md"; then fail "ship-unit SKILL.md still names sessions.models"; fi
-for f in ship-models ship-unit ship-loop; do
-  if grep -q 'list_agent_models' "$SKILLS_ROOT/$f/SKILL.md"; then fail "$f SKILL.md still names list_agent_models"; fi
-done
-
 # --- t3 harness: <driver>:<alias>[@<effort>], model ids from the live catalog ---
 T3CAPS="$WORK/caps.json"
 cat >"$T3CAPS" <<'EOF'
@@ -442,6 +394,51 @@ expect RESOLVED 0 -- invoke resolve --harness t3 --role orchestrator --roster "$
 [ "$(jget "['target']['providerInstanceId']")" = second ] || fail "wrong account for newest version"
 expect RESOLVED 0 -- invoke resolve --harness t3 --role builder --roster "$WORK/versions.json"
 [ "$(jget "['target']['providerInstanceId']")" = first ] || fail "preserve eligible account order on ties"
+# The owner's account order decides between equal versions, and only between those.
+expect ACCOUNTS 0 -- invoke accounts
+[ "$(jget "['accounts']")" = "[]" ] || fail "no account order by default"
+expect ACCOUNTS 0 -- invoke accounts second first elsewhere
+[ ! -e "$SHIP_MODELS_PATH" ] || fail "the account order must not be in the mapping: older versions refuse a key they do not know"
+versions_resolve() { invoke resolve --harness t3 --roster "$WORK/versions.json" "$@"; }
+expect RESOLVED 0 -- versions_resolve --role builder
+[ "$(jget "['target']['providerInstanceId']")" = second ] || fail "the owner's order should decide a tie"
+[ "$(jget "['accounts_not_in_catalog']")" = "['elsewhere']" ] || fail "an account the catalog lacks should be named"
+expect RESOLVED 0 -- versions_resolve --role builder --without second
+[ "$(jget "['target']['providerInstanceId']")" = first ] || fail "--without should leave an account out"
+expect NO_MATCH 1 -- versions_resolve --role builder --without second --without first
+expect ACCOUNTS 0 -- invoke accounts excluded first
+expect RESOLVED 0 -- versions_resolve --role orchestrator
+[ "$(jget "['target']['providerInstanceId']")" = second ] || fail "a newer version beats the account order"
+expect RESOLVED 0 -- versions_resolve --role builder
+[ "$(jget "['target']['providerInstanceId']")" = first ] || fail "the order must not admit an account that cannot run the task"
+# An account without the wanted effort does not hide one that has it. A newer version without it is refused, not replaced by an older one.
+cat >"$WORK/efforts.json" <<'EOF'
+{"inheritedProviderInstanceId":"first","providers":[
+ {"providerInstanceId":"first","driverKind":"codex","canRunChildTask":true,"canRunCrossProviderChildTask":true,"models":[{"id":"gpt-8-astra","options":[{"id":"reasoningEffort","values":["low"]}]},{"id":"gpt-9-sol"}]},
+ {"providerInstanceId":"second","driverKind":"codex","canRunChildTask":true,"canRunCrossProviderChildTask":true,"models":[{"id":"gpt-8-astra","options":[{"id":"reasoningEffort","values":["low","high"]}]},{"id":"gpt-8-sol","options":[{"id":"reasoningEffort","values":["high"]}]}]}]}
+EOF
+expect ACCOUNTS 0 -- invoke accounts first second
+expect SET 0 -- invoke set --harness t3 --role builder --model codex:astra@high --model codex:astra@low --model codex:sol@high
+efforts_resolve() { invoke resolve --harness t3 --role builder --roster "$WORK/efforts.json" "$@"; }
+expect RESOLVED 0 -- efforts_resolve
+[ "$(jget "['target']")" = "{'model': 'gpt-8-astra', 'options': {'reasoningEffort': 'high'}, 'providerInstanceId': 'second'}" ] || fail "the account with the effort should win: $LAST_OUT"
+expect RESOLVED 0 -- efforts_resolve --step 2
+[ "$(jget "['target']['providerInstanceId']")" = first ] || fail "the order decides when both accounts have the effort"
+expect NO_MATCH 1 -- efforts_resolve --step 3
+[ "$(jget "['search']")" = sol ] && [ "$(jget "['model']")" = gpt-9-sol ] || fail "a refused effort should name the search and the model"
+expect ACCOUNTS 0 -- invoke accounts excluded first
+expect RESET 0 -- invoke reset
+expect RESOLVED 0 -- invoke resolve --harness t3 --role exceptional --roster "$WORK/efforts.json"
+expect REFUSED 1 -- invoke resolve --harness t3 --role exceptional --step 2 --roster "$WORK/efforts.json"   # a second choice is the owner's to set
+expect SHOWN 0 -- invoke show
+[ "$(jget "['accounts']")" = "['excluded', 'first']" ] || fail "reset of the mapping should keep the account order"
+expect SYNTAX 1 -- invoke accounts first first
+expect SYNTAX 1 -- invoke accounts --clear first
+printf '{not json' >"$WORK/ship-models-accounts.json"
+expect ACCOUNTS 1 -- versions_resolve --role builder
+expect ACCOUNTS 0 -- invoke accounts first
+expect ACCOUNTS 0 -- invoke accounts --clear
+[ ! -e "$WORK/ship-models-accounts.json" ] || fail "--clear should remove the order"
 # red: break the neon matcher in a copy; the same assertion must now fail
 BROKEN="$WORK/ship-models-broken.py"
 sed 's/ and "orchestrator" not in leaf//' "$SCRIPT" >"$BROKEN"

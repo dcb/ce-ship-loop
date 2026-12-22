@@ -1,72 +1,68 @@
 ---
 name: ship-models
-description: |-
-  Show, set, or reset ship-loop / ship-unit model routing. Use when the
-  operator asks which model a role uses, wants to change orchestrator /
-  builder / reviewer / alternate-reviewer / scout / exceptional mapping, or wants to reset routing to compiled-in
-  defaults. Not for ordinary spawn — drivers call the bundled script's
-  resolve command themselves.
+description: Choose which model and account runs each role of a build, and show or change that choice. Use when asked which model a role uses, to change it, to set the order of accounts, or to choose the agent for a role.
 ---
 
-# /ship-models — role-to-model routing
+# Models and accounts for each role
 
-You talk to the operator. The bundled script is the only writer and the only
-validator. Do not reimplement catalog, floors, or defaults in this file.
+`scripts/ship-models.py` beside this file holds the choice of the owner and finds the newest version of it. Run it with `python3`.
+It is the only place where models are chosen: no plan, project file or other skill names a version.
 
-**Script:** `scripts/ship-models.py` next to this skill. Resolve `SKILL_DIR` to
-this file's directory. Invoke with `python3`.
+## Roles
 
-**Config:** `~/.claude/ship-models.json`, operator-owned. Show and
-resolve must not create it. `SHIP_MODELS_PATH` is a **test override only** —
-never set it for the operator, never mention it as a user-facing flag.
-
-**Workers never run `set` or `reset`.** Only an interactive `/ship-models`
-session or the orchestrator mutates the file.
-
-## Map intent to the script
-
-Every display and every mutation goes through the script. Line 1 is the status
-WORD. Success and operational refusals add compact JSON on line 2; UNREADABLE
-has no JSON line. Exit 0 is success; 1 is a refusal; 4 is unreadable state.
-Every refusal names `/ship-models` as recovery — surface that.
-
-| Operator said | Invoke |
+| Role | Who |
 |---|---|
-| show / what am I using / current mapping | `show --harness claude` |
-| set / pin / use X then Y for role Z | `set --harness claude --role <r> --model <id>` (repeat `--model` in escalation order) |
-| reset this role / this harness / everything | `reset` for the whole mapping, or `reset --harness claude` with optional `--role` |
-| what would spawn use | `resolve --harness claude --role <r>` (optional `--step N`, default 1) |
-| what would spawn use in T3 | `resolve --harness claude --role <r> --t3`: for `alternate-reviewer` and `exceptional` the answer adds `provider_rule: other-than-author` and the resolver to run (`ship-loop/scripts/t3-review-target.py`); the alias is the fallback when T3 has no second provider |
-| set a role on a T3 provider | `set --harness t3 --role reviewer --model antigravity:neon@high` (entry is `<driver>:<alias>[@<effort>]`; drivers `claudeAgent`, `codex`, `antigravity`; effort `low` to `max`) |
-| resolve a T3 role to a delegate target | `resolve --harness t3 --role <r> --roster <saved orchestrator_capabilities JSON>`: returns `target` (`providerInstanceId`, `model`, `options`) for `delegate_task` |
-| which family is this model | `family --model <slug>` |
+| `orchestrator` | the lead of a build |
+| `builder` | writes a unit |
+| `reviewer` | reviews a unit, a fix or a plan |
+| `exceptional` | the second builder, for one last attempt or when the first refuses. On another provider than the first |
+| `alternate-reviewer` | a second opinion, or a review the first reviewer refused. On another provider than the author |
+| `scout` | looks things up |
 
-Harness is `claude` in Claude Code and `t3` when the run delegates through T3 Code (`openai` and `pi` are the other hosts). Role is `orchestrator`, `builder`,
-`reviewer`, `alternate-reviewer`, `scout`, or `exceptional`. A cell is an ordered
-list. Step 1 is the everyday model; the next `--step` is the escalation. Past the
-end, stop — do not substitute another role. `exceptional` is its own list, not a
-rung that redirects other roles.
+A role holds a list. The first entry is the normal choice, and `--step 2` gives the next one. When the list ends, stop there. Do
+not take another role's model instead.
 
-In T3 the provider is a second dimension for `exceptional` (the takeover after three review rounds) and
-`alternate-reviewer`: a provider other than the author's, chosen from the live T3 catalog by
-`t3-review-target.py`. A harness with one provider (plain Claude Code, native Codex) keeps its per-harness
-default and the accounting says the takeover was same-provider.
+## Choose an agent
 
-A `t3` cell holds aliases and an optional effort, never model ids: the live catalog supplies the id at resolve time. With no catalog file, or an alias the catalog does not list (`NO_MATCH` names the `search` call to re-run), resolve refuses; an effort the model's options do not accept refuses too.
+Do this each time you start one, because newer versions and limits show up between two starts.
 
-For native Claude Code, pass the returned alias to `Agent` for that family's newest model. In T3, supply the current catalog restricted to accounts allowed for this task. Resolve at each dispatch, including repairs. The newest enabled version across eligible instances wins, with catalog order breaking ties. Pass the returned `target` to `delegate_task`. Keep exact versions in execution records only.
+**In T3 Code:**
 
-Current values live in `show` / `resolve`, not in this skill. Do not paste a
-model table here.
+1. Save the output of `orchestrator_capabilities` to a file. A saved one will do as long as nothing has changed. If the owner
+   allows only some accounts, leave the others out.
+2. `python3 scripts/ship-models.py resolve --harness t3 --role builder --roster FILE`
+3. Give `target` from the answer to `delegate_task`: account, model and options. The start tool of your own harness will do too
+   when `target` names your own account and that tool offers the model.
 
-## After the script returns
+If the answer is `NO_MATCH`, ask `orchestrator_capabilities` again with the `search` it names. An account that has reached its
+limit is left out with `--without ACCOUNT`.
 
-- `SHOWN` / `RESOLVED` / `SET` / `RESET` — report the JSON in plain language
-  (which cells are file vs default; whether the file was unlinked).
-- `UNKNOWN_HARNESS`, `UNKNOWN_ROLE`, `CATALOG`, `FLOOR`, `SYNTAX`, `REFUSED` —
-  do not retry with a guessed identifier. Tell the operator what was refused
-  and that `/ship-models` is the recovery.
-- `UNREADABLE` — whole-mapping `reset` (no flags) is the recovery. Do not run a
-  scoped reset against a corrupt file.
+**Without T3,** `--harness claude` in Claude Code or `--harness openai` in Codex gives a short name, which you pass to the start
+tool as the model. It always means the newest version.
 
-Do not invent a model the script refused. Do not write the JSON by hand.
+`family` in the answer is the provider's. For `exceptional` and `alternate-reviewer` take the first step whose `family` differs
+from the one that wrote the code. Only when that agent refuses the task, take the next step after it, whatever its `family`. If no
+step differs, that way is not open, and you say so in your report. A second opinion then comes from the role `reviewer`.
+
+The newest version on any usable account wins. If several accounts offer the same one, the owner's order decides, and without an
+order the one that T3 lists first. `accounts_not_in_catalog` names accounts of the order that T3 does not list: a wrong name or
+one that is switched off.
+
+## Show or change the choice
+
+Only the owner's request changes it. A lead, builder or reviewer never does so on its own. HARNESS is `t3`, `claude`, `openai` or
+`pi`.
+
+| Asked for | Command after `python3 scripts/ship-models.py` |
+|---|---|
+| What is used now | `show`, or `show --harness t3` |
+| What would start for a role | `resolve`, as above |
+| Another model for a role | `set --harness HARNESS --role ROLE --model NAME`, with `--model` again for each further step |
+| The same in T3 | NAME is `<driver>:<name>`, or `<driver>:<name>@<effort>`, for example `antigravity:neon@high` |
+| Which account first | `accounts FIRST SECOND`, with the names T3 gives them. `accounts --clear` forgets the order |
+| Back to the built-in choice | `reset`, or `reset --harness HARNESS --role ROLE`. The order of accounts stays |
+| The provider of a model | `family --model NAME` |
+
+The first line of an answer is one word, and the second the details. Tell the owner in plain words what holds now and what was set
+by hand. If the script refuses, pass on what it says. Do not guess another name, and do not write its files by hand. `UNREADABLE`
+is cured by `reset` without options.
