@@ -1,4 +1,11 @@
-# Results: version 2.1
+# Results
+
+**Version 2.2 was not replayed.** It only takes work away: reviewers no longer run the project's existing tests, plant faults or
+repeat runs, and builders run long suites twice at most. In 24 units built with version 2.1, nearly half of the reviewers' time went
+into such runs, and more than half of the builders' time into tests. The price: findings of the kind "no test would notice this",
+five in those units, will become fewer. The blocking findings per unit are compared on the next units that are built.
+
+## Version 2.1
 
 Eight recorded units were reviewed again with the new briefs, by one to three reviewers instead of the original four or five. A
 separate judge matched the findings and checked the new ones against the code. The cases are private, so the units are letters.

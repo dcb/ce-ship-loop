@@ -57,10 +57,10 @@ there.
    so that it is useful on its own, and leave the rest. Your report names what is left, and the lead plans it as a new unit.
 3. Otherwise build the rest piece by piece, each with its test.
 
-**Tests while you build.** Run the tests of the packages and screens you change, the unit's own acceptance tests, and lint. Choose
-the narrowest run that answers your question, and do not repeat it on unchanged code. Leave the project's full checks and the
-suites of other packages alone: `ship` runs them at the commit and after it. The project's setup has prepared the checkout. If a
-test reaches a missing or a wrong service or database, stop and tell the lead.
+**Tests while you build.** Run the tests of the packages and screens you change, the unit's own acceptance tests, and lint. While you
+build, run single cases. A suite that takes longer than half a minute runs twice in all: when the unit is finished, and after the
+fixes. Leave the project's full checks and the suites of other packages alone: `ship` runs them at the commit and after it. The
+project's setup has prepared the checkout. If a test reaches a missing or a wrong service or database, stop and tell the lead.
 
 **For a bug,** write the test first and see it fail for the reason in the report. Then look for the cause, search for every place
 that has it, and fix it in all of them. A guard at the place where it showed up leaves the other places broken.
@@ -78,7 +78,8 @@ see a clearly better way:
 
 1. **Break it on purpose** only where you fixed a bug, and for what a `**Critical:**` line of the unit names. Do it in one batch
    when the code is finished: run the tests of these places unbroken, then once per fault with one fault in the code, then
-   unbroken again. A bug whose test you saw fail before the fix needs no second proof. Nothing else asks for faults on purpose.
+   unbroken again. A bug whose test you saw fail before the fix needs no second proof. Nothing else asks for faults
+   on purpose. If a test scenario does, write the ordinary test for it.
 2. **Read your whole diff** as a reviewer would, new files included. Remove what the unit does not need.
 3. **Answer each question of the checklist** with the place in the code or the test that settles it, or with why it does not
    apply. "Probably" means that you have not looked. Fix what you find, and run the tests of what you changed again.

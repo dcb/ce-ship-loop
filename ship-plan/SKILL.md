@@ -31,8 +31,9 @@ If a plan is already approved, keep its requirements, acceptance and unit number
 - **At most 1,000 written lines,** tests and fixtures included. To know the size, find a finished unit or commit of the same kind,
   take its lines of code, tests and fixtures from `git show --numstat`, and compare each of the three. Estimates without such a
   comparison come out far too small, mostly in the tests.
-- **New test equipment,** such as a test server, a harness or a large set of fixtures, is a unit of its own, before the units that
-  use it.
+- **New test equipment,** such as a test server, a harness or a large set of fixtures, is planned only when what the project has
+  cannot show the result. First look for the test that already runs the real thing, and extend it. If equipment is needed, it is a
+  unit of its own before the units that use it. Plan nothing that proves the equipment, and no record of proofs.
 - **An interface that several units build on** is a unit of its own with `**Kind:** contract`: signatures, schema and error codes,
   no behaviour. The units that depend on it can then be built side by side. The setting `contract` in `ship.toml` names the paths
   where contracts live.
@@ -77,7 +78,7 @@ A customer cancels an order that has not been sent. The stock is free again and 
 - `**Contract first:** yes` when the unit commits its own interface before the rest. The builder goes by this line only.
 - Nothing that has to happen after the unit's commit. That belongs to the check of its area.
 - The test scenarios name the failures that matter: twice, at once, interrupted, not allowed, malformed. One test for each is
-  enough.
+  enough. Never ask for planted faults or for tests of tests.
 - Do not add `**Design review:**` to new units, because section 5 does that work for the whole plan. Leave it where an approved
   plan has it.
 

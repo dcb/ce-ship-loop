@@ -91,8 +91,8 @@ When all have handed in, `ship status` shows what is open:
   reads only the fix.
 - **The builder changed code after a clean review,** because a check failed or a conflict was resolved: run `ship review U12`
   again. A reviewer reads only that edit.
-- **Findings that do not block** stay on the record and hold nothing up. At the end of the area, put those worth doing into one
-  new unit.
+- **Findings that do not block** stay on the record and hold nothing up. When the area's other units are committed, one unit may
+  take up those that a user of the product would notice. Nobody works on the rest, and no unit is planned for them earlier.
 
 You cannot overrule a finding. If the builder shows that one is wrong, the reviewer of the fix closes it. The lead reviewer is the
 last to read a unit's change.
