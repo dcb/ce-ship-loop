@@ -152,7 +152,7 @@ When you ask, say what you need to know, what you recommend and what happens unt
 ## 8. Area checks and the end of the step
 
 `ship area NAME` when `ship status` says it is due. Units outside the area that depend on it may start and commit before it has
-run. Once it has failed, no new one of them starts until it passes. Those already open go on and may be committed.
+run. Once it has failed, they wait until it passes: no new one starts, and those already open are not committed.
 
 Work the plan asks for after a unit's commit, such as a receipt or a check of the released version, is done with this check.
 
