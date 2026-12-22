@@ -1,3 +1,4 @@
+import fcntl
 import json
 import shlex
 import subprocess
@@ -273,3 +274,50 @@ def test_a_finding_text_with_marks_of_the_brief_stays_as_it_is(project):
     text = brief(project.ship("review", "U1"))
     assert "{{plan}}\n@when x" in text and "100%s" in text
     assert json.loads((project.record.parent / "results/U1-R1-lead.json").read_text())["findings"] == [odd]
+
+
+def test_reviewers_of_one_review_do_not_answer_for_each_other(project):
+    with_specialists(project)
+    project.start()
+    project.open(db__orders="")
+    lead, database = project.ship("review", "U1")["reviewers"]
+    project.submit(database, "data")
+    project.submit(lead, "cost")  # needs no answer to what the other one found meanwhile
+    project.write(U1_py="fixed\n")
+    lead = project.ship("review", "U1")["reviewers"][0]
+    answers = [{"id": id, "closed": True, "why": "tasted"} for id in ("R1-lead-1", "R1-database-1")]
+    assert "answer each open finding" in project.submit(lead, earlier=answers[:1], code=2)["message"]
+    assert "answer each open finding" in project.submit(lead, earlier=[*answers, answers[0]], code=2)["message"]
+    project.submit(lead, earlier=answers)
+
+
+def test_a_reviewer_asked_again_reads_the_same_change(project):
+    project.start()
+    project.open()
+    first = project.ship("review", "U1")
+    project.write(U1_py="edited meanwhile\n")
+    second = project.ship("review", "U1", "--replace", "lead")
+    assert Path(first["diff"]).read_text() == Path(second["diff"]).read_text()
+    project.submit(second["reviewers"][0])
+    assert project.ship("review", "U1")["kind"] == "edit"
+
+
+def test_a_specialist_without_paths_never_joins(project):
+    with (project.repo / "ship.toml").open("a") as out:
+        out.write("\n[specialists]\nsecurity = []\n")
+    project.commit("settings")
+    project.start()
+    project.open()
+    assert [r["role"] for r in project.ship("review", "U1")["reviewers"]] == ["lead"]
+
+
+def test_two_results_at_once_wait_for_each_other(project):
+    project.start()
+    project.open()
+    reviewer = project.ship("review", "U1")["reviewers"][0]
+    command = project.command("--run", project.run, "submit", "--key", reviewer["key"], str(project.root / "none"))
+    with open(project.record.parent / "review.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        waiting = subprocess.Popen(command, cwd=project.repo, env=project.env, stderr=subprocess.PIPE, text=True)
+        assert "Waiting for it" in waiting.stderr.readline()
+    assert "cannot be read" in waiting.communicate()[1]

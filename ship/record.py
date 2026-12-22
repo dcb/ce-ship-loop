@@ -37,14 +37,15 @@ def private_dir(path):
     return path
 
 
-def write_file(path, text):
-    """Write a file only its owner can read, all of it or nothing."""
+def write_file(path, text, mode=0o600):
+    """Write a file, all of it or nothing. Without a mode only its owner can read it."""
     handle, temporary = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".")
     try:
         with open(handle, "w", encoding="utf-8") as out:
             out.write(text)
             out.flush()
             os.fsync(out.fileno())
+            os.fchmod(out.fileno(), mode)
         os.replace(temporary, path)
     except BaseException:
         os.unlink(temporary)
@@ -75,19 +76,17 @@ def locked(path, busy, instead=None, who=""):
 
 
 def read_events(path):
-    """Every complete entry. Only the last line can be cut short, by a crash, and it is ignored."""
+    """Every complete entry. What follows the last line end was cut short by a crash, and is ignored."""
     try:
-        lines = path.read_bytes().split(b"\n")
+        lines = path.read_bytes().split(b"\n")[:-1]
     except FileNotFoundError:
         return []
     events = []
-    for number, line in enumerate(lines):
+    for number, line in enumerate(lines, 1):
         try:
-            if line:
-                events.append(json.loads(line))
+            events.append(json.loads(line))
         except ValueError:
-            if number < len(lines) - 1:
-                raise Refused("Line %d of %s is damaged. Restore the file from a copy." % (number + 1, path), code=BROKEN) from None
+            raise Refused("Line %d of %s is damaged. Restore the file from a copy." % (number, path), code=BROKEN) from None
     return events
 
 
@@ -97,13 +96,7 @@ def append(path, *events):
         fcntl.flock(record, fcntl.LOCK_EX)
         known = read_events(path)
         record.seek(0)
-        content = record.read()
-        cut = content.rpartition(b"\n")[2]
-        if cut:  # a crash left the last line without its end: keep it if it was read as an entry, drop it if not
-            if len(known) == content.count(b"\n") + 1:
-                record.write(b"\n")
-            else:
-                record.truncate(len(content) - len(cut))
+        record.truncate(record.read().rfind(b"\n") + 1)  # drops what a crash cut short
         seq = known[-1]["seq"] if known else 0
         at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         written = [{"seq": seq + n, "at": at, **event} for n, event in enumerate(events, 1)]
@@ -351,7 +344,7 @@ class Run:
         path = Path(self.repo, self.settings["checkouts"]).resolve() / name
         self.record({"event": "checkout_added", "checkout": str(path), "for": purpose})
         try:
-            add_checkout(self.repo, path, commit or self.tip)
+            add_checkout(self.repo, path, commit or self.tip, self.lock)
             if self.settings["setup"] and not self.execute("setup", path, log, SHIP_SOURCE=self.repo)[0]:
                 raise Refused("The project's setup failed in a new checkout, which is removed again.\n" + self.tail(log), retry, BROKEN)
         except BaseException:

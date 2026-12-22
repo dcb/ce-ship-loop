@@ -15,7 +15,8 @@ unit's work got in the way.
 - **What changed since the last review:** `{{diff}}`. Read all of it.
 @when edit
   Lines with `<<<<<<<` and `>>>>>>>` that this diff removes are a conflict with another unit's work. The diff then shows how the builder
-  resolved it: check that both sides still do what they did.
+  resolved it: check that both sides still do what they did. If the diff is empty, one side had deleted a file and the builder kept or
+  dropped it whole: `git log` in the checkout shows the other side. Check that this is right.
 @end
 - The code around it in the checkout `{{checkout}}`: what calls the changed code, what it calls, and every other place with the same pattern.
 - If you need it to judge a fix, the unit's whole change: `git -C {{checkout}} diff {{base}} {{change}} -- PATH`.

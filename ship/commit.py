@@ -1,5 +1,6 @@
 """`ship commit`: put a change on the branch once its review and its check allow it, and the commit hook (CONTRACT.md, section 7)."""
 
+import os
 import re
 import shlex
 import sys
@@ -51,7 +52,7 @@ def commit_unit(args, run, look):
     if conflicts:
         stand_on(path, now)
         here = "git -C %s " % shlex.quote(str(path))
-        why = "%s and what was committed meanwhile change the same lines of %s. Its work is saved as commit %s. The command below puts both sides into the files. "
+        why = "%s and what was committed meanwhile both change %s. Its work is saved as commit %s. The command below puts both sides into the files. "
         why += "Resolve them, `git add` them, and commit again. The lead reviewer then reads how you did it."
         next = "%scheckout -q --detach %s && %scherry-pick --no-commit %s" % (here, run.tip, here, now)
         raise Refused(why % (unit, ", ".join(conflicts), now[:10]), next, conflicts=conflicts)
@@ -60,7 +61,7 @@ def commit_unit(args, run, look):
     if git(path, "rev-parse", now + "^") != run.tip:
         stand_on(path, now)
         moved = as_commit(path, tree, run.tip, "work in progress\n")
-        git(path, *NO_HOOKS, "checkout", "--quiet", "--detach", "--no-overwrite-ignore", moved)
+        git(path, *NO_HOOKS, "checkout", "--quiet", "--detach", "--no-overwrite-ignore", moved, lock=run.lock)
         git(path, "reset", "--quiet", "--soft", run.tip)
     check = check_tree(run, scope, unit, path, tree)
     if not check["ok"]:
@@ -97,9 +98,7 @@ def commit_lead(args, run, look):
         if not check["ok"]:
             return failed(run, check, "the commit", again)
     look(args, run)
-    if checkout_on(repo, run.branch) == repo:
-        git(repo, "reset", "--quiet", sha, "--", *(":(top,literal)" + path for path in paths))  # these files hold the new state already
-    land(run, sha, again)
+    land(run, sha, again, paths if checkout_on(repo, run.branch) == repo else [])
     settle(look(args, run))
     return result("Committed %d files on %s (%s)." % (len(changed), run.branch, sha[:10]), run.command("status"), commit=sha, files=changed)
 
@@ -130,10 +129,20 @@ def require_sound(run, tree):
     return read_settings(git(run.repo, "show", tree + ":ship.toml", check=False) or "")
 
 
+def held_and_edited(run, home, commit):
+    """Of the files a commit changes, those that the branch's checkout holds as the commit does, and those that were edited there.
+
+    An update of git that was cut short leaves some of the first kind, and missing files. Those hold nothing that could be lost."""
+    there = tree_with(home, commit)
+    unlike, moved = {*names(home, commit, there)}, {*names(home, run.tip, there)}
+    changed = names(home, run.tip, commit)
+    return [n for n in changed if n not in unlike], [n for n in changed if n in unlike & moved and os.path.lexists(home / n)]
+
+
 def require_no_collision(run, unit, tree):
     """The checkout of the build branch moves along with a commit. Edits there must not be in the way."""
     home = checkout_on(run.repo, run.branch)
-    edited = sorted({*names(home, "HEAD", tree_with(home, "HEAD"))} & {*names(home, run.tip, tree)}) if home else []
+    edited = held_and_edited(run, home, tree)[1] if home else []
     if edited:
         why = "%s changes files that are edited and not committed in %s: %s. Nothing was moved. Commit those edits or move them away, then commit again."
         raise Refused(why % (unit, home, ", ".join(edited)), files=edited)
@@ -149,9 +158,9 @@ def check_tree(run, scope, unit, path, tree):
     variables = {"SHIP_BASE": run.tip, "SHIP_UNIT": unit or "lead", "SHIP_DEADLINE": int(time.time()) + limit, "SHIP_POSTPONED_OUT": postponed}
     ok, seconds = run.execute("check", path, log, limit, **variables)
     changed = names(path, tree, snapshot(path))
-    why = "Files changed while it ran, so it says nothing about the commit: %s." % ", ".join(changed) if changed else ""
+    why = "Files changed while it ran, so it says nothing about the commit: %s. " % ", ".join(changed) if changed else ""
     if not ok and seconds >= limit:
-        why = "It was still running after %d minutes, so it was stopped." % run.settings["check_minutes"]
+        why = "It was still running after %d minutes, so it was stopped. " % run.settings["check_minutes"]
     lines = [line.strip() for line in postponed.read_text(encoding="utf-8", errors="replace").splitlines()] if postponed.exists() else []
     check = {"event": "check_run", "scope": scope, **({"unit": unit} if unit else {}), "parent": run.tip, "tree": tree}
     check |= {"ok": ok and not changed, "seconds": seconds, "postponed": list(dict.fromkeys(filter(None, lines))), "log": log}
@@ -160,18 +169,22 @@ def check_tree(run, scope, unit, path, tree):
 
 
 def failed(run, check, what, again):
-    text = "The check of %s failed after %d seconds. %s" % (what, check["seconds"], check.get("why", ""))
-    text = text.strip() + " Correct it, and the lead reviewer reads that edit. "
+    text = "The check of %s failed after %d seconds. %sCorrect it, and the lead reviewer reads that edit. " % (what, check["seconds"], check.get("why", ""))
     text += "If the cause lies outside, the lead corrects it on %s first. Then commit again." % run.branch
     return result(text, again, [run.tail(check["log"])], CHECK_FAILED, log=str(run.dir / check["log"]), seconds=check["seconds"])
 
 
-def land(run, sha, again):
-    """Move the branch to its new commit, and with it the checkout it is checked out in. Edits there stay."""
+def land(run, sha, again, held=()):
+    """Move the branch to its new commit, and with it the checkout it is checked out in. Edits there stay.
+
+    git refuses to touch a file that differs from its index, so the index first gets the files that hold the new state already."""
     home = checkout_on(run.repo, run.branch)
     try:
         if home:
-            git(home, *NO_HOOKS, "merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", "--quiet", sha)
+            held = held or held_and_edited(run, home, sha)[0]
+            if held:
+                git(home, "reset", "--quiet", sha, "--", *(":(top,literal)" + name for name in held))
+            git(home, *NO_HOOKS, "merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", "--quiet", sha, lock=run.lock)
         else:
             git(run.repo, "update-ref", "refs/heads/" + run.branch, sha, run.tip)
     except Refused as refusal:  # an edit made meanwhile is in the way, or somebody moved the branch without ship
@@ -224,15 +237,14 @@ def restore_hook(repo):
         hook.parent.mkdir(exist_ok=True)
         there = hook.read_bytes() if hook.exists() else b""
         saved = hook.with_name("commit-msg.before-ship")
-        if there == text:
+        if there == text and os.access(hook, os.X_OK):
             return ""
         if there and first not in there:
             saved.write_bytes(there)
             saved.chmod(hook.stat().st_mode)
         elif not there and saved.exists() and b"# installed by ship-loop plan-guard" in saved.read_bytes():
             saved.unlink()  # the older tool removes its hook with its last run, and then it must not come back either
-        write_file(hook, text.decode())
-        hook.chmod(0o755)
+        write_file(hook, text.decode(), 0o755)
     except OSError as error:
         return "The commit hook could not be installed: %s.\n" % error
     return ""

@@ -72,8 +72,7 @@ def progress(run, unit):
             return what, ". If that reviewer is gone, ask again", ask_again(run, unit, one)
     found, ways = blocking(run, unit), after_blocking(run, unit)[1]
     if found and ways:
-        command = way_command(run, unit, ways[0], found) if len(ways) == 1 else run.command("review", unit)  # which lists them all
-        return "has %s. The lead chooses %s" % (still_open(found), " or ".join(ways)), "", command
+        return "has %s. The lead chooses %s" % (still_open(found), " or ".join(ways)), "", run.command("review", unit)  # it lists them
     built = any(r.kind != "design" for r in rounds(run, unit))
     state = still_open(found) if found else "reviewed, not committed" if built else "being built"
     return "is open (%s)" % state, ". If its builder is gone, give a new one this text", run.command("next", unit)

@@ -37,17 +37,25 @@ def _environment():
     return {k: v for k, v in os.environ.items() if k not in GIT_VARIABLES}
 
 
-def git(repo, *args, check=True, fine=(0,), index=None, text=None):
-    """The output of a git command. With check=False a failure returns None. `text` is its input, `index` another index file."""
+def git(repo, *args, check=True, fine=(0,), index=None, text=None, lock=None):
+    """The output of a git command. With check=False a failure returns None. `text` is its input, `index` another index file.
+
+    It ends its work also when ship is stopped or killed, because halfway it leaves its own lock and missing files. With `lock` it
+    holds ship's lock until then, so that the next try waits for it."""
     environment = _environment() | ({"GIT_INDEX_FILE": index} if index else {})
-    done = subprocess.run(
-        ["git", "-C", str(repo), *map(str, args)], input=text, capture_output=True, text=True, errors="replace", env=environment
-    )
-    if done.returncode in fine:
-        return done.stdout.rstrip("\n")
+    streams = {"stdin": lock or (None if text is None else subprocess.PIPE), "stdout": subprocess.PIPE, "stderr": subprocess.PIPE}
+    command = ["git", "-C", str(repo), *map(str, args)]
+    process = subprocess.Popen(command, **streams, text=True, errors="replace", env=environment, start_new_session=True)
+    try:
+        output, said = process.communicate(text)
+    except BaseException:
+        process.communicate()
+        raise
+    if process.returncode in fine:
+        return output.rstrip("\n")
     if not check:
         return None
-    raise Refused("git %s failed in %s: %s" % (args[0], repo, done.stderr.strip()), code=BROKEN)
+    raise Refused("git %s failed in %s: %s" % (args[0], repo, said.strip()), code=BROKEN)
 
 
 def top_of(path):
@@ -125,25 +133,24 @@ def _stop(process, mark):
             time.sleep(0.1)
 
 
+def checkouts(repo):
+    """Every checkout git knows of the repository, with what is checked out there."""
+    listed = git(repo, "worktree", "list", "--porcelain", "-z").strip("\0").split("\0\0")
+    return {Path(entry.split("\0")[0].removeprefix("worktree ")): entry.split("\0")[1:] for entry in listed}
+
+
 def is_checkout(repo, path):
-    listed = git(repo, "worktree", "list", "--porcelain", "-z").split("\0")
-    return any(e.startswith("worktree ") and Path(e[9:]).resolve() == Path(path).resolve() for e in listed)
+    return Path(path).resolve() in checkouts(repo)
 
 
 def checkout_on(repo, branch):
     """The checkout in which a branch is checked out, or None."""
-    path = None
-    for line in git(repo, "worktree", "list", "--porcelain", "-z").split("\0"):
-        if line.startswith("worktree "):
-            path = Path(line[9:])
-        elif line == "branch refs/heads/" + branch and path.is_dir():
-            return path
-    return None
+    return next((path for path, what in checkouts(repo).items() if "branch refs/heads/" + branch in what and path.is_dir()), None)
 
 
-def add_checkout(repo, path, commit):
+def add_checkout(repo, path, commit, lock):
     path.parent.mkdir(parents=True, exist_ok=True)
-    git(repo, *NO_HOOKS, "worktree", "add", "--quiet", "--detach", path, commit)
+    git(repo, *NO_HOOKS, "worktree", "add", "--quiet", "--detach", path, commit, lock=lock)
 
 
 def discard_checkout(repo, path):
@@ -164,9 +171,7 @@ def remove_checkout(repo, path, branch):
         return "it has uncommitted work"
     if git(repo, "merge-base", "--is-ancestor", git(path, "rev-parse", "HEAD"), "refs/heads/" + branch, check=False) is None:
         return "it has commits that are not on %s" % branch
-    if git(repo, "worktree", "remove", path, check=False) is None:
-        return "git could not remove it"
-    return None
+    return "git could not remove it" if git(repo, "worktree", "remove", path, check=False) is None else None
 
 
 # A unit's change

@@ -102,12 +102,9 @@ def cmd_plan(args):
     units = plan.units.values()
     large = {u.id: u.size for u in units if (u.size or 0) > plans.PLANNED_LINES}
     no_area = [u.id for u in units if not u.area]
-    details = []
-    if large:
-        listed = ", ".join("%s (%d)" % item for item in large.items())
-        details.append("Planned above %d lines, split them if you can: %s" % (plans.PLANNED_LINES, listed))
-    if no_area:
-        details.append("Without an area, so checked only at the end of the step: " + ", ".join(no_area))
+    listed = ", ".join("%s (%d)" % item for item in large.items())
+    details = ["Planned above %d lines, split them if you can: %s" % (plans.PLANNED_LINES, listed)] if large else []
+    details += ["Without an area, so checked only at the end of the step: " + ", ".join(no_area)] if no_area else []
     message = "%d units in %d areas can be built in order." % (len(units), len(plan.areas()))
     facts = {"units": list(plan.units), "areas": plan.areas(), "over_size": large, "without_area": no_area}
     return result(message, command_line("start", value=args.plan), details, **facts)
@@ -277,9 +274,9 @@ def run_check(run, area):
         run.discard(path)
     fields = {"area": area, "passed": ok, "seconds": seconds, "log": str(run.dir / log), "postponed": lines}
     if not ok:
-        fix = "Add a unit%s to the plan that fixes it and commit it. Then check again: %s" % (" in " + name if area else "", again)
-        wait = " Units outside the area that depend on it wait." if area else ""
-        return result("The check of %s failed.%s %s" % (name, wait, fix), run.command("status"), [run.tail(log)], CHECK_FAILED, **fields)
+        wait = " Units outside the area that depend on it wait. Add a unit in that area" if area else " Add a unit"
+        fix = " to the plan that fixes it and commit it. Then check again: %s" % again
+        return result("The check of %s failed.%s%s" % (name, wait, fix), run.command("status"), [run.tail(log)], CHECK_FAILED, **fields)
     if closed:
         return result("The check of the step passed and run %s is closed." % run.id, None, ["Kept %s: %s." % item for item in kept.items()], kept=kept, **fields)
     late = "" if area else " Something was committed or changed while it ran, so the run stays as it is."
@@ -302,8 +299,8 @@ def cmd_status(args):
     edited = [] if own_version() == "dev" else versions.edited(ROOT)
     details = ["Plan %s, version %s, start commit %s" % (run.plan_path, run.version, run.base[:10]), "Instructions: %s" % ROOT]
     details += commit.restore_hook(run.repo).splitlines() if run.closed is None else []
-    if edited:
-        details.append("Changed since the installation: %s. Install %s again: it restores them or says what to do" % (", ".join(edited), run.version))
+    fix = "Changed since the installation: %s. Install %s again: it restores them or says what to do"
+    details += [fix % (", ".join(edited), run.version)] if edited else []
     details += ["", "To do:"] + ["- %s%s" % (text, "  ->  " + command if command else "") for text, command in steps] if steps else []
     details += ["", "Areas:"] if areas else []
     for area, members in areas.items():

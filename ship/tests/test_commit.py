@@ -1,8 +1,10 @@
 import json
+import os
 import signal
 import subprocess
 import time
 from pathlib import Path
+from unittest import mock
 
 import pytest
 from test_checkout import wait_for
@@ -140,6 +142,21 @@ def test_a_conflict_is_brought_into_the_checkout_and_its_resolution_reviewed(pro
     assert project.git("show", "main:page") == "main and unit\n2"
 
 
+def test_keeping_a_file_that_was_deleted_meanwhile_is_read_too(project):
+    """A conflict that leaves no marks in the file."""
+    project.commit("page", {"page": "1\n"})
+    project.start()
+    path = ready(project, page="unit\n")
+    (project.repo / "page").unlink()
+    project.commit("meanwhile")
+    refused = project.land(code=1)
+    subprocess.run(refused["next"], shell=True, env=project.env, capture_output=True)
+    assert (path / "page").read_text() == "unit\n"
+    project.git("add", "page", cwd=path)
+    assert project.review("U1")["kind"] == "edit"
+    project.land()
+
+
 def test_two_commits_at_once_land_one_after_the_other(project):
     project.settings(check="echo $SHIP_UNIT >> ../runs; ls > ../seen-$SHIP_UNIT; while [ ! -e ../go ]; do sleep 0.02; done")
     project.commit("settings")
@@ -187,6 +204,40 @@ def test_a_killed_commit_does_not_block_the_next_try(project):
     project.git("reset", "--soft", "HEAD~", cwd=project.path)
     project.land("U4")
     assert len(project.events("check_run")) == 2
+
+
+@pytest.mark.parametrize("group", [True, False])
+def test_a_kill_while_git_updates_the_branch_s_checkout_does_not_block_the_next_try(project, group):
+    """With its process group, or git alone too: then files hold the new state, are missing, and git's own lock is left."""
+    begun, slow = project.root / "begun", project.root / "slow"
+    project.commit("files", {"a": "old\n", "b": "old\n", "c": "old\n", ".gitattributes": "b filter=slow\n"})
+    project.start()
+    ready(project, a="new\n", b="new\n", c="new\n")
+    slow.touch()
+    project.git("config", "filter.slow.clean", "cat")
+    project.git("config", "filter.slow.smudge", "touch '%s'; while [ -e '%s' ]; do sleep 0.02; done; cat" % (begun, slow))
+    killed = begin(project, "commit", "U1", "--message-file", project.message(), start_new_session=True)
+    wait_for(begun.exists)
+    os.killpg(killed.pid, signal.SIGKILL)
+    killed.communicate()
+    assert (project.repo / "a").read_text() == "new\n" and not (project.repo / "b").exists()
+    if group:
+        slow.unlink()
+        assert "U1 is committed" in project.land()["message"]
+    else:
+        held = subprocess.run(["fuser", project.record.parent / "land.lock"], capture_output=True, text=True).stdout.split()
+        for pid in held:  # the git of this test's own repository, which the kill above did not reach
+            os.kill(int(pid), signal.SIGKILL)
+        slow.unlink()
+        lock = project.repo / ".git/index.lock"
+        assert lock.exists() and "index.lock" in project.land(code=1)["message"]
+        lock.unlink()
+        (project.repo / "c").write_text("mine\n")
+        assert project.land(code=1)["files"] == ["c"] and (project.repo / "c").read_text() == "mine\n"
+        project.git("checkout", "c")
+        project.land()
+        assert len(project.events("check_run")) == 1
+    assert project.git("status", "--short") == "" and project.git("show", "main:b") == (project.repo / "b").read_text().strip() == "new"
 
 
 def test_a_check_past_its_deadline_is_stopped_with_all_it_started(project):
@@ -414,3 +465,102 @@ def test_a_stopped_commit_ends_its_check(project):
 def test_wrong_use_of_commit_is_explained(project, args):
     project.start()
     assert project.ship("commit", *args, "--message-file", project.message(), code=2)["next"] == "ship commit --help"
+
+
+def test_a_hook_that_is_not_executable_counts_as_missing(project):
+    project.env["SHIP_STATE"] = str(project.root / "sta te's")  # the hook has to quote it
+    project.ship("start", "plan.md")
+    hook = project.repo / ".git/hooks/commit-msg"
+    assert hook.stat().st_mode & 0o777 == 0o755 and plain(project)[0] == 1
+    hook.chmod(0o644)
+    assert plain(project)[0] == 0
+    project.ship("status")
+    assert plain(project)[0] == 1 and not hook.with_name("commit-msg.before-ship").exists(), "ours is never kept as the one before"
+    with mock.patch("os.replace", side_effect=OSError("full")):
+        hook.unlink()
+        project.ship("status")
+    assert {p.name for p in hook.parent.glob("commit-msg*")} <= {"commit-msg.sample"}, "whole and executable, or not at all"
+
+
+# What happens while a check runs
+
+
+@pytest.fixture
+def checking(project):
+    """A commit of U1, which adds `a`, whose check waits until `finish` lets it go on. Returns the exit code and what was said."""
+    project.settings(check="touch ../began; while [ ! -e ../go ]; do sleep 0.02; done")
+    project.commit("settings", {"b": "old\n"})
+    project.start()
+    ready(project, a="new\n", b="new\n")
+    process = begin(project, "commit", "U1", "--message-file", project.message())
+    wait_for((project.root / "units/began").exists)
+
+    def finish():
+        (project.root / "units/go").touch()
+        return process.communicate()[1], process.returncode
+
+    return finish
+
+
+def test_a_unit_set_aside_during_its_check_is_not_committed(project, checking):
+    project.ship("review", "U1", "--exit", "set-aside", "--reason", "the owner has to choose")
+    said, code = checking()
+    assert code == 2 and "U1 is not open" in said and project.git("log", "-1", "--format=%s") == "settings"
+
+
+def test_a_branch_that_moved_during_the_check_is_not_moved_back(project, checking):
+    other = project.commit("without ship")  # it holds nothing, so the tree is the one that was checked, on top of another commit
+    said, code = checking()
+    assert code == 1 and "main could not be moved" in said and project.git("rev-parse", "main") == other
+    project.land()
+    assert [e["parent"] == other for e in project.events("check_run")] == [False, True]
+
+
+def test_an_edit_made_during_the_check_is_kept_and_the_check_not_repeated(project, checking):
+    (project.repo / "b").write_text("mine\n")
+    said, code = checking()
+    assert code == 1 and "could not be moved" in said and (project.repo / "b").read_text() == "mine\n" and not (project.repo / "a").exists()
+    project.git("checkout", "b")
+    project.land()
+    assert len(project.events("check_run")) == 1
+
+
+def test_an_ignored_file_is_never_overwritten(project):
+    project.commit("start", {".gitignore": "*.local\n", "page": "x\n"})
+    project.start()
+    path = project.open(page="y\n")
+    (path / "my.local").write_text("the unit's\n")
+    project.git("add", "-f", "my.local", cwd=path)
+    project.review("U1")
+    (project.repo / "my.local").write_text("the lead's\n")
+    assert project.land(code=1)["files"] == ["my.local"] and (project.repo / "my.local").read_text() == "the lead's\n"
+    # The other way round: the branch gets a file that the unit's checkout has as an ignored one.
+    path = ready(project, "U4")
+    (path / "my.local").write_text("the builder's\n")
+    project.git("add", "-f", "my.local")
+    project.commit("meanwhile")
+    assert "my.local" in project.land("U4", code=2)["message"] and (path / "my.local").read_text() == "the builder's\n"
+
+
+def test_a_unit_cannot_break_the_settings_or_the_plan(project):
+    project.start()
+    path = project.open()
+    (path / "ship.toml").write_text("branch = 1\n")
+    project.review("U1")
+    assert "`branch` must be" in project.land(code=2)["message"]
+    project.git("checkout", "ship.toml", cwd=path)
+    (path / "plan.md").unlink()
+    project.review("U1")
+    assert "could not be built" in project.land(code=1)["message"]
+
+
+def test_a_commit_gives_its_check_the_deadline_of_the_settings(project):
+    import record
+
+    project.settings(check_minutes=1)
+    project.commit("settings")
+    project.start()
+    ready(project)
+    with mock.patch.object(record, "run_command", return_value=(None, 60.0)) as called:
+        assert "still running after 1 minutes" in project.land(code=3)["message"]
+    assert called.call_args.args[-1] == 60 and project.events("check_run")[0]["ok"] is False

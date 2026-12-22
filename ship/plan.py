@@ -64,10 +64,8 @@ def parse(text):
         if heading:
             starts.append((number, heading.group(1), heading.group(2)))
         elif UNIT_LIKE_HEADING.match(line):
-            problems.append(
-                "The heading '%s' on line %d looks like a unit but is not read as one. Write it as '### U<number>. Title', "
-                "without a letter after the number." % (line.strip(), number + 1)
-            )
+            why = "The heading '%s' on line %d looks like a unit but is not read as one. Write '### U<number>. Title', without a letter."
+            problems.append(why % (line.strip(), number + 1))
     units = {}
     for start, uid, title in starts:
         end = next((n for n in range(start + 1, len(prose)) if SECTION_HEADING.match(prose[n])), len(prose))
@@ -140,10 +138,8 @@ def _order_problems(units):
     for unit in units.values():
         unknown = [d for d in unit.dependencies if d not in units]
         if unknown:
-            problems.append(
-                "%s depends on %s, which this plan does not have. A unit of an earlier step is written S<step>U<number>."
-                % (unit.id, ", ".join(unknown))
-            )
+            why = "%s depends on %s, which this plan does not have. A unit of an earlier step is written S<step>U<number>."
+            problems.append(why % (unit.id, ", ".join(unknown)))
     try:
         graphlib.TopologicalSorter({u.id: [d for d in u.dependencies if d in units] for u in units.values()}).prepare()
     except graphlib.CycleError as error:

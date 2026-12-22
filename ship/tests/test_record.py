@@ -237,7 +237,7 @@ def test_a_record_cut_short_resumes_with_its_last_complete_entry(project, cut):
     project.ship("next", "U1")
     events = project.events()
     assert [e["seq"] for e in events] == list(range(1, len(events) + 1))
-    assert events[-1]["event"] == "unit_opened" and len(events) == (4 if cut.endswith("}") else 3)
+    assert events[-1]["event"] == "unit_opened" and len(events) == 3
     assert before["done"] == project.ship("status")["done"]
 
 
