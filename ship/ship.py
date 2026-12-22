@@ -12,10 +12,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import plan as plans
+import version as versions
 from checkout import BROKEN, CHECK_FAILED, REFUSED, Refused, git, is_checkout, remove_checkout, top_of
 from record import Run, append, command_line, in_use, locked, open_runs, private_dir, read_settings, state_dir, write_file
 
 HERE = Path(__file__).resolve()
+ROOT = HERE.parent.parent  # the folder of this version, with its instructions
 
 
 def versions_dir():
@@ -24,8 +26,7 @@ def versions_dir():
 
 def own_version():
     """The folder this version was installed in, or `dev` when it runs from a source checkout."""
-    folder = HERE.parent.parent
-    return folder.name if folder.parent == versions_dir().resolve() else "dev"
+    return ROOT.name if ROOT.parent == versions_dir().resolve() else "dev"
 
 
 def installed():
@@ -42,7 +43,8 @@ def choose_run(args):
         return Run(args.run)
     runs = open_runs(top_of(Path.cwd()))
     if not runs:
-        raise Refused("No run is open in this repository. Open one with `ship start` and the path of the plan.", code=BROKEN)
+        why = "No run is open in this repository. Open one with `ship start` and the path of the plan.\nInstructions: %s" % ROOT
+        raise Refused(why, code=BROKEN, instructions=str(ROOT))
     if len(runs) > 1:
         commands = [run.command(*args.argv) for run in runs]
         listed = "".join("\nBranch %s, in %s:\n  %s" % (run.branch, run.repo, c) for c, run in zip(commands, runs))
@@ -333,7 +335,10 @@ def cmd_status(args):
     states = {area: run.area_state(area) for area in areas}
     postponed = list(dict.fromkeys(line for check in run.postponed() for line in check["postponed"]))
     steps = what_next(run, states)
-    details = ["Plan %s, version %s, start commit %s" % (run.plan_path, run.version, run.base[:10])]
+    edited = [] if own_version() == "dev" else versions.edited(ROOT)
+    details = ["Plan %s, version %s, start commit %s" % (run.plan_path, run.version, run.base[:10]), "Instructions: %s" % ROOT]
+    if edited:
+        details.append("Changed since they were installed. Installing %s again restores them: %s" % (run.version, ", ".join(edited)))
     details += ["", "To do:"] + ["- %s%s" % (text, "  ->  " + command if command else "") for text, command in steps] if steps else []
     details += ["", "Areas:"] if areas else []
     for area, members in areas.items():
@@ -369,7 +374,7 @@ def cmd_status(args):
         details,
         **{"run": run.id, "plan": run.plan_path, "branch": run.branch, "version": run.version, "base": run.base, "closed": run.closed},
         **{"problems": plan.problems, "done": run.done, "contracts": run.contracts, "units": units, "areas": states},
-        **{"postponed": postponed, "minutes": run.minutes()},
+        **{"postponed": postponed, "minutes": run.minutes(), "instructions": str(ROOT), "edited": edited},
         to_do=[{"what": text, "command": command} for text, command in steps],
     )
 

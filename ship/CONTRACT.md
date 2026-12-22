@@ -21,7 +21,7 @@ stops and lists them.
 | `ship commit UNIT --message-file F [--contract]` | builder | Rebase, check, commit. `--contract` commits only the unit's contract and does not finish the unit |
 | `ship commit --lead --reason R --message-file F PATH...` | lead | Commit named plan, status or process files |
 | `ship area AREA` / `ship area --step` | lead | Run and record an area check or the end-of-step check. A step check that passes closes the run, unless something was committed or changed meanwhile |
-| `ship status [--close REASON]` | anyone | Progress, open findings, test minutes, postponed tests. `--close` ends a run that will not be finished |
+| `ship status [--close REASON]` | anyone | Progress, open findings, test minutes, postponed tests, the folder of the instructions this run follows, and installed files that were edited. `--close` ends a run that will not be finished |
 | `ship upgrade VERSION` | lead | Move the run to another installed version while no unit is open |
 
 Exit codes: `0` done, `1` refused, `2` wrong use or a broken environment, `3` a project check failed. Every refusal is one or two
