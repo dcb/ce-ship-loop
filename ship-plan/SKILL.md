@@ -39,8 +39,8 @@ If a plan is already approved, keep its requirements, acceptance and unit number
   no behaviour. The units that depend on it can then be built side by side. The setting `contract` in `ship.toml` names the paths
   where contracts live.
 - **A unit that would need a database, a usability and a security reviewer** is too broad. Cut it.
-- **An area** is a small group of units that ends in something a person can use or see. When it is finished, everything in it is
-  tested together. Keep areas small, because faults between units show up only then.
+- **An area** is a group of ten to fifteen units that ends in something a person can use or see. When it is finished, everything is
+  tested together, which is a long run on the whole machine. So make areas no smaller, and never one for each topic.
 - **Dependencies** name each unit that must be committed first, and no others.
 
 ## 3. Write each unit

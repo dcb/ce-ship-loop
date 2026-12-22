@@ -13,6 +13,7 @@ from record import SPECIALISTS, locked, private_dir, write_file
 
 HERE = Path(__file__).resolve().parent
 FIX_CHECKS = 2
+SMALL = 100  # changed lines after a review that no reviewer reads again, unless the unit is critical
 CHECKS = ("fix", "edit", "last")  # the kinds in which the lead reviewer reads only what changed
 BLOCKS = ("requirement", "data", "cost", "security", "stuck", None)
 WAYS = ("cut", "change", "builder", "set-aside")  # what each means: ship-loop/SKILL.md
@@ -143,11 +144,11 @@ def need(run, unit, now, contract=False):
     if "full" not in kinds and not (contract and kinds):
         return "contract" if contract else "full", what + " has not been reviewed", {}
     found, seen = blocking(run, unit, contract), same_change(run.repo, last.change, now)
+    if not seen and not contract and needs_no_reader(run, unit, asked, found, now):
+        return None, "", {}
     if not found:
         return (None, "", {}) if seen else (due, what + " changed since its last review", {})
-    ways = []
-    if not contract:
-        due, ways = after_blocking(run, unit)
+    due, ways = (due, []) if contract else after_blocking(run, unit)
     if ways:
         commands = [way_command(run, unit, way, found) for way in ways]
         return None, still_open(found) + ", and no fix check is left", {"offered": ways, "commands": commands}
@@ -156,6 +157,19 @@ def need(run, unit, now, contract=False):
               "If a finding is wrong, a test or a comment in the code shows that"
         return None, why % (still_open(found), unit, last.number), {"findings": [f["id"] for f in found]}
     return due, still_open(found) + " until a reviewer has checked the fix", {}
+
+
+def needs_no_reader(run, unit, asked, found, now):
+    """Whether what changed since the last review goes to the commit check unread: CONTRACT.md, section 7."""
+    last, own = asked[-1], "R%d-lead-" % asked[-1].number
+    unread = any(f["review"] >= last.number and not f["id"].startswith(own) for f in found)  # a specialist's, whose first look this was
+    if found and (unread or last.kind != "fix" or after_blocking(run, unit)[0] == "last") or specialists(run, asked, now):
+        return False
+    before, contract = replay(run.repo, last.change, now + "^")[0], [":(top,glob)" + path for path in run.settings["contract"]]
+    if re.search(r"^\W*(Critical\W*:|Kind\W*:\W*contract)", run.says(unit)[0], re.M | re.I) or contract and names(run.repo, before, now, *contract):
+        return False
+    counted = git(run.repo, "--attr-source=" + now, "diff", "--numstat", "--no-renames", before, now, "--", *WRITTEN)
+    return bool(found) <= sum(int(n) for line in counted.splitlines() for n in line.split("\t")[:2] if n.isdigit()) <= SMALL
 
 
 def same_plan(run, unit, before):
@@ -200,7 +214,7 @@ def ask_for_review(run, unit, contract, replace):
         now = change_in(path, run.tip)
         kind, why, fields = need(run, unit, now, contract)
         if not kind:
-            why = (why or "%s is reviewed as it is now, and its builder can commit it" % unit) + "."
+            why = (why or "%s needs no further review, so its builder can commit it" % unit) + "."
             if "commands" in fields:
                 hint = "Only if that reviewer is gone, ask again:" if "waiting" in fields else "The lead chooses:"
                 why = "\n  ".join([why + " " + hint, *fields["commands"]])
@@ -221,8 +235,6 @@ def ask_for_review(run, unit, contract, replace):
     run.record(event | ({"replaces": replace} if replace else {}))
     details = ["Start each reviewer in a fresh session, with this line and nothing else:"]
     details += ["  %(role)s: Read %(brief)s and do what it says. Your key: %(key)s" % r for r in started]
-    if set(SPECIALISTS) <= set(roles):
-        details.append("This unit needs all %d reviewers, so it is too broad. Split units like it." % len(roles))
     message = "R%d of %s is a review of kind `%s`. The keys are shown only here." % (number, unit, kind)
     return result(message, run.command("status"), details, unit=unit, review=number, kind=kind, reviewers=started)
 

@@ -478,27 +478,6 @@ def test_the_hook_refuses_plain_commits_of_its_run_and_passes_the_others_on(proj
     assert plain(project)[0] == 0
 
 
-def test_the_hook_of_the_retired_tool_is_replaced_for_good(project):
-    hook = project.repo / ".git/hooks/commit-msg"
-    saved = hook.with_name("commit-msg.before-ship")
-    retired = "#!/bin/sh\n# installed by ship-loop plan-guard\necho retired >&2\nexit 1\n"
-    hook.parent.mkdir(exist_ok=True)
-    hook.write_text(retired)
-    hook.chmod(0o755)
-    project.start()
-    assert plain(project)[0] == 1 and not saved.exists()
-    project.git("switch", "-q", "-c", "elsewhere")
-    assert plain(project) == (0, "")
-    # The version before this one kept it, and had its mark in its own hook.
-    ours = hook.read_text()
-    hook.write_text(ours.replace("tool=", "# installed by ship-loop plan-guard\ntool=", 1))
-    saved.write_text(retired)
-    saved.chmod(0o755)
-    assert plain(project)[0] == 1
-    project.ship("status")
-    assert hook.read_text() == ours and not saved.exists() and plain(project) == (0, "")
-
-
 def test_a_hook_folder_of_the_project_is_left_alone(project):
     project.git("config", "core.hooksPath", "hooks")
     project.start()

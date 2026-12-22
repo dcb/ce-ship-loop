@@ -359,10 +359,6 @@ def test_a_build_keeps_its_version_until_it_is_upgraded(machine):
     assert [machine.rules(repo, name) for name in SKILLS[:3]] == ["Rules of v1."] * 3
     assert json.loads(machine.run("ship", "--json", "status", cwd=repo))["instructions"] == str(machine.versions / "v1")
 
-    machine.run("ship", "next", "U1", cwd=repo)
-    assert "U1 still open" in machine.run("ship", "upgrade", "v2", cwd=repo, code=1)
-    assert machine.rules(repo) == "Rules of v1."
-    machine.run("git", "-c", "core.hooksPath=/dev/null", "commit", "-q", "--allow-empty", "-m", "bake\n\nPlan-Unit: U1", cwd=repo)
     machine.run("ship", "upgrade", "v2", cwd=repo)
     assert machine.rules(repo) == "Rules of v2."
 

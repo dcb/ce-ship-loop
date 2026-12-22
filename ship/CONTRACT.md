@@ -23,7 +23,7 @@ stops and lists them.
 | `ship area AREA` / `ship area --step` | lead | Run and record an area check or the end-of-step check. A step check that passes closes the run, unless something was committed or changed meanwhile |
 | `ship status UNIT` | anyone | One unit, read-only: its state (not started, open and what it waits for, set aside and why, committed), its open findings in full, its plan text and the requirements it cites. This is how a builder reads its unit |
 | `ship status [--close REASON]` | anyone | Progress, open findings, test minutes, postponed tests, the folder of the instructions this run follows, and installed files that were edited. `--close` ends a run that will not be finished |
-| `ship upgrade VERSION` | lead | Move the run to another installed version while no unit is open |
+| `ship upgrade VERSION` | lead | Move the run to another installed version. Open units go on under it |
 
 Exit codes: `0` done, `1` refused, `2` wrong use or a broken environment, `3` a project check failed. Every refusal is one or two
 sentences: what is missing, then `Next:` and a command that works as printed. Where no command can help, the sentence says what to do
@@ -33,8 +33,7 @@ and `ship status` put the command that asks again into the sentence. With `--jso
 `ok`, `code`, `message`, `next` and the command's own fields.
 
 `ship` refuses only these: a plan it cannot build in order; a unit whose dependencies are not committed or whose area check
-failed; a unit's code without a finished review; a commit whose required checks did not pass on that exact code. An `upgrade`
-with a unit open is refused because it would change the rules halfway through a unit, and a unit beyond `open_units` waits for one
+failed; a unit's code without a finished review; a commit whose required checks did not pass on that exact code. A unit beyond `open_units` waits for one
 of the open ones to finish. The step check is refused until every unit is committed and every area has passed its check since its last
 commit, because it closes the run.
 
@@ -123,7 +122,7 @@ those whose commit is in what it checked.
 What is open and what is owed comes from the record, not from the plan's present units. An open unit that is gone from the plan stays
 open until it is back in the plan and committed, or set aside. An area whose check failed stays failed when it is gone from the plan.
 
-Review `kind`: `design` (before the build, one pass, only for a unit whose plan names its own design review), `full`, `fix`, `edit` (code changed after a clean review), `contract`, `last` (after an exit was chosen). Only `fix`
+Review `kind`: `design` (before the build, one pass, only for a unit whose plan names its own design review), `full`, `fix`, `edit` (code changed after a clean review, and it needs a reader), `contract`, `last` (after an exit was chosen). Only `fix`
 counts towards the two fix checks. `change` is a commit that holds the reviewed change, on top of the commit it was made on. After a
 clean rebase the unit's change still counts as this one. A review asked again for one role (`replaces`) keeps its number, kind and
 change, and only the newest key of a role counts.
@@ -169,7 +168,10 @@ and, where it matters, `kind`, `offered` or `next`. Histories describe what happ
 **Which review comes next** follows from the record and the unit's checkout. The first is `design` where the plan names one, then
 `full`, whose lead reviewer answers what the design review left open. The design note, `DESIGN-U12.md` at the root of the checkout, has to be
 deleted before that. With a blocking finding open the next one is `fix`, twice at most, then the lead's choice and `last`. Without one it is
-`edit` if the code changed since the last review, and none if it did not. A unit set aside after its `last` review and taken up again gets two new fix checks. A review
+`edit` if the code changed since the last review, and none if it did not. None is due either, after a clean review or after a `fix`, for a change
+of up to 100 written lines since then. What that `fix` left open then stays on the record as open. A review is still due for a unit with a
+`**Critical:**` line or of `**Kind:** contract`, for a change to the paths of `contract` or to those of a specialist who has not seen the unit, for
+the first fix of a finding, and after a way out was chosen. A unit set aside after its `last` review and taken up again gets two new fix checks. A review
 of findings, also of a contract's, is refused while neither the code nor the unit's plan text has changed. A finding that is wrong is answered
 with a test or a comment in the code.
 
@@ -186,7 +188,7 @@ that has to change after its commit goes the same way a second time.
 **The tree that is reviewed and committed** is everything in the unit's checkout that git does not ignore, plus ignored files the builder
 added. The checked tree has to be the committed one, so a check during which files changed has failed. `ship commit` moves the unit on top of the
 branch first. On a conflict it saves the builder's work as a commit, names the files and gives the command that brings the conflict into
-the checkout. The next review shows how it was resolved. Where the build branch is checked out, that checkout moves along with it. Edits there stay, and
+the checkout. Where the build branch is checked out, that checkout moves along with it. Edits there stay, and
 a commit that would touch an edited file is refused before the check. A file there that already is as the commit has it is no edit, and one that is
 missing is put back. git finishes such an update also when `ship` is killed, and the next try waits for it. Only if git itself was killed, or the machine went
 down, its `index.lock` stays behind. The refusal then names the file to remove. No commit may leave a `ship.toml` or a plan that `ship` cannot read.
@@ -194,6 +196,5 @@ A lead commit that changes `ship.toml` is checked with the new settings. One of 
 while the branch fails its check. It counts as no passed check for anything.
 
 **The commit hook** (`commit-msg`, in the hook folder all checkouts share) refuses a plain `git commit` on the branch of an open run and in the
-checkouts it made. Every other commit goes to the hook that was there before, kept as `commit-msg.before-ship`. Only the hook of `ship-loop`, the retired
-tool, is replaced and not kept. `ship start`, `ship status` and `ship commit` put this hook back when it was replaced. If the tool or its record cannot be read, the hook says so and lets the commit pass to that other hook.
+checkouts it made. Every other commit goes to the hook that was there before, kept as `commit-msg.before-ship`. `ship start`, `ship status` and `ship commit` put this hook back when it was replaced. If the tool or its record cannot be read, the hook says so and lets the commit pass to that other hook.
 `ship commit` itself starts no git hooks: what must hold belongs in `check`.

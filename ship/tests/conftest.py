@@ -28,6 +28,7 @@ PLAN = """# Bakery
 **Dependencies:** S1U4
 **Size:** 300 lines
 **Requirements:** R1, R9
+**Critical:** no order is lost.
 
 Write the table.
 

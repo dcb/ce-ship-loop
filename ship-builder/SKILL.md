@@ -16,7 +16,7 @@ from there.
 
 1. `ship --run RUN status U12` prints the unit's state, its open findings, its text and the requirements it cites. If it is set
    aside or committed, stop and ask the lead. `ship next` is the lead's command.
-2. `../ship/checklist.md`: the questions your work must stand up to.
+2. `../ship/checklist.md`: the questions a reviewer will ask. Read them once, before you build.
 3. The project's own rules for agents, such as `AGENTS.md` or `CLAUDE.md`, at the root of the checkout.
 4. The code you will touch, its callers, and one finished piece of the same kind to follow.
 
@@ -86,10 +86,8 @@ see a clearly better way:
    when the code is finished: run the tests of these places unbroken, then once per fault with one fault in the code, then
    unbroken again. A bug whose test you saw fail before the fix needs no second proof. Nothing else asks for faults
    on purpose. If a test scenario does, write the ordinary test for it.
-2. **Read your whole diff** as a reviewer would, new files included. Remove what the unit does not need, and each test that another
-   one covers.
-3. **Answer each question of the checklist** with the place in the code or the test that settles it, or with why it does not
-   apply. "Probably" means that you have not looked. Fix what you find, and run the tests of what you changed again.
+2. **Read your whole diff** once, new files included. Fix what is wrong, and remove what the unit does not need and each test that
+   another one covers. Then stop: no second look, and no written answers to the checklist. A reviewer reads next.
 
 ## 5. Report to the lead, and stop
 
@@ -108,7 +106,8 @@ key reaches you, tell the lead and do not use it.
 
 `ship --run RUN status U12` prints the open findings, each with its place, how it fails, and a proposed fix.
 
-1. Read them all first.
+1. Read them all first. If the check of a fix still found something, fix that, and go on to section 7: `ship commit` says if somebody
+   has to read it.
 2. For each cause, make a test fail, by extending the nearest one if you can. Fix the cause, and search for the same mistake in the
    rest of your change and in the code it calls.
 3. Look at what your fix touches: its callers, the states next to it, the other order of events, and whether its test would really
@@ -134,10 +133,9 @@ needs, in the background if your tool stops long commands.
 
 - **Refused:** the message says what is missing. Do what `Next:` says. If there is no `Next:`, tell the lead.
 - **Conflict:** your work is saved. Bring the conflict into the checkout with the command given, resolve it so that both changes
-  keep their meaning, and run the tests of these files. Then report "ready for review: conflict resolved". The reviewer reads only
-  that.
-- **A check failed because of your change:** fix the cause, run that test, and report "ready for review: check fixed", with what
-  failed and what you changed. The reviewer reads only that edit.
+  keep their meaning, run the tests of these files, and commit again.
+- **A check failed because of your change:** fix the cause, run that test, and commit again.
+- **It says that a reviewer has to see the change:** report "ready for review", with what you changed since the last review and why.
 - **A check failed and your change has nothing to do with it:** change nothing. Tell the lead what failed and what points to it,
   such as a test that uses nothing you changed. You need no proof. Try again when the lead says so.
 - **Committed:** report the commit and the tests that `ship` postponed, and stop.

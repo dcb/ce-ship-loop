@@ -14,7 +14,6 @@ from record import locked, open_runs, read_settings, state_dir, write_file
 from review import checkout_of, need, rounds
 
 HERE = Path(__file__).resolve().parent
-OLD_TOOL = b"# installed by ship-loop plan-guard"  # in its hook, which is replaced for good, as the tool is
 PLAIN_COMMIT = 9  # the hook's exit code for a commit it refuses
 
 
@@ -54,7 +53,7 @@ def commit_unit(args, run, look):
         stand_on(path, now)
         here = "git -C %s " % shlex.quote(str(path))
         why = "%s and what was committed meanwhile both change %s. Its work is saved as commit %s. The command below puts both sides into the files. "
-        why += "Resolve them, `git add` them, and commit again. The lead reviewer then reads how you did it."
+        why += "Resolve them, `git add` them, and commit again."
         next = "%scheckout -q --detach %s && %scherry-pick --no-commit %s" % (here, run.tip, here, now)
         raise Refused(why % (unit, ", ".join(conflicts), now[:10]), next, conflicts=conflicts)
     require_sound(run, tree)
@@ -174,9 +173,8 @@ def check_tree(run, scope, unit, path, tree):
 
 
 def failed(run, check, what, again):
-    text = "The check of %s failed after %d seconds. %sCorrect it, and the lead reviewer reads that edit. " % (what, check["seconds"], check.get("why", ""))
-    text += "If the cause lies outside, the lead corrects it on %s first. Then commit again." % run.branch
-    return result(text, again, [run.tail(check["log"])], CHECK_FAILED, log=str(run.dir / check["log"]), seconds=check["seconds"])
+    text = "The check of %s failed after %d seconds. %sCorrect it, or the lead does on %s if the cause lies outside. Then commit again."
+    return result(text % (what, check["seconds"], check.get("why", ""), run.branch), again, [run.tail(check["log"])], CHECK_FAILED, log=str(run.dir / check["log"]), seconds=check["seconds"])
 
 
 def land(run, sha, again, held=()):
@@ -242,11 +240,9 @@ def restore_hook(repo):
         hook.parent.mkdir(exist_ok=True)
         there = hook.read_bytes() if hook.exists() else b""
         saved = hook.with_name("commit-msg.before-ship")
-        if saved.exists() and OLD_TOOL in saved.read_bytes():
-            saved.unlink()  # an earlier version kept it
         if there == text and os.access(hook, os.X_OK):
             return ""
-        if there and first not in there and OLD_TOOL not in there:
+        if there and first not in there:
             saved.write_bytes(there)
             saved.chmod(hook.stat().st_mode)
         write_file(hook, text.decode(), 0o755)

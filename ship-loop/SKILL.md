@@ -15,7 +15,7 @@ in your tool for sessions with the run in their title. If another lead still wor
 that still work where they stand, and start none beside them.
 
 **Words.** A *unit* is one planned piece of work that ends in one commit. An *area* is a group of units that together give a
-result someone can use. A *step* is everything in the plan. A *blocking* finding must be closed before the unit can be committed.
+result someone can use. A *step* is everything in the plan. A *blocking* finding must be fixed before the unit can be committed.
 
 **When rules differ.** What the owner tells you directly stands above everything. The plan decides what is built and which units
 get a design review, and its `Dependencies:` lines alone decide the order. Where a plan or a project file also says how to review,
@@ -86,11 +86,11 @@ key.
 
 When all have handed in, `ship status` shows what is open:
 
-- **No blocking finding:** tell the builder to commit. Nothing else is changed first, since every edit needs another look.
+- **No blocking finding:** tell the builder to commit. Nothing else is changed first.
 - **Blocking findings:** tell the same builder to read and fix them. When it reports, run `ship review U12` again. A reviewer then
   reads only the fix.
-- **The builder changed code after a clean review,** because a check failed or a conflict was resolved: run `ship review U12`
-  again. A reviewer reads only that edit.
+- **The builder changed code after the last review,** because a check failed, a conflict was resolved, or the check of a fix still
+  found something: it commits. If the change needs a reader, `ship commit` refuses and says so. Then run `ship review U12` again.
 - **Findings that do not block** stay on the record and hold nothing up. When the area's other units are committed, one unit may
   take up those that a user of the product would notice. Nobody works on the rest, and no unit is planned for them earlier.
 
@@ -99,8 +99,9 @@ last to read a unit's change.
 
 ## 5. When findings do not go away
 
-A unit gets two fix checks. `ship` counts them, and reviews of a contract, a design or an edit do not count. If a blocking finding
-is open after the second, choose one way out and say why:
+One reviewer looks at the fixes. What that check finds, the builder fixes and commits without another reader, if the change is small
+and the unit has no `**Critical:**` line. Otherwise there are two fix checks, which `ship` counts. If a blocking finding is open after
+the second, choose one way out and say why:
 
 | Way out | When | What happens |
 |---|---|---|
@@ -171,8 +172,7 @@ round. When `ship` says that the run is closed:
    rule for a linter the project already runs, or a question for `../ship/checklist.md` and the one it replaces. Do not change
    skills or process while a run is open.
 
-If a run will not be finished, end it with `ship status --close REASON`. `ship upgrade VERSION` moves the run to another installed
-version. Use it when the owner asks, or when it fixes something that holds you up.
+If a run will not be finished, end it with `ship status --close REASON`. `ship upgrade VERSION` moves it to another installed version.
 
 ## 9. When an agent fails
 

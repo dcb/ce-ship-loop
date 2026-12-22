@@ -1,7 +1,6 @@
 # Checklist for one unit
 
-For the builder before the review, and for the lead reviewer. Answer each question with the place in the code or the test that
-settles it.
+The lead reviewer answers each question with the place in the code or the test that settles it. Builders read them before they start.
 
 1. **Complete.** Does every test scenario, and the unit's part of every requirement, work from the real entry point to the result,
    with nothing stubbed, and is there nothing the unit does not ask for?

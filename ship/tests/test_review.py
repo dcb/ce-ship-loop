@@ -116,15 +116,6 @@ def test_a_specialist_whose_paths_come_later_reads_the_whole_change(project):
     assert (asked["kind"], [r["role"] for r in asked["reviewers"]]) == ("fix", ["lead", "usability"]), "nobody comes twice"
 
 
-def test_a_unit_that_needs_all_reviewers_is_called_too_broad(project):
-    with_specialists(project)
-    project.start()
-    project.open(db__a="", web__a="", auth__a="")
-    (project.path / "web/a.html").write_text("")
-    done = subprocess.run(project.command("review", "U1"), cwd=project.repo, env=project.env, capture_output=True, text=True)
-    assert "too broad" in done.stdout and done.stdout.count("Your key: ") == 4
-
-
 def test_a_fix_check_holds_the_fix_and_the_open_findings_only(project):
     project.start()
     project.open(a_py="one\ntwo\n", b_py="untouched\n")
@@ -248,7 +239,7 @@ def test_an_edit_after_a_clean_review_is_read_alone_and_costs_no_fix_check(proje
     for n in (1, 2):
         project.write(a_py="try %d\n" % n)
         project.review("U1", **({"still": ["R1-lead-1"]} if n == 1 else {"closed": ["R1-lead-1"]}))
-    assert "reviewed as it is now" in project.ship("review", "U1", code=1)["message"]
+    assert "needs no further review" in project.ship("review", "U1", code=1)["message"]
     project.write(b_py="edited\n")
     refused = project.land(code=1)
     assert refused["next"] is None and refused["kind"] == "edit" and "changed since its last review" in refused["message"]
@@ -256,6 +247,39 @@ def test_an_edit_after_a_clean_review_is_read_alone_and_costs_no_fix_check(proje
     diff = Path(asked["reviewers"][0]["diff"]).read_text()
     assert asked["kind"] == "edit" and "+edited" in diff and "a.py" not in diff
     assert project.ship("review", "U1", code=1)["offered"] == ["cut", "change", "builder"]
+
+
+def test_a_small_late_edit_goes_to_the_check_unread(project):
+    """U4. The tests above are about U1, which is critical, so there every edit is read."""
+    with (project.repo / "ship.toml").open("a") as out:
+        out.write('contract = ["api"]\n[specialists]\nsecurity = ["login"]\n')
+    project.commit("settings", {".gitattributes": "*.gen linguist-generated=true\n"})
+    project.start()
+    project.open("U4", menu="soup\n")
+    project.review("U4", "data")
+    project.write(menu="fish\n")
+    assert project.review("U4", "stuck", closed=["R1-lead-1"])["kind"] == "fix", "the first fix of a finding is always read"
+    assert "has to be fixed first" in project.land("U4", code=1)["message"]
+    for name, text in {"x.gen": "made\n", "menu": "fish\n" * 102, "api": "", "login": ""}.items():
+        (project.path / name).write_text(text)
+        assert project.land("U4", code=1)["kind"] == "fix", "nothing written, too much, a contract, and something for a specialist"
+        project.write(menu="fish\n")
+        (project.path / name).unlink() if name != "menu" else None
+    (project.path / "login").touch()
+    asked = project.ship("review", "U4")
+    project.submit(asked["reviewers"][0], earlier=[{"id": "R2-lead-1", "closed": True, "why": "tasted it"}])
+    project.submit(asked["reviewers"][1], "security")
+    project.write(menu="chips\n")
+    assert project.land("U4", code=1)["offered"], "the specialist looked for the first time, so somebody checks its finding"
+
+
+def test_a_small_edit_after_a_clean_review_needs_no_reader(project):
+    project.start()
+    project.open("U4")
+    project.review("U4")
+    project.write(U4_py="roast()\n")
+    assert "needs no further review" in project.ship("review", "U4", code=1)["message"]
+    project.land("U4")
 
 
 def test_a_design_review_comes_first_where_the_plan_names_one(project):

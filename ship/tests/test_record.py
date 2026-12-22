@@ -151,7 +151,6 @@ def test_an_open_unit_gone_from_the_plan_stays_open(project):
     status = project.ship("status")
     assert [(u["unit"], u["title"], u["checkout"]) for u in status["units"]] == [("U4", "(no longer in the plan)", checkout)]
     assert "U4 is open but no longer in the plan" in status["to_do"][0]["what"]
-    assert "U4 still open" in project.ship("upgrade", "v2", code=1)["message"]
     assert project.ship("next")["room"] == 0
     project.append({"event": "exit_chosen", "unit": "U4", "exit": "set-aside", "reason": "no paper"})
     assert project.ship("next")["room"] == 1
@@ -301,14 +300,12 @@ def test_several_runs_in_one_repository_must_be_named(project):
     assert project.ship("status")["run"] == first
 
 
-def test_an_upgrade_waits_for_open_units_and_later_calls_use_the_new_version(project):
+def test_after_an_upgrade_later_calls_use_the_new_version(project):
     project.start()
     project.install("v2")
     assert "Installed: v2" in project.ship("upgrade", "v3", code=2)["message"]
     project.ship("next", "U1")
-    assert "U1 still open" in project.ship("upgrade", "v2", code=1)["message"]
-    project.finish("U1")
-    assert project.ship("upgrade", "v2")["version"] == "v2"
+    assert project.ship("upgrade", "v2")["version"] == "v2", "an open unit goes on under the new version"
     assert [(e["from"], e["to"]) for e in project.events("upgraded")] == [("dev", "v2")]
     done = subprocess.run(project.command("next"), cwd=project.repo, env=project.env, capture_output=True, text=True)
     assert done.stdout == "v2 next\n"
@@ -354,8 +351,6 @@ def test_a_missing_version_names_the_commands_that_help(project):
     project.append({"event": "upgraded", "from": "dev", "to": "v1"})
     refused = project.ship("status", code=2)
     assert "\n  ship --run %s upgrade v2" % project.run in refused["message"] and refused["next"] is None
-    project.append({"event": "unit_opened", "unit": "U1", "checkout": "gone", "base": "HEAD"})
-    assert project.ship("status", code=2)["message"].endswith("Install it.")  # an open unit rules out an upgrade
 
 
 def test_a_run_name_never_reads_as_an_option(project):

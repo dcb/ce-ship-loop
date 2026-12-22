@@ -54,9 +54,8 @@ def current_run(args, run=None):
     run = Run(run.id) if run else choose_run(args)
     if run.version != own_version() and args.function is not cmd_upgrade:
         if run.version not in installed():
-            others = "" if run.open else "".join("\n  " + run.command("upgrade", v) for v in installed())
-            cure = "Install it, or move the run:" + others if others else "Install it."
-            raise Refused("Run %s uses version %s, which is not installed. %s" % (run.id, run.version, cure), code=BROKEN)
+            others = "".join("\n  " + run.command("upgrade", v) for v in installed())
+            raise Refused("Run %s uses version %s, which is not installed. Install it, or move the run:%s" % (run.id, run.version, others), code=BROKEN)
         os.execv(sys.executable, [sys.executable, str(versions_dir() / run.version / "ship/ship.py"), *sys.argv[1:]])
     return run
 
@@ -90,21 +89,19 @@ def check_plan(run):
 
 def cmd_plan(args):
     path = Path(args.plan)
-    again = command_line("plan", value=args.plan)
     try:
         plan = plans.parse(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError) as error:
         raise Refused("The plan %s cannot be read: %s. Give the path of a plan file." % (path, error), code=BROKEN) from None
-    require_order(plan, path, again)
+    require_order(plan, path, command_line("plan", value=args.plan))
     units = plan.units.values()
     large = {u.id: u.size for u in units if (u.size or 0) > plans.PLANNED_LINES}
     no_area = [u.id for u in units if not u.area]
     listed = ", ".join("%s (%d)" % item for item in large.items())
     details = ["Planned above %d lines, split them if you can: %s" % (plans.PLANNED_LINES, listed)] if large else []
     details += ["Without an area, so checked only at the end of the step: " + ", ".join(no_area)] if no_area else []
-    message = "%d units in %d areas can be built in order." % (len(units), len(plan.areas()))
     facts = {"units": list(plan.units), "areas": plan.areas(), "over_size": large, "without_area": no_area}
-    return result(message, command_line("start", value=args.plan), details, **facts)
+    return result("%d units in %d areas can be built in order." % (len(units), len(plan.areas())), command_line("start", value=args.plan), details, **facts)
 
 
 def cmd_start(args):
@@ -140,8 +137,7 @@ def cmd_start(args):
         append(private_dir(runs / run_id) / "record.jsonl", event)
     run = Run(run_id)
     warning = commit.restore_hook(repo)
-    done = len(run.done.keys() & run.plan.units)
-    message = "Run %s is open on %s, from %s. %d of %d units are committed." % (run.id, branch, base[:10], done, len(run.plan.units))
+    message = "Run %s is open on %s, from %s, with %d units." % (run.id, branch, base[:10], len(run.plan.units))
     facts = {"run": run.id, "branch": branch, "base": base, "version": run.version, "done": list(run.done)}
     return result(message, run.command("next"), warning.splitlines(), **facts)
 
@@ -379,11 +375,10 @@ def close(args, run):
         raise Refused("Say after --close why the run ends.", code=BROKEN)
     with alone(run):
         run = open_run(args, run)
-        unfinished = list(run.open)
         run.record({"event": "run_closed", "reason": args.close})
         kept = remove_finished(run)
     kept |= {e["checkout"]: "%s was not finished" % unit for unit, e in run.open.items()}
-    return result("Run %s is closed." % run.id, None, ["Kept %s: %s." % item for item in kept.items()], run=run.id, unfinished=unfinished, kept=kept)
+    return result("Run %s is closed." % run.id, None, ["Kept %s: %s." % item for item in kept.items()], run=run.id, unfinished=list(run.open), kept=kept)
 
 
 def cmd_upgrade(args):
@@ -392,9 +387,6 @@ def cmd_upgrade(args):
         raise Refused("Version %s is not installed. Installed: %s." % (args.version, ", ".join(installed()) or "none"), code=BROKEN)
     with alone(run):
         run = open_run(args, run)
-        if run.open:
-            why = "%s still open. The rules cannot change halfway through a unit." % ", ".join(run.open)
-            raise Refused(why, run.command("status"), open=list(run.open))
         if run.version != args.version:
             run.record({"event": "upgraded", "from": run.version, "to": args.version})
     return result("Run %s uses version %s." % (run.id, args.version), run.command("status"), run=run.id, version=args.version)

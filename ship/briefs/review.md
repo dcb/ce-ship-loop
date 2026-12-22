@@ -77,7 +77,7 @@ You do two passes, one after the other. The second is not a repeat of the first.
 **First pass: does it do what was asked?** Take each sentence of the unit's text and each cited requirement, and find the code that does it and
 the way a real user or caller gets to it. Follow every error from where it arises to the person or log that learns of it. For each test,
 read whether it would fail if the behaviour broke. Then settle every question of the checklist, `{{checklist}}`, with a place in the
-code or a test. The builder has answered the same questions about its own work, so expect its blind spots there and not its lies.
+code or a test. The builder has not answered these questions, so nobody has but you.
 
 **Second pass: break it.** Put the plan and the checklist away. For each changed function and each way in, write down the input, the order of
 events or the state that would defeat it, and only then read what the code does with it. Think of two at once, an event that comes too early,

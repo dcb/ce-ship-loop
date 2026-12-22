@@ -1,5 +1,11 @@
 # Results
 
+**Version 2.4 was not replayed.** It takes out reviews that found nothing. In 32 units built with the versions before, the first
+look at the fixes found 5 blocking faults in 21 reviews, the second look none in 6, and the look at a small edit after a clean review
+none in 11. So small late changes go straight to the project's check, except in a unit with a critical safeguard, in a contract, or
+where a specialist has yet to look. Builders also stop answering the checklist in writing. That part is on trial: the first full
+review found 2.0 blocking faults per unit before, and if it finds more now, the written answers come back.
+
 **Version 2.3 was not replayed.** It makes plans order fewer tests. In 26 units built with the versions before, tests had about
 two and a half times the lines of the code, and test tooling as many as the code. The plans had asked for it, and the example unit in
 `ship-plan` had 260 lines of code and 400 of tests. Reviewers were not the cause: 27 of their 354 findings were about tests. The

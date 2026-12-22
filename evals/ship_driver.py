@@ -57,7 +57,7 @@ class ShipDriver:
         lines += ["[specialists]", *('%s = ["%s/**"]' % (role, role) for role in specialists)]
         self.repo.mkdir()
         (self.repo / "ship.toml").write_text("\n".join(lines) + "\n")
-        (self.repo / "plan.md").write_text("### %s. Replayed unit\n\n**Area:** replay\n\nBuild it.\n" % unit)
+        (self.repo / "plan.md").write_text("### %s. Replayed unit\n\n**Area:** replay\n**Critical:** it is fresh.\n\nBuild it.\n" % unit)
         self.git("init", "-q", "-b", "main")
         self.git("add", "-A")
         self.git("commit", "-q", "-m", "start")

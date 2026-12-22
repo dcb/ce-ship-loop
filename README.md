@@ -5,7 +5,8 @@ own work.
 
 - A **lead** starts the agents, decides, and reports to you.
 - A **builder** writes one unit, from its plan text to its commit, in a checkout of its own.
-- **Reviewers** in fresh sessions read the unit's change. After the fixes, one reads only the fixes.
+- **Reviewers** in fresh sessions read the unit's change. After the fixes, one reads only the fixes. Small edits after that go straight
+  to the project's check.
 - **`ship`** keeps the record. It commits a unit only when its review is finished and the project's checks passed on exactly that
   code.
 
@@ -23,7 +24,7 @@ It works in Claude Code, Codex and Google Antigravity, also mixed, and with T3 C
 | [`ship-loop/SKILL.md`](ship-loop/SKILL.md) | The lead |
 | [`ship-builder/SKILL.md`](ship-builder/SKILL.md) | The builder |
 | [`ship-plan/SKILL.md`](ship-plan/SKILL.md) | Whoever prepares the plan |
-| [`ship/checklist.md`](ship/checklist.md) | What builders check before a review, and lead reviewers in it |
+| [`ship/checklist.md`](ship/checklist.md) | What the lead reviewer settles, and builders read before they start |
 | [`ship-models/SKILL.md`](ship-models/SKILL.md) | Which model and account runs each role. It always takes the newest version |
 | [`root-fix/SKILL.md`](root-fix/SKILL.md) | Finding the cause of a bug together with you. Not part of a build |
 | [`ship/CONTRACT.md`](ship/CONTRACT.md) | Commands, settings, record and plan format |
@@ -50,8 +51,7 @@ there. A build keeps the version it started with until `ship upgrade`, so instal
 - Refused are a checkout with uncommitted changes, a tag that has moved since it was installed, a version that lacks a file or does
   not start, and a command called `ship` that came from somewhere else.
 
-The process before version 2 is in the history: `git show 0d02fda:README.md`. The first `ship` command in a repository removes its
-commit hook there.
+The process before version 2 is in the history: `git show 0d02fda:README.md`.
 
 ## Change it
 
