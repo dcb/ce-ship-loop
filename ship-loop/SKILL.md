@@ -125,6 +125,7 @@ unit it touches. A commit of the plan file alone does not run the project's chec
 broken.
 
 - A new unit has the form of the units around it and the next free number, without a letter. Never use a number again.
+- Cut a failure case or a test that `../ship-plan/SKILL.md` would not plan (sections 2 and 3). New test equipment needs the owner's yes.
 - When you move work out of a unit, move its requirements and test scenarios too, and say in the old unit what it no longer
   covers.
 - Every unit that needs the moved part must now depend on the new unit.
@@ -166,9 +167,9 @@ round. When `ship` says that the run is closed:
    score to reach. Sort the list once. Gaps that matter become tests, all in one unit of the next plan, which runs only those
    faults again. Record the harmless ones there too. If it has found no product bug and no gap that matters in two steps in a row,
    recommend in your report to remove it.
-2. **Lessons.** Look through the blocking findings once. A kind that came back in several units becomes a check in the project, as
-   a unit of the next plan. If no check can catch it, propose a question for `../ship/checklist.md`, and the one it replaces, in your
-   report. Do not change skills or process while a run is open.
+2. **Lessons.** Look through the blocking findings once. For a kind that came back in several units, propose in your report a
+   rule for a linter the project already runs, or a question for `../ship/checklist.md` and the one it replaces. Do not change
+   skills or process while a run is open.
 
 If a run will not be finished, end it with `ship status --close REASON`. `ship upgrade VERSION` moves the run to another installed
 version. Use it when the owner asks, or when it fixes something that holds you up.

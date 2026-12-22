@@ -55,9 +55,15 @@ there.
    least sure of first.
 2. Then count the written lines: code, tests and fixtures, without generated files. If the unit will pass 1,500, finish this piece
    so that it is useful on its own, and leave the rest. Your report names what is left, and the lead plans it as a new unit.
-3. Otherwise build the rest piece by piece, each with its test.
+3. Otherwise build the rest piece by piece.
 
-**Tests while you build.** Run the tests of the packages and screens you change, the unit's own acceptance tests, and lint. While you
+**What gets a test.** One test for each test scenario, where a user or caller meets it, and none for the same promise in another
+layer. Use the set-up the project has, and write no new test equipment. Tests and fixtures together stay under half the lines of the
+code, and under all of them if the unit has a `**Critical:**` line. If the scenarios ask for more, test first what loses money or
+data, lets someone in or stops someone's work, and name the rest in your report. A failure that no scenario names and that does none
+of these gets neither code nor test.
+
+**Running them.** Run the tests of the packages and screens you change, the unit's own acceptance tests, and lint. While you
 build, run single cases. A suite that takes longer than half a minute runs twice in all: when the unit is finished, and after the
 fixes. Leave the project's full checks and the suites of other packages alone: `ship` runs them at the commit and after it. The
 project's setup has prepared the checkout. If a test reaches a missing or a wrong service or database, stop and tell the lead.
@@ -80,7 +86,8 @@ see a clearly better way:
    when the code is finished: run the tests of these places unbroken, then once per fault with one fault in the code, then
    unbroken again. A bug whose test you saw fail before the fix needs no second proof. Nothing else asks for faults
    on purpose. If a test scenario does, write the ordinary test for it.
-2. **Read your whole diff** as a reviewer would, new files included. Remove what the unit does not need.
+2. **Read your whole diff** as a reviewer would, new files included. Remove what the unit does not need, and each test that another
+   one covers.
 3. **Answer each question of the checklist** with the place in the code or the test that settles it, or with why it does not
    apply. "Probably" means that you have not looked. Fix what you find, and run the tests of what you changed again.
 
@@ -92,7 +99,7 @@ Say **ready for review**, then:
   shared requirement say which part this is and, if the plan names it, which unit has the rest
 - where you departed from the plan, and why
 - what is left out, not working or not tested. Say it first if there is something
-- the written lines, and the seconds of tests you ran
+- the lines of code, the lines of tests, and the seconds of tests you ran
 
 Leave the code alone until the lead comes back. The reviewers are reading it. You never ask for your own review. If a reviewer's
 key reaches you, tell the lead and do not use it.
@@ -102,8 +109,8 @@ key reaches you, tell the lead and do not use it.
 `ship --run RUN status U12` prints the open findings, each with its place, how it fails, and a proposed fix.
 
 1. Read them all first.
-2. For each cause, write a test that fails, fix the cause, and search for the same mistake in the rest of your change and in the
-   code it calls.
+2. For each cause, make a test fail, by extending the nearest one if you can. Fix the cause, and search for the same mistake in the
+   rest of your change and in the code it calls.
 3. Look at what your fix touches: its callers, the states next to it, the other order of events, and whether its test would really
    fail. Most later findings come from the fix before.
 4. If a finding is wrong, show it with a test, or with a comment at that place that gives the reason. The next reviewer sees only

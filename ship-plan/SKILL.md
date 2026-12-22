@@ -28,12 +28,13 @@ If a plan is already approved, keep its requirements, acceptance and unit number
 
 - **One unit is one operation** that works from its entry point to the stored or visible result, with its tests. Cut between
   operations, not between layers.
-- **At most 1,000 written lines,** tests and fixtures included. To know the size, find a finished unit or commit of the same kind,
-  take its lines of code, tests and fixtures from `git show --numstat`, and compare each of the three. Estimates without such a
-  comparison come out far too small, mostly in the tests.
-- **New test equipment,** such as a test server, a harness or a large set of fixtures, is planned only when what the project has
-  cannot show the result. First look for the test that already runs the real thing, and extend it. If equipment is needed, it is a
-  unit of its own before the units that use it. Plan nothing that proves the equipment, and no record of proofs.
+- **At most 1,000 written lines,** tests and fixtures included. To know the size, find a finished unit or commit of the same kind
+  and take its lines of code from `git show --numstat`.
+- **Fewer test lines than code.** Tests and fixtures together have at most half as many lines as the code, and as many as the code
+  in a unit with a `**Critical:**` line. If the scenarios need more, there are too many scenarios.
+- **No new test equipment,** such as a test server, a harness, a checker or a large set of fixtures, unless the owner has agreed to
+  it. Extend the test that already runs the real thing. Scripts that only check the code get no tests of their own.
+- **A demo, trial or prototype** gets one short test that it opens and works. Tests come with the parts that move into the product.
 - **An interface that several units build on** is a unit of its own with `**Kind:** contract`: signatures, schema and error codes,
   no behaviour. The units that depend on it can then be built side by side. The setting `contract` in `ship.toml` names the paths
   where contracts live.
@@ -52,7 +53,7 @@ names, so it must stand on its own.
 
 **Area:** orders
 **Dependencies:** U3, U5
-**Size:** 720 lines (260 code, 400 tests, 60 fixtures)
+**Size:** 520 lines (280 code, 240 tests)
 **Requirements:** R3, R8
 
 A customer cancels an order that has not been sent. The stock is free again and the payment is returned once.
@@ -77,8 +78,11 @@ A customer cancels an order that has not been sent. The stock is free again and 
   code on purpose, which costs time.
 - `**Contract first:** yes` when the unit commits its own interface before the rest. The builder goes by this line only.
 - Nothing that has to happen after the unit's commit. That belongs to the check of its area.
-- The test scenarios name the failures that matter: twice, at once, interrupted, not allowed, malformed. One test for each is
-  enough. Never ask for planted faults or for tests of tests.
+- A failure gets a scenario only if a user, an outsider or a crash can really cause it, and it would lose money or data, let someone
+  in, or stop someone's work. For any other, plan neither code nor test. Somebody who changes files on the owner's own server by
+  hand is such an other.
+- One test for each scenario, where a user or caller meets it, and none for the same promise in another layer. Never ask for planted
+  faults or for tests of tests.
 - Do not add `**Design review:**` to new units, because section 5 does that work for the whole plan. Leave it where an approved
   plan has it.
 
@@ -96,7 +100,7 @@ three check commands, make it. Both go into an ordinary commit before the build 
 Start one new session for each of these, side by side, with the role `reviewer` of `../ship-models/SKILL.md`:
 
 1. **Failure cases:** what happens when a step is interrupted, repeated, done by two at once, or meets old data. What the units
-   leave to each other that no unit does.
+   leave to each other that no unit does. Which scenarios are not worth their code and test by the rule of section 3.
 2. **Data access:** what each unit reads for what it returns at realistic amounts, indexes, locks, and changes to existing tables.
 3. **Security,** only if the plan touches sign-in, permissions, money or secrets: whose right is checked at every way in, what can
    leak, what stays open after access was taken away.

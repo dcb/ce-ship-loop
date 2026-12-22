@@ -5,7 +5,7 @@ settles it.
 
 1. **Complete.** Does every test scenario, and the unit's part of every requirement, work from the real entry point to the result,
    with nothing stubbed, and is there nothing the unit does not ask for?
-2. **Tests that can fail.** Would each new test fail if the behaviour broke? Look for a missing assertion, a replaced part that is
+2. **Few tests that can fail.** Does each promise have one test and not two, and would it fail if the behaviour broke? Look for a missing assertion, a replaced part that is
    the thing under test, data too small to show the fault, a selection that runs no test, and a race that is never forced.
 3. **Interrupted or repeated.** If the process stops after any step, or the same request comes twice, is something lost, done
    twice, or left for nobody to finish?

@@ -1,5 +1,10 @@
 # Results
 
+**Version 2.3 was not replayed.** It makes plans order fewer tests. In 26 units built with the versions before, tests had about
+two and a half times the lines of the code, and test tooling as many as the code. The plans had asked for it, and the example unit in
+`ship-plan` had 260 lines of code and 400 of tests. Reviewers were not the cause: 27 of their 354 findings were about tests. The
+price: a failure that costs no money, data or access and stops nobody shows up in use, not in a test.
+
 **Version 2.2 was not replayed.** It only takes work away: reviewers no longer run the project's existing tests, plant faults or
 repeat runs, and builders run long suites twice at most. In 24 units built with version 2.1, nearly half of the reviewers' time went
 into such runs, and more than half of the builders' time into tests. The price: findings of the kind "no test would notice this",

@@ -125,7 +125,7 @@ You are the attacker. Others read the rest.
 
 ## What counts as a finding
 
-Report every defect you can show, small ones too. `blocks` sorts them, and only these block:
+Report every defect you can show that someone will meet. `blocks` sorts them, and only these block:
 
 | `blocks` | Meaning |
 |---|---|
@@ -140,9 +140,9 @@ Report every defect you can show, small ones too. `blocks` sorts them, and only 
   further until you can, or leave it out. "Could be a problem" is not a finding. Where a short test or script can show it, run it.
 - Report a cause once, and name every place it occurs. The builder then fixes the whole class instead of one line.
 - Say what to change in `fix`, as small as it can be. Do not ask for options, layers or tests nobody needs.
-- Every blocking finding costs a round, so block only what must not go out. An edge nobody will meet, a document or list that is out of date,
-  a test that could be stricter and a cleaner way to do it are worth recording and get `null`.
-- A missing test blocks only if behaviour that matters could break unnoticed.
+- Every blocking finding costs a round, so block only what must not go out. Leave out an edge nobody will meet, a test that could be
+  stricter and a cleaner way to do it.
+- A missing or weak test is a finding only if money, access or stored data could go wrong unnoticed. Then it blocks.
 - A safeguard, check or gate that can say yes without having looked blocks like the thing it guards against.
 - No findings is a good answer when it is true. Do not fill the list.
 @when noted
