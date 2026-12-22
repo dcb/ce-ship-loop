@@ -26,11 +26,7 @@ class Round:
     kind: str
     change: str  # the commit that holds what was reviewed
     reviewers: dict  # role -> its newest entry in `review_asked`
-    handed_in: set
-
-    @property
-    def waiting(self):
-        return [role for role in self.reviewers if role not in self.handed_in]
+    waiting: list  # the roles that have not handed in
 
 
 def rounds(run, unit, contract=False):
@@ -38,10 +34,11 @@ def rounds(run, unit, contract=False):
     found = {}
     for e in run.events:
         if e["event"] == "review_asked" and e["unit"] == unit and (e["kind"] == "contract") is contract:
-            asked = found.setdefault(e["review"], Round(e["review"], e["kind"], e["change"], {}, set()))
+            asked = found.setdefault(e["review"], Round(e["review"], e["kind"], e["change"], {}, []))
             asked.reviewers.update({r["role"]: r for r in e["reviewers"]})
+            asked.waiting = list(dict.fromkeys([*asked.waiting, *(r["role"] for r in e["reviewers"])]))
         elif e["event"] == "review_submitted" and e["unit"] == unit and e["review"] in found:
-            found[e["review"]].handed_in.add(e["role"])
+            found[e["review"]].waiting.remove(e["role"])
     return list(found.values())
 
 
@@ -68,18 +65,18 @@ def after_blocking(run, unit):
 
 
 def progress(run, unit):
-    """Where the review of an open unit stands, for `ship status`: (sentence, command)."""
-    asked = rounds(run, unit, contract=True)[-1:] + rounds(run, unit)[-1:]
-    for one in asked:
+    """Where an open unit stands, a hint for the lead, and the lead's command."""
+    for one in rounds(run, unit, contract=True)[-1:] + rounds(run, unit)[-1:]:
         if one.waiting:
-            what = "%s waits for the result of %s in R%d. If that reviewer is gone, ask again" % (unit, ", ".join(one.waiting), one.number)
-            return what, ask_again(run, unit, one)
+            what = "waits for the result of %s in R%d" % (", ".join(one.waiting), one.number)
+            return what, ". If that reviewer is gone, ask again", ask_again(run, unit, one)
     found, ways = blocking(run, unit), after_blocking(run, unit)[1]
     if found and ways:
         command = way_command(run, unit, ways[0], found) if len(ways) == 1 else run.command("review", unit)  # which lists them all
-        return "%s: %s. Choose: %s" % (unit, still_open(found), " or ".join(ways)), command
-    state = still_open(found) if found else "reviewed, not committed" if asked else "being built"
-    return "%s is open (%s). If its builder is gone, give a new one this text" % (unit, state), run.command("next", unit)
+        return "has %s. The lead chooses %s" % (still_open(found), " or ".join(ways)), "", command
+    built = any(r.kind != "design" for r in rounds(run, unit))
+    state = still_open(found) if found else "reviewed, not committed" if built else "being built"
+    return "is open (%s)" % state, ". If its builder is gone, give a new one this text", run.command("next", unit)
 
 
 def still_open(found):
@@ -185,7 +182,8 @@ def ask_for_review(run, unit, contract, replace):
         if not kind:
             raise Refused("%s is reviewed as it is now. Its builder can commit it with `ship commit`." % unit)
         number = 1 + max((r.number for r in rounds(run, unit) + rounds(run, unit, contract=True)), default=0)
-        roles = ["lead"] + (specialists(run, now) if kind == "full" else [])
+        paths = run.settings["specialists"] if kind == "full" else {}  # an empty list names nothing, but would match every file
+        roles = ["lead", *(r for r in SPECIALISTS if paths.get(r) and names(run.repo, now + "^", now, *(":(top,glob)" + p for p in paths[r])))]
         if kind in ("full", "contract") and not names(run.repo, now + "^", now):
             raise Refused("The checkout of %s holds no change yet: %s" % (unit, path), run.command("next", unit))
     since = now + "^"
@@ -210,12 +208,6 @@ def ask_for_review(run, unit, contract, replace):
         details.append("This unit needs all %d reviewers, so it is too broad. Split units like it in the plan." % len(roles))
     message = "R%d of %s is a review of kind `%s`. The keys are shown only here." % (number, unit, kind)
     return result(message, run.command("status"), details, unit=unit, review=number, kind=kind, reviewers=started, diff=str(run.dir / diff))
-
-
-def specialists(run, now):
-    """The reviewers whose paths this change touches."""
-    patterns = run.settings["specialists"]
-    return [r for r in SPECIALISTS if patterns.get(r) and names(run.repo, now + "^", now, *(":(top,glob)" + p for p in patterns[r]))]
 
 
 def sha256(key):
@@ -253,18 +245,15 @@ def fill(name, tags, **values):
 def take_way_out(run, unit, way, reason):
     if not reason:
         raise Refused("Say with --reason why.", code=BROKEN)
-    checkout, asked, ways = run.open.get(unit, {}).get("checkout"), rounds(run, unit), ["set-aside"]
-    if way != "set-aside" or not checkout:
+    if way == "set-aside" and unit in run.open:
+        message = "%s is set aside, with its work in %s. Tell the owner. `ship next %s` takes it up again." % (unit, run.open[unit]["checkout"], unit)
+    else:
         checkout_of(run, unit)
-        ways = after_blocking(run, unit)[1] if blocking(run, unit) and not asked[-1].waiting else []
-    if way not in ways:
-        if ways:
-            raise Refused("Only %s is left for %s." % (" or ".join(ways), unit), way_command(run, unit, ways[0], blocking(run, unit)), offered=ways)
-        raise Refused("%s needs no way out yet. Its next step is a review, or the result of one." % unit, run.command("review", unit), offered=[])
+        ways = after_blocking(run, unit)[1] if blocking(run, unit) and not rounds(run, unit)[-1].waiting else []
+        if way not in ways:
+            raise Refused("`%s` is no way out for %s now. Asking for its review shows what comes next." % (way, unit), run.command("review", unit), offered=ways)
+        message = "The way out for %s is `%s`. One last review follows it." % (unit, way)
     run.record({"event": "exit_chosen", "unit": unit, "exit": way, "reason": reason})
-    message = "The way out for %s is `%s`. One last review follows it." % (unit, way)
-    if way == "set-aside":
-        message = "%s is set aside, with its work in %s. Tell the owner. `ship next %s` takes it up again." % (unit, checkout, unit)
     return result(message, run.command("status"), unit=unit, exit=way)
 
 
@@ -283,7 +272,7 @@ def submit(args, look):
         unit, contract = event["unit"], event["kind"] == "contract"
         one = next(r for r in rounds(run, unit, contract) if r.number == event["review"])
         name = "R%d-%s of %s" % (one.number, role, unit)
-        if role in one.handed_in:
+        if role not in one.waiting:
             raise Refused("%s was already handed in. A key is good for one result." % name)
         if one.reviewers[role]["key_sha256"] != digest:
             raise Refused("%s was asked again from another reviewer, so this key no longer counts." % name)

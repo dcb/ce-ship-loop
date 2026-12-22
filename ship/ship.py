@@ -15,8 +15,8 @@ import commit
 import plan as plans
 import review
 import version as versions
-from checkout import BROKEN, CHECK_FAILED, REFUSED, Refused, checkout_on, git, is_checkout, remove_checkout, result, top_of
-from record import Run, append, command_line, in_use, locked, open_runs, private_dir, read_settings, state_dir, write_file
+from checkout import BROKEN, CHECK_FAILED, REFUSED, Refused, git, is_checkout, remove_checkout, result, top_of
+from record import Run, append, command_line, locked, open_runs, private_dir, read_settings, state_dir, write_file
 
 HERE = Path(__file__).resolve()
 ROOT = HERE.parent.parent  # the folder of this version, with its instructions
@@ -172,7 +172,7 @@ def list_units(args, run):
         message = "%d units are open, the most ship.toml allows. When one is finished, %d can start." % (len(run.open), len(can_start))
     facts = {"can_start": can_start, "room": room, "open": list(run.open), "set_aside": list(run.set_aside), "waiting": waiting, "done": list(run.done)}
     next = run.command("next", can_start[0]) if can_start and room else run.command("status")
-    return result(message + stale_plan(run), next, details, **facts)
+    return result(message, next, details, **facts)
 
 
 def open_unit(args, run):
@@ -207,8 +207,8 @@ def open_unit(args, run):
 def unit_brief(run, unit):
     """Everything the plan says to the unit's builder."""
     planned = run.plan.units[unit]
-    lines = ["Started from commit %s." % run.open[unit]["base"][:10]]
-    lines.append("After the unit's commit this checkout is deleted, with every file that git ignores. Commit what must last.")
+    lines = ["Its checkout is %(checkout)s, started from commit %(base)s." % run.open[unit]] if unit in run.open else []
+    lines.append("After the unit's commit that checkout is deleted, with every file that git ignores. Commit what must last.")
     if planned.design_review:
         lines.append("The plan names a design review for this unit. It comes before the build.")
     only_contract = [d for d in planned.dependencies if d not in run.done and d in run.contracts]
@@ -223,13 +223,6 @@ def remove_finished(run):
     paths = {e["checkout"] for e in run.of("unit_opened")} - {e["checkout"] for e in run.open.values()}
     reasons = {path: remove_checkout(run.repo, path, run.branch) for path in sorted(paths)}
     return {path: why for path, why in reasons.items() if why}
-
-
-def stale_plan(run):
-    """The lead edits the plan in its own checkout; until that is committed, ship does not see it."""
-    if checkout_on(run.repo, run.branch) != Path(run.repo) or not git(run.repo, "diff", "--name-only", "HEAD", "--", run.plan_path):
-        return ""
-    return " The plan in %s has changes that are not committed, and ship reads only the committed plan." % run.repo
 
 
 # ship area
@@ -300,6 +293,8 @@ def cmd_status(args):
     run = current_run(args)
     if args.close is not None:
         return close(args, run)
+    if args.unit:
+        return one_unit(args, run)
     plan, areas = run.plan, run.areas()
     states = {area: run.area_state(area) for area in areas}
     postponed = list(dict.fromkeys(line for check in run.postponed() for line in check["postponed"]))
@@ -317,23 +312,17 @@ def cmd_status(args):
     units = []
     for heading, group in (("Open units:", run.open), ("Set aside:", run.set_aside)):
         details += ["", heading] if group else []
-        for unit, event in group.items():
-            opened = run.of("unit_opened", unit=unit)
-            findings = run.findings(unit)
-            blocking = [f for f in findings if f["blocks"]]
-            entry = {"unit": unit, "title": plan.units[unit].title if unit in plan.units else "(no longer in the plan)"}
-            entry |= {"state": "open" if event["event"] == "unit_opened" else "set aside", "since": event["at"], "reason": event.get("reason")}
-            entry |= {"checkout": opened[-1]["checkout"] if opened else None, "minutes": run.minutes(unit)}
-            entry |= {"blocking": blocking, "other_findings": len(findings) - len(blocking)}
+        for unit in group:
+            entry = about(run, unit)
             units.append(entry)
             details.append("  %(unit)s %(title)s, %(state)s since %(since)s, %(minutes)s test minutes, in %(checkout)s" % entry)
             details += ["    Reason: " + entry["reason"]] if entry["reason"] else []
-            details += ["    %(id)s %(title)s (%(where)s)\n      How it fails: %(failure)s\n      Fix: %(fix)s" % f for f in blocking]
+            details += ["    %(id)s %(title)s (%(where)s)" % f for f in entry["blocking"]]
     details += ["", "Postponed tests, still to run:"] + ["  " + line for line in postponed] if postponed else []
     progress = (run.id, run.branch, len(run.done.keys() & plan.units), len(plan.units), len(run.open), run.minutes())
     message = "Run %s on %s: %d of %d units committed, %d open, %s test minutes." % progress
     return result(
-        message + (" Closed: %s." % run.closed if run.closed is not None else stale_plan(run)),
+        message + (" Closed: %s." % run.closed if run.closed is not None else ""),
         next((command for _, command in steps if command), None),
         details,
         **{"run": run.id, "plan": run.plan_path, "branch": run.branch, "version": run.version, "base": run.base, "closed": run.closed},
@@ -343,33 +332,63 @@ def cmd_status(args):
     )
 
 
+def about(run, unit):
+    """What the record says about a unit that was opened."""
+    event = run.open.get(unit) or run.set_aside.get(unit) or {}
+    opened, findings = run.of("unit_opened", unit=unit), run.findings(unit)
+    blocking = [f for f in findings if f["blocks"]]
+    entry = {"unit": unit, "title": run.plan.units[unit].title if unit in run.plan.units else "(no longer in the plan)"}
+    entry |= {"state": "set aside" if unit in run.set_aside else "open", "since": event.get("at"), "reason": event.get("reason")}
+    entry |= {"checkout": opened[-1]["checkout"] if opened else None, "minutes": run.minutes(unit)}
+    return entry | {"blocking": blocking, "other_findings": len(findings) - len(blocking)}
+
+
+def one_unit(args, run):
+    """One unit in full, for its builder. Changes nothing."""
+    unit, entry = args.unit, about(run, args.unit)
+    if unit not in run.plan.units and not entry["checkout"]:
+        raise Refused("%s has no unit %s." % (run.plan_path, unit), run.command("status"), BROKEN)
+    if unit in run.done:
+        entry["state"], what = "committed", "is committed (%s)" % run.done[unit][:10]
+    elif entry["state"] == "set aside":
+        what = "is set aside: %s. Only the lead takes it up again" % entry["reason"]
+    elif unit in run.open:
+        what = review.progress(run, unit)[0]
+    else:
+        entry["state"], what = "not started", run.why_not(unit) or "can start"
+    found = run.findings(unit)
+    text = unit_brief(run, unit) if unit in run.plan.units else []
+    details = ["", "## Open findings", "", *map(review.describe, found)] if found else []
+    return result("%s %s." % (unit, what), None, [*text, *details], **entry, findings=found, text="\n".join(text))
+
+
 def what_next(run, states):
     """What the lead can do now, most urgent first: (sentence, command or None)."""
     if run.closed is not None:
         return []
     if run.plan.problems:
         return [(problem, check_plan(run)) for problem in run.plan.problems]
-    steps, checking = [], in_use(run.dir / "check.lock")
-    if checking:
-        steps.append(("An area or step check is running. Wait for it", None))
-    for unit in run.open.keys() - run.plan.units.keys():
+    steps = []
+    for unit in [u for u in run.open if u not in run.plan.units]:
         steps.append(("%s is open but no longer in the plan. Put it back in the plan or set it aside" % unit, review.way_command(run, unit, "set-aside")))
     for area, state in states.items():
         log = run.unrepaired(area)
         if log:
             cure = "Add a unit in that area" if area in run.plan.areas() else "It is no longer in the plan. Put it back with a unit"
             steps.append(("Area %s failed its check. %s that fixes it. Log: %s" % (area, cure, log), None))
-        elif state in ("failed", "due") and not checking:
+        elif state in ("failed", "due"):
             steps.append(("Check area %s%s" % (area, " again" if state == "failed" else ""), run.command("area", value=area)))
     room = run.settings["open_units"] - len(run.open)
     can_start = run.can_start()
     if can_start and room > 0:
         steps.append(("Start up to %d of: %s" % (room, ", ".join(can_start)), run.command("next", can_start[0])))
-    steps += [review.progress(run, unit) for unit in run.open if unit in run.plan.units]
+    for unit in [u for u in run.open if u in run.plan.units]:
+        what, hint, command = review.progress(run, unit)
+        steps.append(("%s %s%s" % (unit, what, hint), command))
     for unit, path in {e["unit"]: e["checkout"] for e in run.of("unit_opened")}.items():
         if unit in run.done and Path(path).exists():
             steps.append(("%s is committed but its checkout still exists. Opening the next unit removes it if it holds no work: %s" % (unit, path), None))
-    if not checking and not run.why_no_step():
+    if not run.why_no_step():
         log = run.unrepaired()
         repair = ("The step check failed. Add a unit to the plan that fixes it. Log: %s" % log, None)
         steps.append(repair if log else ("Every unit is committed and every area passed. Check the step", run.command("area", "--step")))
@@ -451,7 +470,8 @@ def parser():
     area = add("area", cmd_area, "run the check of a finished area, or of the step")
     area.add_argument("area", metavar="AREA", nargs="?")
     area.add_argument("--step", action="store_true", help="the end-of-step check; when it passes the run is closed")
-    status = add("status", cmd_status, "show progress and what to do next")
+    status = add("status", cmd_status, "show progress and what to do next").add_mutually_exclusive_group()
+    status.add_argument("unit", metavar="UNIT", nargs="?", help="show this unit in full: state, findings, plan text; changes nothing")
     status.add_argument("--close", metavar="REASON", help="end a run that will not be finished")
     add("upgrade", cmd_upgrade, "move the run to another installed version").add_argument("version", metavar="VERSION")
     return top

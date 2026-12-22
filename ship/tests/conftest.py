@@ -58,6 +58,7 @@ class Project:
         self.root, self.repo, self.state = root, root / "bakery", root / "state"
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(("SHIP_", "GIT_", "PYTHONDONT"))}
         self.env |= {"SHIP_STATE": str(self.state), "HOME": str(root), "PYTHONPYCACHEPREFIX": str(root.parent / "pycache")}
+        self.env |= {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.fsync", "GIT_CONFIG_VALUE_0": "none"}  # half the time went there
         for who in ("AUTHOR", "COMMITTER"):
             self.env |= {"GIT_%s_NAME" % who: "Baker", "GIT_%s_EMAIL" % who: "baker@example.com"}
         self.repo.mkdir()

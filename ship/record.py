@@ -74,16 +74,6 @@ def locked(path, busy, instead=None, who=""):
         yield handle
 
 
-def in_use(path):
-    # shortcut: for a moment this holds the lock itself, so a check started then is refused once. Repeating it works.
-    with open(path, "a") as handle:
-        try:
-            fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return True
-    return False
-
-
 def read_events(path):
     """Every complete entry. Only the last line can be cut short, by a crash, and it is ignored."""
     try:

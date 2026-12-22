@@ -99,8 +99,6 @@ def commit_lead(args, run, look):
     look(args, run)
     if checkout_on(repo, run.branch) == repo:
         git(repo, "reset", "--quiet", sha, "--", *(":(top,literal)" + path for path in paths))  # these files hold the new state already
-    else:
-        require_no_collision(run, "this commit", tree)
     land(run, sha, again)
     settle(look(args, run))
     return result("Committed %d files on %s (%s)." % (len(changed), run.branch, sha[:10]), run.command("status"), commit=sha, files=changed)
@@ -132,13 +130,13 @@ def require_sound(run, tree):
     return read_settings(git(run.repo, "show", tree + ":ship.toml", check=False) or "")
 
 
-def require_no_collision(run, what, tree):
+def require_no_collision(run, unit, tree):
     """The checkout of the build branch moves along with a commit. Edits there must not be in the way."""
     home = checkout_on(run.repo, run.branch)
     edited = sorted({*names(home, "HEAD", tree_with(home, "HEAD"))} & {*names(home, run.tip, tree)}) if home else []
     if edited:
         why = "%s changes files that are edited and not committed in %s: %s. Nothing was moved. Commit those edits or move them away, then commit again."
-        raise Refused(why % (what, home, ", ".join(edited)), files=edited)
+        raise Refused(why % (unit, home, ", ".join(edited)), files=edited)
 
 
 def check_tree(run, scope, unit, path, tree):

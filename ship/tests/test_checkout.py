@@ -97,10 +97,9 @@ def test_a_check_outliving_its_ship_still_counts_as_running(project):
     wait_for((project.root / "units/began").exists)
     killed.kill()
     killed.wait()
-    assert "is running" in project.ship("status")["to_do"][0]["what"]
     assert "already running" in project.ship("area", "orders", code=2)["message"]
     (project.root / "units/go").touch()
-    wait_for(lambda: "is running" not in project.ship("status")["to_do"][0]["what"])
+    wait_for(lambda: subprocess.run(["flock", "-n", project.record.parent / "check.lock", "true"]).returncode == 0)
     project.ship("area", "orders")
     assert not list((project.root / "units").glob("*-check-*"))
 
@@ -228,7 +227,6 @@ def test_a_stopped_area_check_ends_its_command_and_can_be_repeated(project):
     while not (child.exists() and child.read_text().strip()):
         time.sleep(0.02)
     assert "already running" in project.ship("area", "orders", code=2)["message"]
-    assert "is running" in project.ship("status")["to_do"][0]["what"]
     process.send_signal(signal.SIGTERM)
     assert process.wait() == 143
     state = Path("/proc/%s/stat" % child.read_text().strip())
@@ -255,14 +253,6 @@ def test_a_relative_state_folder_reaches_the_checks_as_an_absolute_one(project):
     project.ship("start", "plan.md")
     project.finish("U1")
     project.ship("area", "orders")
-
-
-def test_status_says_when_the_plan_on_disk_is_not_the_committed_one(project):
-    project.start()
-    assert "not committed" not in project.ship("next")["message"]
-    with (project.repo / "plan.md").open("a") as out:
-        out.write("\n### U5. Sweep\n")
-    assert "changes that are not committed" in project.ship("next")["message"]
 
 
 def test_calls_from_a_git_hook_use_the_right_repository(project):

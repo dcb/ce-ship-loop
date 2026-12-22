@@ -27,6 +27,7 @@ class ShipDriver:
         self.keys, self.replaced = {}, {}
         kept = {k: v for k, v in os.environ.items() if not k.startswith(("SHIP_", "GIT_"))}
         self.env = kept | {"HOME": str(root), "SHIP_STATE": str(self.root / "state")}
+        self.env |= {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.fsync", "GIT_CONFIG_VALUE_0": "none"}  # quicker, and nothing here has to last
         for who in ("AUTHOR", "COMMITTER"):
             self.env |= {"GIT_%s_NAME" % who: "Replay", "GIT_%s_EMAIL" % who: "replay@example.com"}
 

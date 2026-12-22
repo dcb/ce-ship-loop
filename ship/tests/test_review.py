@@ -154,7 +154,7 @@ def test_two_fix_checks_then_a_way_out_then_one_last_check(project):
     fix(project, 4)
     refused = project.ship("review", "U1", code=1)
     assert refused["offered"] == ["set-aside"] and "--exit set-aside" in refused["next"]
-    assert "Only set-aside is left" in project.ship("review", "U1", "--exit", "cut", "--reason", "x", code=1)["message"]
+    assert project.ship("review", "U1", "--exit", "cut", "--reason", "x", code=1)["offered"] == ["set-aside"]
     project.ship(*shlex.split(refused["next"])[1:])
     assert project.ship("next")["set_aside"] == ["U1"]
     assert "not open" in project.land(code=2)["message"]
@@ -225,12 +225,32 @@ def test_generated_files_are_named_and_not_shown(project):
     assert "- api.gen" in brief(asked) and "generated code" not in Path(asked["diff"]).read_text()
 
 
-def test_status_says_how_an_open_finding_fails(project):
+def test_a_unit_can_be_read_in_full_without_changing_anything(project):
     project.start()
+
+    def read(unit="U1"):
+        before = project.record.read_text()
+        done = subprocess.run(project.command("status", unit), cwd=project.repo, env=project.env, capture_output=True, text=True)
+        assert done.returncode == 0 and project.record.read_text() == before
+        return done.stdout
+
+    assert read("U2").startswith("U2 waits for U1 to be committed.") and read().startswith("U1 can start.")
     project.open()
-    project.review("U1", "stuck")
-    done = subprocess.run(project.command("status"), cwd=project.repo, env=project.env, capture_output=True, text=True)
-    assert "R1-lead-1 too salty" in done.stdout and "one is thirsty" in done.stdout and "less salt" in done.stdout
+    assert read().startswith("U1 is open (being built).") and str(project.path) in read()
+    asked = project.ship("review", "U1")
+    assert "U1 waits for the result of lead in R1." in read() and asked["reviewers"][0]["key"] not in read()
+    project.submit(asked["reviewers"][0], "stuck", None)
+    said = read()
+    assert "U1 is open (R1-lead-1 still open)" in said and "R1-lead-1. too salty" in said and "R1-lead-2" in said
+    assert "eating it, one is thirsty" in said and "less salt" in said and "Write the table." in said and "R1. Orders" in said
+    unit = project.ship("status", "U1")
+    assert (unit["state"], len(unit["findings"]), len(unit["blocking"])) == ("open", 2, 1) and "Write the table." in unit["text"]
+    project.ship("review", "U1", "--exit", "set-aside", "--reason", "the owner has to choose")
+    assert "U1 is set aside: the owner has to choose." in read() and project.ship("next")["open"] == []
+    project.finish("U4")
+    assert read("U4").startswith("U4 is committed (")
+    assert "no unit U9" in project.ship("status", "U9", code=2)["message"]
+    assert "not allowed with" in project.ship("status", "U1", "--close", "done", code=2)["message"] and not project.events("run_closed")
 
 
 def test_an_open_unit_gone_from_the_plan_can_be_set_aside_with_the_command_status_gives(project):

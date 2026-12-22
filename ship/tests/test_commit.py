@@ -234,6 +234,7 @@ def test_a_contract_is_committed_first_and_lets_dependents_start(project):
     assert project.land("U1", "--contract", code=1)["other"] == ["other.py"]
     (path / "other.py").unlink()
     project.land("U1", "--contract")
+    assert "U1 is open (being built)" in project.ship("status", "U1")["message"]
     assert project.events("contract_committed")[0]["commit"] == project.git("rev-parse", "main")
     text = (project.repo / "plan.md").read_text().replace("Write the table.", "Write the table. Contract: pinned.")
     (project.repo / "plan.md").write_text(text)
