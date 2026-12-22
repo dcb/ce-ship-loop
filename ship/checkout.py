@@ -209,10 +209,10 @@ def replay(repo, change, onto):
     return tree, conflicts
 
 
-def same_change(repo, was, now):
-    """Whether `now` is the change `was`, perhaps moved to another commit by a clean rebase."""
+def same_change(repo, was, now, *paths):
+    """Whether `now` is the change `was`, perhaps moved to another commit. With paths, files outside them may differ."""
     tree, conflicts = replay(repo, was, now + "^")
-    return not conflicts and tree == tree_of(repo, now)
+    return {*conflicts} <= {*names(repo, tree, now)} and not names(repo, tree, now, *paths)
 
 
 def stand_on(checkout, commit):
@@ -223,8 +223,7 @@ def stand_on(checkout, commit):
 
 def names(repo, old, new, *paths):
     """The files that differ. A renamed file counts under both names."""
-    listed = git(repo, "diff", "--name-only", "--no-renames", "-z", old, new, "--", *paths)
-    return [name for name in listed.split("\0") if name]
+    return [name for name in git(repo, "--attr-source=" + new, "diff", "--name-only", "--no-renames", "-z", old, new, "--", *paths).split("\0") if name]
 
 
 GENERATED = ("attr:linguist-generated", "attr:linguist-generated=true")

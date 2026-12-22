@@ -1,5 +1,9 @@
 # Results
 
+**Version 2.5 was not replayed.** After a clean review, a change of generated files alone needs no reader, also in a contract. With
+four contracts open at once, each one that was committed made the others generate their files again, and each time a new reviewer
+was asked to look at lines that no reviewer is shown.
+
 **Version 2.4 was not replayed.** It takes out reviews that found nothing. In 32 units built with the versions before, the first
 look at the fixes found 5 blocking faults in 21 reviews, the second look none in 6, and the look at a small edit after a clean review
 none in 11. So small late changes go straight to the project's check, except in a unit with a critical safeguard, in a contract, or
