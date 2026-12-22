@@ -73,7 +73,10 @@ the step that moves on). One history is about one unit, named in `open`.
 | `rebase` | | Another commit lands on the branch; the unit's own change stays the same |
 | `area` | `area` | Run the area check |
 
+`python3 evals/ship_driver.py [--tool SHIP.PY] [HISTORY.json ...]` plays them against the real `ship`, each in a throwaway
+repository, and prints the first difference of each. `--tool` judges an installed version.
+
 ## Tests
 
-`pytest evals`. They use invented data; one also plays this machine's recorded histories, when present, against a small
-in-memory model of the rules.
+`pytest evals`. They use invented data; some also play this machine's recorded histories, when present, against a small
+in-memory model of the rules and against the real tool.

@@ -1,8 +1,11 @@
+import contextlib
+import io
 import json
 import os
 import subprocess
 import sys
 from pathlib import Path
+from unittest import mock
 
 import pytest
 
@@ -53,8 +56,8 @@ class Project:
 
     def __init__(self, root):
         self.root, self.repo, self.state = root, root / "bakery", root / "state"
-        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("SHIP_", "GIT_"))}
-        self.env |= {"SHIP_STATE": str(self.state), "HOME": str(root), "PYTHONDONTWRITEBYTECODE": "1"}
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("SHIP_", "GIT_", "PYTHONDONT"))}
+        self.env |= {"SHIP_STATE": str(self.state), "HOME": str(root), "PYTHONPYCACHEPREFIX": str(root.parent / "pycache")}
         for who in ("AUTHOR", "COMMITTER"):
             self.env |= {"GIT_%s_NAME" % who: "Baker", "GIT_%s_EMAIL" % who: "baker@example.com"}
         self.repo.mkdir()
@@ -75,7 +78,7 @@ class Project:
         for name, text in (files or {}).items():
             (self.repo / name).write_text(text)
         self.git("add", "-A")
-        self.git("commit", "-q", "--allow-empty", "-m", message)
+        self.git("commit", "-q", "--no-verify", "--allow-empty", "-m", message)
         return self.git("rev-parse", "HEAD")
 
     def finish(self, unit, trailer="Plan-Unit"):
@@ -87,9 +90,18 @@ class Project:
         return [sys.executable, str(SHIP / "ship.py"), *args]
 
     def ship(self, *args, code=0, cwd=None):
-        done = subprocess.run(self.command("--json", *args), cwd=cwd or self.repo, env=self.env, capture_output=True, text=True)
-        assert done.returncode == code, done.stdout + done.stderr
-        return json.loads(done.stdout)
+        """A call with --json, in this process because starting Python would take most of the time. `command` is for a call of its own."""
+        import ship
+
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.dict(os.environ, self.env, clear=True), contextlib.chdir(cwd or self.repo), mock.patch("os.fsync"),
+            mock.patch("os.execv", side_effect=AssertionError("handed over to another version")),
+            contextlib.redirect_stdout(out), contextlib.redirect_stderr(err),
+        ):
+            returned = ship.main(["--json", *args])
+        assert returned == code, out.getvalue() + err.getvalue()
+        return json.loads(out.getvalue())
 
     def start(self, *args):
         self.run = self.ship("start", "plan.md", *args)["run"]
@@ -105,6 +117,48 @@ class Project:
         folder = self.root / ".local/share/ship" / version / "ship"
         folder.mkdir(parents=True)
         (folder / "ship.py").write_text("import sys; print(%r, *sys.argv[1:])" % version)
+
+    # The way of a unit through review and commit
+
+    def open(self, unit="U1", **files):
+        """Open a unit and write these files in its checkout."""
+        self.path = Path(self.ship("next", unit)["checkout"])
+        self.write(**(files or {unit + "_py": "bake()\n"}))
+        return self.path
+
+    def write(self, **files):
+        for name, text in files.items():
+            path = self.path / name.replace("__", "/").replace("_py", ".py")
+            path.parent.mkdir(exist_ok=True)
+            path.write_text(text)
+
+    def submit(self, reviewer, *blocks, earlier=(), code=0, **more):
+        """Hand in a result with one finding for each of `blocks`, the way a reviewer does."""
+        one = {"title": "too salty", "where": "U1.py:1", "failure": "eating it, one is thirsty", "fix": "less salt", "from_fix": False}
+        given = {"read": ["U1.py"], "findings": [{**one, "blocks": b} for b in blocks], "earlier": list(earlier), **more}
+        path = self.root / "result.json"
+        path.write_text(json.dumps(given))
+        return self.ship("--run", self.run, "submit", "--key", reviewer["key"], str(path), code=code, cwd=self.root)
+
+    def review(self, unit="U1", *blocks, closed=(), still=(), args=()):
+        """Ask for the next review and hand in every result; the lead reviewer's holds the findings."""
+        asked = self.ship("review", unit, *args)
+        answers = [{"id": id, "closed": id in closed, "why": "tasted it"} for id in (*closed, *still)]
+        for reviewer in asked["reviewers"]:
+            lead = reviewer["role"] == "lead"
+            self.submit(reviewer, *(blocks if lead else ()), earlier=answers if lead else ())
+        return asked
+
+    def message(self, text="Bake it\n\nCo-Authored-By: Someone <someone@example.com>\n"):
+        path = self.root / "message"
+        path.write_text(text)
+        return str(path)
+
+    def land(self, unit="U1", *args, code=0, **more):
+        return self.ship("commit", unit, "--message-file", self.message(), *args, code=code, **more)
+
+    def lead(self, *paths, code=0, text="Note it\n"):
+        return self.ship("commit", "--lead", "--reason", "the owner decided", "--message-file", self.message(text), "--", *paths, code=code)
 
     def tree(self):
         """The tree a commit of everything in the checkout would have."""

@@ -322,7 +322,7 @@ def test_wrong_use_is_answered_in_json_and_in_words(project):
 
 
 def test_a_step_check_overtaken_by_a_commit_does_not_close_the_run(project):
-    project.settings(check_step='git -C "%s" commit -q --allow-empty -m late' % project.repo)
+    project.settings(check_step='git -C "%s" commit -q --no-verify --allow-empty -m late' % project.repo)
     project.commit("settings")
     project.start()
     finish_everything(project)

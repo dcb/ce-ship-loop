@@ -187,7 +187,7 @@ def test_a_finished_checkout_goes_only_when_it_holds_no_work(project):
     assert not clean.exists() and (edited / "note").exists()
     assert str(edited) in str(project.ship("status")["to_do"])
     (edited / "note").unlink()
-    project.git("commit", "-q", "--allow-empty", "-m", "own work", cwd=edited)
+    project.git("commit", "-q", "--no-verify", "--allow-empty", "-m", "own work", cwd=edited)
     project.ship("next", "U3")
     assert edited.exists(), "a commit that is only in this checkout is work too"
 

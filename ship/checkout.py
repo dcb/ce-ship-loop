@@ -1,10 +1,13 @@
 """Git, the project's commands, and the checkouts units and area checks work in."""
 
+import contextlib
 import os
 import re
+import secrets
 import shutil
 import signal
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -13,6 +16,7 @@ REFUSED, BROKEN, CHECK_FAILED = 1, 2, 3  # exit codes, CONTRACT.md section 1
 UNIT_TRAILER = re.compile(r"^Plan-Unit:[ \t]*(U\d+)[ \t]*$", re.M)
 CONTRACT_TRAILER = re.compile(r"^Plan-Contract:[ \t]*(U\d+)[ \t]*$", re.M)
 # Set by git while it runs a hook. They would point every call here at the hook's repository.
+NO_HOOKS = ("-c", "core.hooksPath=/dev/null")
 GIT_VARIABLES = {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"}
 
 
@@ -24,16 +28,22 @@ class Refused(Exception):
         self.message, self.next, self.code, self.fields = message, next, code, fields
 
 
+def result(message, next=None, details=(), code=0, **fields):
+    """What a command answers. `details` are extra lines for people; with --json the fields say the same."""
+    return {"message": message, "next": next, "details": list(details), "code": code, "fields": fields}
+
+
 def _environment():
     return {k: v for k, v in os.environ.items() if k not in GIT_VARIABLES}
 
 
-def git(repo, *args, check=True):
-    """The output of a git command. With check=False a failure returns None."""
+def git(repo, *args, check=True, fine=(0,), index=None, text=None):
+    """The output of a git command. With check=False a failure returns None. `text` is its input, `index` another index file."""
+    environment = _environment() | ({"GIT_INDEX_FILE": index} if index else {})
     done = subprocess.run(
-        ["git", "-C", str(repo), *map(str, args)], capture_output=True, text=True, errors="replace", env=_environment()
+        ["git", "-C", str(repo), *map(str, args)], input=text, capture_output=True, text=True, errors="replace", env=environment
     )
-    if done.returncode == 0:
+    if done.returncode in fine:
         return done.stdout.rstrip("\n")
     if not check:
         return None
@@ -59,50 +69,60 @@ def commits(repo, base, tip):
         if entry.strip():
             sha, parents, tree, message = entry.strip("\n").split("\x1f", 3)
             # Not git's own trailer reader: it only looks at the last paragraph, and real commits have the line above it.
-            found.append(
-                {
-                    "sha": sha,
-                    "parent": parents.split(" ")[0],
-                    "tree": tree,
-                    "units": UNIT_TRAILER.findall(message),
-                    "contracts": CONTRACT_TRAILER.findall(message),
-                }
-            )
+            named = {"units": UNIT_TRAILER.findall(message), "contracts": CONTRACT_TRAILER.findall(message), "lead": "\nPlan-Lead: yes" in message}
+            found.append({"sha": sha, "parent": parents.split(" ")[0], "tree": tree, **named})
     return found
 
 
-def run_command(command, cwd, log, variables, lock=None):
+def run_command(command, cwd, log, variables, lock=None, limit=None):
     """Run a project command with its output in the log file. Returns its exit code and the seconds it took.
 
-    The outer shell has the lock as its input and so holds it until the command ends, also when ship is killed. The command itself
-    does not get it: a server it leaves running would hold it for ever."""
+    One still running after `limit` seconds is stopped, and its exit code is None. The outer shell has the lock as its input and so
+    holds it until the command ends, also when ship is killed. The command itself does not get it: a server it leaves running would
+    hold it for ever."""
     environment = {k: v for k, v in _environment().items() if not k.startswith("SHIP_")}
-    environment.update({k: str(v) for k, v in variables.items()})
+    environment.update({k: str(v) for k, v in variables.items()}, SHIP_MARK=secrets.token_hex(8))
+    guard = ["timeout", "--kill-after=10", str(limit + 30)] if limit else []  # for the case that ship is killed before the limit
     started = time.monotonic()
     with open(log, "ab") as out:
         process = subprocess.Popen(
-            ["sh", "-c", 'sh -c "$1" </dev/null; exit $?', "sh", command],
+            [*guard, "sh", "-c", 'sh -c "$1" </dev/null; exit $?', "sh", command],
             **{"cwd": cwd, "env": environment, "stdin": lock or subprocess.DEVNULL, "stdout": out, "stderr": out},
             start_new_session=True,
         )
         try:
-            code = process.wait()
+            code = process.wait(limit)
+        except subprocess.TimeoutExpired:
+            _stop(process, environment["SHIP_MARK"])
+            code = None
         except BaseException:
-            _stop(process)
+            _stop(process, environment["SHIP_MARK"])
             raise
     return code, round(time.monotonic() - started, 1)
 
 
-def _stop(process):
+def _started_by(mark):
+    """Running processes that inherited the mark, also those that left the command's process group."""
+    for environment in Path("/proc").glob("[0-9]*/environ"):
+        with contextlib.suppress(OSError):
+            if mark.encode() in environment.read_bytes():
+                yield int(environment.parent.name)
+
+
+PATIENCE = 10  # seconds a stopped command gets to end by itself
+
+
+def _stop(process, mark):
     """End the command and everything it started."""
-    for sign, wait in ((signal.SIGTERM, 10), (signal.SIGKILL, None)):
-        try:
+    for sign in (signal.SIGTERM, signal.SIGKILL):
+        with contextlib.suppress(ProcessLookupError):
             os.killpg(process.pid, sign)
-            process.wait(wait)
-        except subprocess.TimeoutExpired:
-            continue
-        except ProcessLookupError:
-            return
+        for pid in _started_by(mark):
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, sign)
+        end = time.monotonic() + PATIENCE
+        while time.monotonic() < end and (process.poll() is None or any(_started_by(mark))):
+            time.sleep(0.1)
 
 
 def is_checkout(repo, path):
@@ -110,9 +130,20 @@ def is_checkout(repo, path):
     return any(e.startswith("worktree ") and Path(e[9:]).resolve() == Path(path).resolve() for e in listed)
 
 
+def checkout_on(repo, branch):
+    """The checkout in which a branch is checked out, or None."""
+    path = None
+    for line in git(repo, "worktree", "list", "--porcelain", "-z").split("\0"):
+        if line.startswith("worktree "):
+            path = Path(line[9:])
+        elif line == "branch refs/heads/" + branch and path.is_dir():
+            return path
+    return None
+
+
 def add_checkout(repo, path, commit):
     path.parent.mkdir(parents=True, exist_ok=True)
-    git(repo, "-c", "core.hooksPath=/dev/null", "worktree", "add", "--quiet", "--detach", path, commit)
+    git(repo, *NO_HOOKS, "worktree", "add", "--quiet", "--detach", path, commit)
 
 
 def discard_checkout(repo, path):
@@ -136,3 +167,70 @@ def remove_checkout(repo, path, branch):
     if git(repo, "worktree", "remove", path, check=False) is None:
         return "git could not remove it"
     return None
+
+
+# A unit's change
+
+
+def tree_with(checkout, tree, *paths):
+    """The tree with these files of the checkout as they are now, or with all that git does not ignore."""
+    with tempfile.TemporaryDirectory(prefix="ship-") as folder:
+        index = folder + "/index"
+        git(checkout, "read-tree", tree, index=index)
+        git(checkout, "add", "-A", "--", *([":(top,literal)" + path for path in paths] or [":/"]), index=index)
+        return git(checkout, "write-tree", index=index)
+
+
+def snapshot(checkout):
+    """The tree of everything in a checkout but ignored files. The checkout's own index stays as it is."""
+    unresolved = git(checkout, "diff", "--name-only", "--diff-filter=U").split("\n")
+    if unresolved != [""]:
+        raise Refused("%s has unresolved conflicts: %s. Resolve them and mark them with `git add`." % (checkout, ", ".join(unresolved)))
+    return tree_with(checkout, git(checkout, "write-tree"))  # its index holds ignored files that were added on purpose
+
+
+def as_commit(repo, tree, parent, message):
+    """Make a commit without a hook and without moving a branch."""
+    return git(repo, "commit-tree", tree, "-p", parent, "-F", "-", text=message)
+
+
+def tree_of(repo, commit):
+    return git(repo, "rev-parse", "--verify", commit + "^{tree}")
+
+
+def change_in(checkout, tip):
+    """The change in a unit's checkout, as a commit on top of the one it was made on."""
+    base = git(checkout, "merge-base", "HEAD", tip)
+    return as_commit(checkout, snapshot(checkout), base, "work in progress\n")
+
+
+def replay(repo, change, onto):
+    """The tree of a change moved to another commit, and the files in conflict. Those hold both sides in that tree."""
+    command = ("-c", "core.quotePath=false", "merge-tree", "--write-tree", "--name-only", "--no-messages", onto, change)
+    tree, *conflicts = git(repo, *command, fine=(0, 1)).split("\n")
+    return tree, conflicts
+
+
+def same_change(repo, was, now, tip):
+    """Whether `now` is the change `was`, perhaps moved to another commit by a clean rebase."""
+    for onto in (now + "^", tip):
+        tree, conflicts = replay(repo, was, onto)
+        if not conflicts and tree == replay(repo, now, onto)[0]:
+            return True
+    return False
+
+
+def stand_on(checkout, commit):
+    """Make a commit the checkout's HEAD. No file changes, so what differs from the commit shows as an edit."""
+    git(checkout, "update-ref", "--no-deref", "HEAD", commit)
+    git(checkout, "reset", "--quiet", "--refresh")
+
+
+def names(repo, old, new, *paths):
+    """The files that differ. A renamed file counts under both names."""
+    listed = git(repo, "diff", "--name-only", "--no-renames", "-z", old, new, "--", *paths)
+    return [name for name in listed.split("\0") if name]
+
+
+GENERATED = ("attr:linguist-generated", "attr:linguist-generated=true")
+WRITTEN = (":/", *(":(top,exclude,%s)" % mark for mark in GENERATED))

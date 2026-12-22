@@ -18,7 +18,7 @@ import plan as plans
 from checkout import BROKEN, Refused, add_checkout, commits, discard_checkout, git, repository_of, run_command
 
 REQUIRED = {"branch": str, "check": str, "check_area": str, "check_step": str}
-OPTIONAL = {"setup": "", "checkouts": "../checkouts", "tmp": "", "open_units": 4, "check_minutes": 10, "specialists": {}}
+OPTIONAL = {"setup": "", "checkouts": "../checkouts", "tmp": "", "open_units": 4, "check_minutes": 10, "contract": [], "specialists": {}}
 SPECIALISTS = ("database", "usability", "security")
 
 
@@ -52,11 +52,13 @@ def write_file(path, text):
 
 
 @contextlib.contextmanager
-def locked(path, busy, instead=None):
+def locked(path, busy, instead=None, who=""):
     """Hold a lock that ends with this process and the project command it gave the lock to, however they end.
 
     `busy` says what the other command is doing. With `instead`, a command to give, a held lock is refused. Without it, it is
-    waited for."""
+    waited for. `who` goes into the file, and begins the sentence for the one that waits."""
+    if who:
+        busy = (path.read_text(encoding="utf-8") if path.exists() else who) + busy
     busy += " (`fuser -v %s` shows its processes.)" % shlex.quote(str(path))
     with open(path, "a") as handle:
         try:
@@ -66,6 +68,9 @@ def locked(path, busy, instead=None):
                 raise Refused(busy, instead, BROKEN) from None
             print(busy + " Waiting for it.", file=sys.stderr, flush=True)
             fcntl.flock(handle, fcntl.LOCK_EX)
+        handle.truncate(0)
+        handle.write(who)
+        handle.flush()
         yield handle
 
 
@@ -131,13 +136,13 @@ def read_settings(text):
         if key not in REQUIRED and key not in OPTIONAL:
             wrong.append("`%s` is not a setting" % key)
         elif type(value) is not expected or (expected is int and value < 1) or (key in REQUIRED and not value.strip()):
-            wrong.append("`%s` must be a %s" % (key, {str: "text", int: "number above 0", dict: "table"}[expected]))
+            wrong.append("`%s` must be a %s" % (key, {str: "text", int: "number above 0", dict: "table", list: "list of path patterns"}[expected]))
     specialists = given.get("specialists")
-    for role, patterns in specialists.items() if isinstance(specialists, dict) else ():
-        if role not in SPECIALISTS:
-            wrong.append("`%s` is not a specialist (%s)" % (role, ", ".join(SPECIALISTS)))
-        elif not isinstance(patterns, list) or not all(isinstance(p, str) for p in patterns):
-            wrong.append("`%s` must be a list of path patterns" % role)
+    specialists = specialists if isinstance(specialists, dict) else {}
+    wrong += ["`%s` is not a specialist (%s)" % (role, ", ".join(SPECIALISTS)) for role in specialists if role not in SPECIALISTS]
+    for name, patterns in [*specialists.items(), ("contract", given.get("contract", []))]:
+        if not isinstance(patterns, list) or not all(isinstance(p, str) for p in patterns):
+            wrong.append("`%s` must be a list of path patterns" % name)
     if wrong:
         raise Refused("ship.toml is not right: %s. Correct it and commit it on the build branch." % "; ".join(wrong), code=BROKEN)
     return {**OPTIONAL, **given}
@@ -253,8 +258,14 @@ class Run:
                     found[answer["id"]]["closed"] = answer["closed"]
             for n, finding in enumerate(result["findings"], 1):
                 id = "R%s-%s-%d" % (e["review"], e["role"], n)
-                found[id] = {"id": id, **finding, "closed": False}
+                found[id] = {"id": id, "review": e["review"], **finding, "closed": False}
         return [f for f in found.values() if not f["closed"]]
+
+    def says(self, unit):
+        """What the plan says about a unit: its text and the requirements it cites."""
+        planned = self.plan.units[unit]
+        lines = ["", "Requirements it cites", ""] if planned.requirements else []
+        return [planned.text, *lines, *(self.plan.definitions.get(r) or "- %s: not described in this plan." % r for r in planned.requirements)]
 
     # Checks
 
@@ -325,7 +336,7 @@ class Run:
                 os.close(os.open(self.dir / path, os.O_CREAT | os.O_EXCL, 0o600))
                 return str(path)
 
-    def execute(self, setting, cwd, log, **variables):
+    def execute(self, setting, cwd, log, limit=None, **variables):
         """Run one of the project's commands. Returns whether it passed and the seconds it took."""
         variables["SHIP_STATE"] = state_dir()
         if self.settings["tmp"]:
@@ -333,7 +344,7 @@ class Run:
             variables["TMPDIR"].mkdir(parents=True, exist_ok=True)
         command = self.settings[setting]
         print("Running `%s`. Output: %s" % (command, self.dir / log), file=sys.stderr, flush=True)
-        code, seconds = run_command(command, cwd, self.dir / log, variables, self.lock)
+        code, seconds = run_command(command, cwd, self.dir / log, variables, self.lock, limit)
         if code in (126, 127):
             raise Refused("`%s` (`%s` in ship.toml) could not be run.\n%s" % (command, setting, self.tail(log)), code=BROKEN)
         return code == 0, seconds
@@ -344,13 +355,13 @@ class Run:
             end = output.read().decode(errors="replace").splitlines()[-lines:]
         return "\n".join(["Log: %s" % (self.dir / log), *("  " + line for line in end)])
 
-    def prepare_checkout(self, purpose, log, retry):
-        """A new checkout at the branch tip with the project's setup done, for a unit or a `check`."""
+    def prepare_checkout(self, purpose, log, retry, commit=None):
+        """A new checkout with the project's setup done, at the branch tip or another commit. For a unit, a `check` or the `lead`."""
         name = "%s-%s-%s" % (self.id, purpose, secrets.token_hex(8))
         path = Path(self.repo, self.settings["checkouts"]).resolve() / name
         self.record({"event": "checkout_added", "checkout": str(path), "for": purpose})
         try:
-            add_checkout(self.repo, path, self.tip)
+            add_checkout(self.repo, path, commit or self.tip)
             if self.settings["setup"] and not self.execute("setup", path, log, SHIP_SOURCE=self.repo)[0]:
                 raise Refused("The project's setup failed in a new checkout, which is removed again.\n" + self.tail(log), retry, BROKEN)
         except BaseException:
@@ -364,11 +375,11 @@ class Run:
         except (Refused, OSError) as error:  # it blocks nothing, because the next attempt has its own path
             print("The checkout %s could not be removed: %s" % (path, error), file=sys.stderr)
 
-    def discard_interrupted(self, checks):
-        """Remove what killed attempts left: of area and step checks, or of units. The caller holds the lock they ran under."""
+    def discard_interrupted(self, purpose):
+        """Remove what killed attempts left: of a `check`, the `lead` or a `unit`. The caller holds the lock they ran under."""
         given = {e["checkout"] for e in self.of("unit_opened")}
         for e in self.of("checkout_added"):
-            if (e["for"] == "check") is checks and e["checkout"] not in given and Path(e["checkout"]).exists():
+            if purpose == (e["for"] if e["for"] in ("check", "lead") else "unit") and e["checkout"] not in given and Path(e["checkout"]).exists():
                 self.discard(e["checkout"])
 
 
