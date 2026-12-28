@@ -1,9 +1,9 @@
 # Checklist for one unit
 
-The lead reviewer answers each question with the place in the code or the test that settles it. Builders read them before they start.
+The lead reviewer answers each question with the place in the code or test that settles it. Builders read them before they start.
 
 1. **Complete.** Does every test scenario, and the unit's part of every requirement, work from the real entry point to the result,
-   with nothing stubbed, and is there nothing the unit does not ask for?
+   with nothing stubbed? What in it could go without a person missing it?
 2. **Few tests that can fail.** Does each promise have one test and not two, and would it fail if the behaviour broke? Look for a missing assertion, a replaced part that is
    the thing under test, data too small to show the fault, a selection that runs no test, and a race that is never forced.
 3. **Interrupted or repeated.** If the process stops after any step, or the same request comes twice, is something lost, done
@@ -24,5 +24,5 @@ The lead reviewer answers each question with the place in the code or the test t
     is taken back?
 11. **Delivery.** Does it work in a fresh environment, with its migration, settings, routes, registration, generated files and
     documentation in the change, and not only in this checkout?
-12. **Elsewhere.** Is the same mistake or the same rule in other places, does a helper for this already exist, and did a fix break
-    something next to it?
+12. **Elsewhere.** For each new function, component, query and rule: does something do this already, or nearly? Search. Is the
+    same mistake in other places, and did a fix break something next to it?

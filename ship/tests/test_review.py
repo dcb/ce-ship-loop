@@ -92,10 +92,10 @@ def test_specialists_join_by_the_paths_of_the_change(project):
     project.write(U1_py="fixed\n")
     (project.path / "db/orders").write_text("table 2\n")
     asked = project.review("U1", closed=["R1-database-1"])
-    assert [r["role"] for r in asked["reviewers"]] == ["lead"], "only the lead reviewer checks fixes"
+    assert [r["role"] for r in asked["reviewers"]] == ["lead", "database"], "the fix touches the database specialist's paths"
 
 
-def test_a_specialist_whose_paths_come_later_reads_the_whole_change(project):
+def test_a_specialist_whose_paths_come_later_reads_only_the_repair(project):
     with_specialists(project)
     project.start()
     project.open(a_py="first\n")
@@ -105,15 +105,18 @@ def test_a_specialist_whose_paths_come_later_reads_the_whole_change(project):
     assert (asked["kind"], [r["role"] for r in asked["reviewers"]]) == ("edit", ["lead", "security"])
     again = project.ship("review", "U1", "--replace", "security")["reviewers"][0]
     for text, diff in ((brief(asked, "security"), asked["reviewers"][1]["diff"]), (Path(again["brief"]).read_text(), again["diff"])):
-        assert "You are the attacker" in text and "{{" not in text
-        assert "+first" in Path(diff).read_text() and "+open" in Path(diff).read_text()
+        assert "Focus on security" in text and "{{" not in text
+        assert "+first" not in Path(diff).read_text() and "+open" in Path(diff).read_text()
     assert "a check of what changed" in brief(asked) and "+first" not in Path(asked["reviewers"][0]["diff"]).read_text()
     project.submit(asked["reviewers"][0])
     project.submit(again, "security")
     project.write(auth__login="closed\n", web__page_html="")
     (project.path / "web/page.html").write_text("")
     asked = project.review("U1", closed=["R2-security-1"])
-    assert (asked["kind"], [r["role"] for r in asked["reviewers"]]) == ("fix", ["lead", "usability"]), "nobody comes twice"
+    assert (asked["kind"], [r["role"] for r in asked["reviewers"]]) == ("fix", ["lead", "usability", "security"])
+    project.write(a_py="second\n")
+    subsequent = project.ship("review", "U1", "--ticket", "edit")
+    assert [r["role"] for r in subsequent["reviewers"]] == ["lead"], "an unrelated edit needs neither specialist"
 
 
 def test_a_fix_check_holds_the_fix_and_the_open_findings_only(project):
@@ -129,7 +132,9 @@ def test_a_fix_check_holds_the_fix_and_the_open_findings_only(project):
     assert "R1-lead-1. too salty" in text and "eating it, one is thirsty" in text and "R1-lead-2. " not in text
     assert "leave them out" in text and "Is each finding closed" in text and "What did the edit break" not in text
     assert "R1-lead-1" in project.submit(asked["reviewers"][0], code=2)["message"], "each open finding needs an answer"
-    project.submit(asked["reviewers"][0], earlier=[{"id": "R1-lead-1", "closed": True, "why": "tasted"}])
+    replacement = project.ship("review", "U1", "--replace", "lead")["reviewers"][0]
+    assert Path(replacement["diff"]).read_text() == diff
+    project.submit(replacement, earlier=[{"id": "R1-lead-1", "closed": True, "why": "tasted"}])
     assert project.ship("status")["units"][0]["blocking"] == []
 
 
@@ -232,7 +237,7 @@ def test_a_unit_can_wait_for_an_answer_at_any_time(project):
     project.land()
 
 
-def test_an_edit_after_a_clean_review_is_read_alone_and_costs_no_fix_check(project):
+def test_an_edit_after_a_clean_review_is_read_alone_and_costs_no_fix_check(project, every_edit_is_read):
     project.start()
     project.open(a_py="a\n", b_py="b\n")
     project.review("U1", "data")
@@ -274,16 +279,17 @@ def test_a_small_late_edit_goes_to_the_check_unread(project):
 
 
 def test_a_small_edit_after_a_clean_review_needs_no_reader(project):
+    """U1 is critical: also there, once a review was clean."""
     project.start()
-    project.open("U4")
-    project.review("U4")
-    project.write(U4_py="roast()\n")
-    assert "needs no further review" in project.ship("review", "U4", code=1)["message"]
-    project.land("U4")
+    project.open("U1")
+    project.review("U1")
+    project.write(U1_py="roast()\n")
+    assert "needs no further review" in project.ship("review", "U1", code=1)["message"]
+    project.land("U1")
 
 
 def test_a_change_of_generated_files_alone_needs_no_reader(project):
-    """In a contract, where every other late edit is read. Here another unit's contract changed the same generated file."""
+    """Here another unit's contract changed the same generated file."""
     with (project.repo / "ship.toml").open("a") as out:
         out.write('contract = ["api", "x.gen"]\n')
     project.commit("settings", {".gitattributes": "*.gen linguist-generated\n", "x.gen": "one\n"})
@@ -291,30 +297,47 @@ def test_a_change_of_generated_files_alone_needs_no_reader(project):
     project.open("U1", api="bread\n")
     (project.path / "x.gen").write_text("one bread\n")
     project.review("U1", args=["--contract"])
-    project.write(api="breads\n")
+    project.write(api="breads\n" * 102)
     assert project.land("U1", "--contract", code=1)["kind"] == "contract"
     project.write(api="bread\n")
     (project.path / "x.gen").write_text("one bread and soup\n")
     project.land("U1", "--contract")
 
 
-def test_a_design_review_comes_first_where_the_plan_names_one(project):
-    text = (project.repo / "plan.md").read_text().replace("Write the table.", "**Design review:** required\n\nWrite the table.")
+@pytest.mark.parametrize("second", ["go on", "other way"])
+def test_core_review_is_bound_to_the_working_tree_and_blocks_landing(project, second):
+    text = (project.repo / "plan.md").read_text().replace("Write the table.", "**Core first:** One stored order.\n\nWrite the table.")
     project.commit("plan", {"plan.md": text})
     project.start()
-    note = project.open() / "DESIGN-U1.md"
-    note.write_text("knead, then bake")
-    asked = project.review("U1", "data")
-    assert asked["kind"] == "design" and "Nothing is built yet" in brief(asked) and "DESIGN-U1.md" in brief(asked)
-    refused = project.ship("review", "U1", code=1)
-    assert "still in the change" in refused["message"]
-    subprocess.run(shlex.split(refused["next"]), check=True)
-    asked = project.ship("review", "U1")
-    assert asked["kind"] == "full" and "R1-lead-1. too salty" in brief(asked), "one pass, so the full review closes its findings"
-    project.submit(asked["reviewers"][0], "data", earlier=[{"id": "R1-lead-1", "closed": True, "why": "tasted"}])
-    for n in (1, 2):
-        project.write(U1_py="try %d\n" % n)
-        assert project.review("U1", still=["R2-lead-1"])["kind"] == "fix", "the design review used up no fix check"
+    project.open()
+    request = ("review", "U1", "--core")
+    answer_file = project.root / "core.json"
+    candidate = project.ship(*request)
+    assert candidate["round"] == 1
+    assert project.land(code=1)["kind"] == "core"
+    answer_file.write_text(json.dumps({**candidate, "answer": "other way", "reason": "Use a single lock."}))
+    project.write(U1_py="changed while the reader worked\n")
+    assert "core or its plan changed" in project.ship(*request, str(answer_file), code=1)["message"]
+    project.write(U1_py="bake()\n")
+    project.commit("revised requirements", {"plan.md": text.replace("Write the table.", "Write the table and dry-run the migration.")})
+    assert "core or its plan changed" in project.ship(*request, str(answer_file), code=1)["message"]
+    candidate = project.ship(*request)
+    answer_file.write_text(json.dumps({**candidate, "answer": "other way", "reason": "Use a single lock."}))
+    project.ship(*request, str(answer_file))
+    project.ship(*request, str(answer_file))
+    project.write(U1_py="one lock\n")
+    candidate = project.ship(*request)
+    assert candidate["round"] == 2
+    answer_file.write_text(json.dumps({**candidate, "answer": second, "reason": "One lock covers both callers."}))
+    project.ship(*request, str(answer_file))
+    assert len(project.events("core_reviewed")) == 2
+    assert "both looks" in project.ship(*request, code=1)["message"]
+    if second == "go on":
+        assert project.review("U1")["kind"] == "full"
+        project.land()
+    else:
+        assert "go-on answer" in project.ship("review", "U1", code=1)["message"]
+        assert project.land(code=1)["kind"] == "core"
 
 
 def test_a_way_out_is_refused_while_only_the_contract_was_reviewed(project):
@@ -410,7 +433,7 @@ def test_reviewers_of_one_review_do_not_answer_for_each_other(project):
     project.submit(lead, earlier=answers)
 
 
-def test_a_reviewer_asked_again_reads_the_same_change(project):
+def test_a_reviewer_asked_again_reads_the_same_change(project, every_edit_is_read):
     project.start()
     project.open()
     first = project.ship("review", "U1")
@@ -419,6 +442,23 @@ def test_a_reviewer_asked_again_reads_the_same_change(project):
     assert Path(first["reviewers"][0]["diff"]).read_text() == Path(second["reviewers"][0]["diff"]).read_text()
     project.submit(second["reviewers"][0])
     assert project.ship("review", "U1")["kind"] == "edit"
+
+
+def test_second_result_after_owner_parking_still_blocks_landing(project):
+    project.start()
+    writer = ("--writer", "one")
+    checkout = Path(project.ship(*writer, "next", "U1")["checkout"])
+    (checkout / "order.txt").write_text("one order\n")
+    lead, = project.ship(*writer, "review", "U1")["reviewers"]
+    project.submit(lead)
+    project.ship(*writer, "review", "U1", "--exit", "set-aside", "--reason", "Pictures", "--owner-wait", "look-1", "--keep-review")
+    answer = project.root / "approve.json"
+    answer.write_text(json.dumps({"question": "look-1", "choice": "Approve"}))
+    project.ship(*writer, "next", "U1", "--owner-answer", str(answer))
+    project.ship(*writer, "next", "U1")
+    project.submit(lead, "data")
+    refused = project.ship(*writer, "commit", "U1", "--message-file", project.message(), code=1)
+    assert refused["findings"] == ["R1-lead-1"]
 
 
 def test_a_specialist_without_paths_never_joins(project):

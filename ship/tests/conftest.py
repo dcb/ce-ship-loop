@@ -181,3 +181,11 @@ class Project:
 @pytest.fixture
 def project(tmp_path):
     return Project(tmp_path)
+
+
+@pytest.fixture
+def every_edit_is_read(monkeypatch):
+    """The edits of the tests are far below the size from which a late edit is read."""
+    import review
+
+    monkeypatch.setattr(review, "SMALL", -1)

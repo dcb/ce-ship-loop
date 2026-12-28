@@ -1,10 +1,6 @@
 # Review {{review}} of {{unit}}: {{role}} reviewer
 
 You did not write this code, and that is why you are asked. Judge what is there, not what anyone says about it.
-@when design
-Nothing is built yet. You read the plan and the design of one unit for what would go wrong if it were built as written.
-A defect found now costs a paragraph. There is no second design review, so say in `fix` what the design should say.
-@end
 @when contract
 You review a **contract**: what this unit promises to other units before the rest of it exists. Others start building on it the moment it
 is committed, so a mistake here is copied.
@@ -22,15 +18,10 @@ many times the cost.
   does the same job. Most serious defects are in how the change meets code the diff does not show.
 - The change is commit `{{change}}` on top of `{{base}}`, so `git -C {{checkout}} show {{change}}:PATH` gives a file as it was handed in.
 @end
-@when design
-- **The code it builds on:** the checkout `{{checkout}}`. Look up every table, function and caller the plan names. A plan that is wrong about what
-  exists is the most common defect.
-- The builder's design note, `DESIGN-{{unit}}.md` at the root of that checkout. If it is not there, judge the plan's text alone and report the
-  missing note as a finding.
-@end
 - The project's own rules, such as `AGENTS.md` or `CLAUDE.md` at the top of the checkout.
 - **What else the plan says about this unit.** Plans keep some of it elsewhere: lists of tests, designs for a group of units, codes the unit's text
   only names. Search `{{plan_path}}`, and the files beside it that it names, for `{{unit}}` and for every code in the unit's text.
+  Read them with `git show {{branch}}:PATH`: the copies in the checkout can be older.
 @when generated
 
 These generated files changed too and are not in the diff. Check that they belong to the change and that nobody hides code in them. Read
@@ -63,21 +54,13 @@ They were found in an earlier review of this unit. Answer each one in `earlier`:
 - Can it be changed later without breaking a stored value or a caller? Will existing data and a server still running the old version survive it?
 - Do the generated files follow from it? Paths that count as contract: {{contract}}.
 @end
-@when design
-- Go through every state and event, also those the plan does not mention: a second call, a retry after a timeout, a crash between any two steps, two
-  at once, input that is empty, too large, malformed or forged. What happens, what is half done, and what cleans it up?
-- For stored data: which key reaches the rows, what two writers do to one row, what a migration does to existing rows.
-- Who may reach each entry point, and what can they make it do?
-- Is there a rule in it that neither the plan nor the project states? Would the tests it names notice if the thing were wrong?
-- For `where`, give the note or the plan, and the line.
-@end
 @when lead full
-You do two passes, one after the other. The second is not a repeat of the first.
+You do two passes, one after the other.
 
 **First pass: does it do what was asked?** Take each sentence of the unit's text and each cited requirement, and find the code that does it and
-the way a real user or caller gets to it. Follow every error from where it arises to the person or log that learns of it. For each test,
-read whether it would fail if the behaviour broke. Then settle every question of the checklist, `{{checklist}}`, with a place in the
-code or a test. The builder has not answered these questions, so nobody has but you.
+the way a real user or caller gets to it. Measure a limit from what the person does, not from where this unit begins. Follow every error from where it arises to the person or log that learns of it. For each test,
+read whether it would fail if the behaviour broke. Hold the code to `simple.md`, beside the checklist. Then settle every question of the checklist, `{{checklist}}`, with a place in the
+code or a test.
 
 **Second pass: break it.** Put the plan and the checklist away. For each changed function and each way in, write down the input, the order of
 events or the state that would defeat it, and only then read what the code does with it. Think of two at once, an event that comes too early,
@@ -131,7 +114,7 @@ Report every defect you can show that someone will meet. `blocks` sorts them, an
 |---|---|
 | `requirement` | Something a requirement or the unit's text promises does not happen, in a case that will come up in real use |
 | `data` | It loses, damages or exposes data |
-| `cost` | It costs money it should not |
+| `cost` | It costs money it should not, or each use pays for what `simple.md` forbids: a needless database call, an unexplained second copy, code for what exists already or could be made general, large data loaded whole, a wait that holds a connection |
 | `security` | It opens a hole |
 | `stuck` | It leaves a person unable to go on |
 | `null` | Anything else. It is recorded, and nobody has to act on it |
@@ -185,6 +168,8 @@ Already on record, so leave them out:
 {{submit}}
 ```
 
-If it is not accepted, the answer says what to correct. The key works once. Give it to nobody, and write it in no file.
+If Ship refuses the submission, correct what it identifies and submit again with the same key. The key covers this review.
+A second result may add findings. The earlier answers stay on record. Keep the key private. If Ship supplies a key file,
+leave the key there.
 
 3. End with two or three sentences: how many findings block, and the worst of them. The details are in the file.

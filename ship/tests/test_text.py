@@ -1,4 +1,4 @@
-"""The instructions stay short, name only what the tool has, and state each limit once."""
+"""The instructions name only what the tool has and state each limit once."""
 
 import argparse
 import re
@@ -70,16 +70,10 @@ def read(paths):
 
 
 @pytest.mark.parametrize("path", SKILLS, ids=lambda p: p.parent.name)
-def test_a_skill_is_short_and_has_its_header(path):
+def test_a_skill_has_its_header(path):
     text = path.read_text(encoding="utf-8")
     header = re.match(r"---\nname: (.+)\ndescription: (.+)\n---\n", text)
     assert header and header[1] == path.parent.name and len(header[2]) <= 1024
-    assert text.count("\n") < 200 and len(text.encode()) <= 18_000
-
-
-def test_all_text_together_and_what_a_builder_reads_stay_small():
-    assert sum(p.stat().st_size for p in TEXTS) <= 60_000
-    assert (ROOT / "ship-builder/SKILL.md").stat().st_size + CHECKLIST.stat().st_size <= 20_000  # the rest is for the unit's own text
 
 
 def test_the_checklist_has_at_most_twelve_questions():

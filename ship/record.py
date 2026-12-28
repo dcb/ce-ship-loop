@@ -6,6 +6,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import shlex
 import sys
 import tempfile
@@ -18,7 +19,9 @@ import plan as plans
 from checkout import BROKEN, Refused, add_checkout, commits, discard_checkout, git, repository_of, run_command
 
 REQUIRED = {"branch": str, "check": str, "check_area": str, "check_step": str}
-OPTIONAL = {"setup": "", "checkouts": "../checkouts", "tmp": "", "open_units": 4, "check_minutes": 10, "contract": [], "specialists": {}}
+OPTIONAL = {"setup": "", "checkouts": "../checkouts", "tmp": "", "open_units": 4, "check_minutes": 10,
+            "check_review": "", "check_beside": "", "beside_minutes": 10, "max_lines": 1500, "min_free_mb": 0,
+            "builder_settings": "", "contract": [], "specialists": {}}
 SPECIALISTS = ("database", "usability", "security")
 
 
@@ -118,7 +121,7 @@ def read_settings(text):
         expected = REQUIRED.get(key) or type(OPTIONAL.get(key))
         if key not in REQUIRED and key not in OPTIONAL:
             wrong.append("`%s` is not a setting" % key)
-        elif type(value) is not expected or (expected is int and value < 1) or (key in REQUIRED and not value.strip()):
+        elif type(value) is not expected or (expected is int and value < (key != "min_free_mb")) or (key in REQUIRED and not value.strip()):
             wrong.append("`%s` must be a %s" % (key, {str: "text", int: "number above 0", dict: "table", list: "list of path patterns"}[expected]))
     specialists = given.get("specialists")
     specialists = specialists if isinstance(specialists, dict) else {}
@@ -128,7 +131,7 @@ def read_settings(text):
             wrong.append("`%s` must be a list of path patterns" % name)
     if wrong:
         raise Refused("ship.toml is not right: %s. Correct it and commit it on the build branch." % "; ".join(wrong), code=BROKEN)
-    return {**OPTIONAL, **given}
+    return {**OPTIONAL, "beside_minutes": given.get("check_minutes", OPTIONAL["check_minutes"]), **given}
 
 
 class Run:
@@ -187,8 +190,9 @@ class Run:
 
     @cached_property
     def done(self):
-        """Finished units and their commits, also those no longer in the plan."""
-        return {u: c["sha"] for c in self.commits for u in c["units"]}
+        """Finished units and their commits, also those no longer in the plan. One that is nothing but a contract is finished with it."""
+        only = {u for u, planned in self.plan.units.items() if planned.contract_only}
+        return {u: c["sha"] for c in self.commits for u in [*c["units"], *only.intersection(c["contracts"])]}
 
     @cached_property
     def contracts(self):
@@ -215,17 +219,43 @@ class Run:
     def set_aside(self):
         return self._where(set_aside=True)
 
+    def require_writer(self, unit, writer):
+        if unit in self.open and self.open[unit].get("writer") != writer:
+            raise Refused("%s already has a writer. Let it finish or set it aside before taking over." % unit,
+                          self.command("status", unit), occupied=True)
+
+    def checkout(self, unit):
+        opened = self.of("unit_opened", unit=unit)
+        return opened[-1]["checkout"] if opened else None
+
+    def builder_reused(self, unit):
+        opened = self.of("unit_opened", unit=unit)
+        if opened and (writer := opened[-1].get("writer")):
+            started = self.of("builder_started", unit=unit, writer=writer)
+            if started:
+                return any(e["reused"] for e in started)
+
     def why_not(self, unit):
-        """Why a unit cannot start yet, or None. Holds for an open unit too: an area can fail after the unit was opened."""
+        """A missing dependency. The failed check of an area holds only the units that its repair names, and the end of the step."""
+        waiting = self.missing(unit)
+        return "waits for %s to be committed" % ", ".join(waiting) if waiting else None
+
+    def missing(self, unit):
         ready = self.done.keys() | self.contracts.keys()
-        waiting = [d for d in self.plan.units[unit].dependencies if d not in ready]
-        if waiting:
-            return "waits for %s to be committed" % ", ".join(waiting)
-        areas = {self.plan.units[d].area for d in self.plan.needs(unit)} - {self.plan.units[unit].area}
-        failed = [a for a in self.areas() if a in areas and self.area_state(a) == "failed"]
-        if failed:
-            return "waits for area %s to pass its check, which failed" % ", ".join(failed)
-        return None
+        return [d for d in self.plan.units[unit].dependencies if d not in ready]
+
+    def predecessor(self, unit):
+        """The committed unit whose builder can go on with this one, and that builder's session: the unit the plan names, or else
+        the newest of the same area that this one builds on. A checkout that another unit took since has no builder left."""
+        planned, units = self.plan.units[unit], self.plan.units
+        near = [d for d in planned.dependencies if d in units and planned.area and units[d].area == planned.area]
+        names = [planned.continues] if planned.continues else sorted((d for d in near if d in self.done), key=lambda d: -self.position(self.done[d]))
+        sessions = {e["unit"]: e["session"] for e in self.of("builder_session") if self.done.get(e["unit"]) == e["commit"]}
+        holder = {e["checkout"]: e["unit"] for e in self.of("unit_opened")}
+        for name in names:
+            if name in sessions and holder.get(path := self.checkout(name)) == name:
+                return name, sessions[name] | {"checkout": path}
+        return None, None
 
     def can_start(self):
         begun = self.done.keys() | self.open.keys() | self.set_aside.keys()
@@ -239,7 +269,7 @@ class Run:
             for answer in result.get("earlier", []):
                 if answer["id"] in found:
                     found[answer["id"]]["closed"] = answer["closed"]
-            for n, finding in enumerate(result["findings"], 1):
+            for n, finding in enumerate(result["findings"], e.get("offset", 0) + 1):
                 id = "R%s-%s-%d" % (e["review"], e["role"], n)
                 # The tool's own fields come last: a reviewer may have written an `id` too.
                 found[id] = {**finding, "id": id, "review": e["review"], "closed": False}
@@ -255,8 +285,7 @@ class Run:
 
     def last_check(self, area=None):
         """The latest check of an area, or of the step."""
-        checks = self.of("check_run", scope="area", area=area) if area else self.of("check_run", scope="step")
-        return checks[-1] if checks else None
+        return next(reversed(self.of("check_run", **{"scope": "area", "area": area} if area else {"scope": "step"})), None)
 
     def areas(self):
         """The plan's areas with their units, and any gone from the plan whose last check failed."""
@@ -321,7 +350,7 @@ class Run:
                 return str(path)
 
     def execute(self, setting, cwd, log, limit=None, **variables):
-        """Run one of the project's commands. Returns whether it passed and the seconds it took."""
+        """Return whether a project command passed, its seconds and whether it timed out."""
         variables["SHIP_STATE"] = state_dir()
         if self.settings["tmp"]:
             variables["TMPDIR"] = Path(self.repo, self.settings["tmp"]).resolve()
@@ -331,7 +360,7 @@ class Run:
         code, seconds = run_command(command, cwd, self.dir / log, variables, self.lock, limit)
         if code in (126, 127):
             raise Refused("`%s` (`%s` in ship.toml) could not be run.\n%s" % (command, setting, self.tail(log)), code=BROKEN)
-        return code == 0, seconds
+        return code == 0, seconds, code is None
 
     def tail(self, log, lines=15):
         with open(self.dir / log, "rb") as output:
@@ -339,15 +368,32 @@ class Run:
             end = output.read().decode(errors="replace").splitlines()[-lines:]
         return "\n".join(["Log: %s" % (self.dir / log), *("  " + line for line in end)])
 
-    def prepare_checkout(self, purpose, log, retry, commit=None):
+    def disk_low(self):
+        path = Path(self.repo, self.settings["checkouts"]).resolve()
+        mount = next(p for p in (path, *path.parents) if p.is_dir())
+        return shutil.disk_usage(mount).free < self.settings["min_free_mb"] * 1024**2
+
+    def prepare_checkout(self, purpose, log, retry, commit=None, path=None):
         """A new checkout with the project's setup done, at the branch tip or another commit. For a unit, a `check` or the `lead`."""
         name = "%s-%s-%s" % (self.id, purpose, secrets.token_hex(8))
-        path = Path(self.repo, self.settings["checkouts"]).resolve() / name
+        path = path or Path(self.repo, self.settings["checkouts"]).resolve() / name
         self.record({"event": "checkout_added", "checkout": str(path), "for": purpose})
         try:
             add_checkout(self.repo, path, commit or self.tip, self.lock)
             if self.settings["setup"] and not self.execute("setup", path, log, SHIP_SOURCE=self.repo)[0]:
                 raise Refused("The project's setup failed in a new checkout, which is removed again.\n" + self.tail(log), retry, BROKEN)
+            if purpose.startswith("U") and (settings := self.settings["builder_settings"]):
+                target = path / ".claude/settings.local.json"
+                if target.parent.is_symlink() or git(path, "check-ignore", "--", str(target), check=False) is None:
+                    raise Refused("The builder settings destination must be ignored and in the unit checkout.", code=BROKEN)
+                source = Path(self.repo, settings).read_text(encoding="utf-8")
+                try:
+                    configured = json.loads(source)
+                except ValueError:
+                    configured = None
+                if not isinstance(configured, dict):
+                    raise Refused("The builder settings must be a JSON object.", code=BROKEN)
+                write_file(private_dir(target.parent) / target.name, source)
         except BaseException:
             self.discard(path)
             raise
@@ -360,10 +406,11 @@ class Run:
             print("The checkout %s could not be removed: %s" % (path, error), file=sys.stderr)
 
     def discard_interrupted(self, purpose):
-        """Remove what killed attempts left: of a `check`, the `lead` or a `unit`. The caller holds the lock they ran under."""
-        given = {e["checkout"] for e in self.of("unit_opened")}
-        for e in self.of("checkout_added"):
-            if purpose == (e["for"] if e["for"] in ("check", "lead") else "unit") and e["checkout"] not in given and Path(e["checkout"]).exists():
+        """Remove what killed attempts left. The caller holds the lock they ran under."""
+        latest = {e["checkout"]: e for e in self.events if e["event"] in ("checkout_added", "unit_opened")}
+        for e in latest.values():
+            kind = e.get("for", "")
+            if e["event"] == "checkout_added" and purpose == (kind if kind in ("check", "lead") or kind.startswith("beside-") else "unit") and Path(e["checkout"]).exists():
                 self.discard(e["checkout"])
 
 

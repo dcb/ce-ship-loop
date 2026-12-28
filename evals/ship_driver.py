@@ -70,7 +70,9 @@ class ShipDriver:
         self.edits += 1
         for path in self.paths if what == "build" else self.paths[:1]:
             (self.checkout / path).parent.mkdir(exist_ok=True)
-            (self.checkout / path).write_text("%s %d\n" % (what, self.edits))
+            change = "%s %d\n" % (what, self.edits)
+            # A change in the recorded post-review edit cases needs a new review, even with Ship's small-edit allowance.
+            (self.checkout / path).write_text(change * (101 if what == "after-clean" else 1))
         return {"code": 0}
 
     def review(self, replace=None):

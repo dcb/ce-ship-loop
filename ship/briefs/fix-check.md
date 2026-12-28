@@ -1,6 +1,9 @@
 # Review {{review}} of {{unit}}: a check of what changed
 
 You did not write this code. The unit has had its full review, so you read what changed since, and not the whole unit again.
+@when database|security|usability
+Focus on {{role}} and use the relevant checks in `{{checklist}}`.
+@end
 @when last
 The findings below were still open after the checks of the fixes, so the lead chose a way out: **{{exit}}**. This is the last check. If a blocking
 finding stays open, the unit is set aside.
@@ -26,6 +29,7 @@ unit's work got in the way.
   empty if only the plan changed: then read the code each finding names as it stands.
 @end
 - The code around it in the checkout `{{checkout}}`: what calls the changed code, what it calls, and every other place with the same pattern.
+- What the plan says elsewhere: `git show {{branch}}:{{plan_path}}`. The copy in the checkout can be older.
 - If you need it to judge a fix, the unit's whole change: `git -C {{checkout}} diff {{base}} {{change}} -- PATH`.
 - The project's own rules, such as `AGENTS.md` or `CLAUDE.md` at the top of the checkout.
 @when generated
@@ -121,6 +125,8 @@ defect.
 {{submit}}
 ```
 
-If it is not accepted, the answer says what to correct. The key works once. Give it to nobody, and write it in no file.
+If Ship refuses the submission, correct what it identifies and submit again with the same key. The key covers this review.
+A second result may add findings. The earlier answers stay on record. Keep the key private. If Ship supplies a key file,
+leave the key there.
 
 3. End with two or three sentences: what is still open, and the worst new finding. The details are in the file.

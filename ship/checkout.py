@@ -1,6 +1,7 @@
 """Git, the project's commands, and the checkouts units and area checks work in."""
 
 import contextlib
+import json
 import os
 import re
 import secrets
@@ -43,7 +44,9 @@ def git(repo, *args, check=True, fine=(0,), index=None, text=None, lock=None):
     It ends its work also when ship is stopped or killed, because halfway it leaves its own lock and missing files. With `lock` it
     holds ship's lock until then, so that the next try waits for it."""
     environment = _environment() | ({"GIT_INDEX_FILE": index} if index else {})
-    streams = {"stdin": lock or (None if text is None else subprocess.PIPE), "stdout": subprocess.PIPE, "stderr": subprocess.PIPE}
+    locks = lock if isinstance(lock, tuple) else (lock,) if lock else ()
+    streams = {"stdin": locks[0] if locks else (None if text is None else subprocess.PIPE), "stdout": subprocess.PIPE, "stderr": subprocess.PIPE,
+               "pass_fds": tuple(handle.fileno() for handle in locks)}
     command = ["git", "-C", str(repo), *map(str, args)]
     process = subprocess.Popen(command, **streams, text=True, errors="replace", env=environment, start_new_session=True)
     try:
@@ -71,13 +74,19 @@ def repository_of(path):
 
 
 def commits(repo, base, tip):
-    """Commits after base, oldest first, with the units each finishes and the unit contracts it commits."""
+    """Commits after base, oldest first, with the units each finishes and the unit contracts it commits.
+
+    Only the branch's own line: a merged branch brings the units of another plan, whose numbers can be the same as ours."""
     found = []
-    for entry in git(repo, "log", "--reverse", "--topo-order", "--format=%H%x1f%P%x1f%T%x1f%B%x1e", base + ".." + tip).split("\x1e"):
+    for entry in git(repo, "log", "--reverse", "--first-parent", "--format=%H%x1f%P%x1f%T%x1f%B%x1e", base + ".." + tip).split("\x1e"):
         if entry.strip():
             sha, parents, tree, message = entry.strip("\n").split("\x1f", 3)
             # Not git's own trailer reader: it only looks at the last paragraph, and real commits have the line above it.
             named = {"units": UNIT_TRAILER.findall(message), "contracts": CONTRACT_TRAILER.findall(message), "lead": "\nPlan-Lead: yes" in message}
+            if named["lead"]:
+                for field in ("edit", "repair"):
+                    if match := re.search("^Plan-" + field.title() + r": (.+)$", message, re.M):
+                        named[field] = json.loads(match[1]) if field == "repair" else match[1]
             found.append({"sha": sha, "parent": parents.split(" ")[0], "tree": tree, **named})
     return found
 

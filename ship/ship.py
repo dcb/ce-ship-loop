@@ -3,19 +3,22 @@
 
 import argparse
 import json
+import math
 import os
 import re
 import shlex
 import signal
 import sys
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
 import commit
+import pictures
 import plan as plans
 import review
 import version as versions
-from checkout import BROKEN, CHECK_FAILED, REFUSED, Refused, checkouts, git, remove_checkout, result, top_of
+from checkout import BROKEN, CHECK_FAILED, REFUSED, Refused, change_in, checkouts, git, replay, remove_checkout, result, snapshot, top_of, tree_of
 from record import Run, append, command_line, locked, open_runs, private_dir, read_settings, state_dir, write_file
 
 HERE = Path(__file__).resolve()
@@ -154,37 +157,120 @@ def list_units(args, run):
     message = "%d units can start." % len(can_start)
     if not room:
         message = "%d units are open, the most ship.toml allows. When one is finished, %d can start." % (len(run.open), len(can_start))
-    facts = {"can_start": can_start, "room": room, "open": list(run.open), "set_aside": list(run.set_aside), "waiting": waiting, "done": list(run.done)}
+    resume = {u: e["seq"] for u, e in run.set_aside.items() if e.get("after_area") and u in units and not run.why_not(u)}
+    parked = {u: e for u, e in run.set_aside.items() if e.get("owner_wait")}
+    waiting_owner = {(e["unit"], e["writer"]): e["owner_wait"] for e in run.of("exit_chosen") if e.get("owner_wait")}
+    ready = [e for e in run.events if e["event"] == "owner_repair" or
+             e["event"] == "owner_answer" and e["choice"] != "Set aside"]
+    answered = {(e.get("unit"), e["writer"]): e["question"] for e in ready}
+    resume_owner = {u: {"writer": e["writer"], "wait": answered[key]} for u, e in (parked | run.open).items()
+                    if (key := (u, e.get("writer"))) in answered and answered[key] == waiting_owner.get(key)
+                    and u in units and not run.why_not(u)}
+    sessions, claimed = {}, set()
+    for u in [*can_start, *resume]:
+        name, session = run.predecessor(u)
+        sessions[u] = session if name not in claimed else None
+        claimed.add(name)
+    facts = {"can_start": can_start, "resume": resume, "room": room, "open": list(run.open), "set_aside": list(run.set_aside),
+             "waiting": waiting, "done": list(run.done), "disk_low": run.disk_low(), "parked": list(parked),
+             "resume_owner": resume_owner,
+             "builders": {u: {"size": units[u].size, "model": units[u].builder, "pictures": units[u].pictures,
+                              "continuation": sessions[u]}
+                          for u in [*can_start, *resume]}}
     next = run.command("next", can_start[0]) if can_start and room else run.command("status")
     return result(message, next, details, **facts)
 
 
 def open_unit(args, run):
-    unit = args.unit
     with alone(run) as lock:
         run = buildable_run(args, run)
-        run.lock = lock
+        unit, run.lock = args.unit, lock
+        if args.owner_repair:
+            run.require_writer(unit, args.writer)
+            parked = run.set_aside.get(unit, {})
+            if not parked.get("owner_wait"):
+                return result("The unit is already out of the picture wait.", parked=False)
+            if ((parked["writer"], parked["owner_wait"]) != (args.writer, args.owner_repair)
+                    or parked.get("abandon_reviews") or not review.blocking(run, unit)):
+                raise Refused("This picture wait cannot be ended for repairs.", code=BROKEN)
+            key = {"unit": unit, "writer": args.writer, "question": args.owner_repair}
+            if not run.of("owner_repair", **key):
+                run.record({"event": "owner_repair", **key})
+            return result("The unit can resume for repairs.", parked=True)
+        if args.owner_answer:
+            try:
+                answer = json.loads(Path(args.owner_answer).read_text(encoding="utf-8"))
+                question, choice = answer["question"], answer["choice"]
+                if not args.writer or choice not in ("Approve", "Answer", "Set aside") or not isinstance(question, str) or not question.strip():
+                    raise ValueError("the answer needs a writer, question and valid choice")
+                if choice == "Answer" and (not isinstance(answer.get("reason"), str) or not answer["reason"].strip()):
+                    raise ValueError("Answer needs the owner's words")
+                if saved := answer.get("pictures"):
+                    root = pictures.picture_root(run, args.writer)
+                    files = pictures.picture_files(root, saved["folder"], saved["show"], True)
+                    if not 1 <= len(files) <= 5 or saved["digests"].keys() != files.keys():
+                        raise ValueError("the answer must belong to the shown pictures")
+            except (AttributeError, KeyError, TypeError, ValueError) as error:
+                raise Refused("Invalid owner answer: %s." % error, code=BROKEN) from None
+            run.require_writer(unit, args.writer)
+            parked = run.set_aside.get(unit, {})
+            if parked.get("owner_wait") and (parked["writer"], parked["owner_wait"]) != (args.writer, answer["question"]):
+                raise Refused("The answer does not belong to this unit's pending question.", code=BROKEN)
+            key = {"unit": unit, "writer": args.writer, "question": answer["question"]}
+            if not run.of("owner_answer", **key):
+                if unit and not parked.get("owner_wait") and run.open.get(unit, {}).get("writer") != args.writer:
+                    raise Refused("This workflow no longer holds the unit for an owner answer.", code=BROKEN)
+                run.record({**answer, **key, "event": "owner_answer"})
+            return result("Recorded the owner's answer.", parked=bool(parked.get("owner_wait")))
         if unit not in run.plan.units:
             raise Refused("%s has no unit %s on %s." % (run.plan_path, unit, run.branch), run.command("next"), BROKEN)
         if unit in run.done:
             raise Refused("%s is already committed (%s)." % (unit, run.done[unit][:10]), run.command("next"), BROKEN)
+        run.require_writer(unit, args.writer)
+        parked = run.set_aside.get(unit, {})
+        stopped = bool(args.builder_stopped and args.builder_stopped.strip() and not args.writer)
+        if stopped and parked.get("reason", "").startswith("Builder may still be active."):
+            run.record({"event": "exit_chosen", "unit": unit, "exit": "set-aside", "reason": args.builder_stopped.strip(),
+                        "builder_stopped": True, "abandon_reviews": True})
+        elif parked.get("reason", "").startswith("Builder may still be active.") or (args.builder_stopped is not None
+                and not (stopped and parked.get("builder_stopped") and parked["reason"] == args.builder_stopped.strip())):
+            raise Refused("The earlier builder may still be active. Keep this checkout for the coordinator.", occupied=True)
+        if parked.get("owner_wait") and parked["writer"] != args.writer:
+            raise Refused("This unit is waiting for its owner's decision.", occupied=True)
+        if args.writer and run.of("opening_ended", unit=unit, writer=args.writer):
+            raise Refused("This workflow has already ended.", code=BROKEN)
+        if args.builder_reused is not None:
+            if not args.writer or unit not in run.open:
+                raise Refused("Only the workflow holding an open unit may record its builder.", code=BROKEN)
+            reused = args.builder_reused == "yes"
+            if not run.of("builder_started", unit=unit, writer=args.writer, reused=reused):
+                run.record({"event": "builder_started", "unit": unit, "writer": args.writer, "reused": reused})
+            return result("Recorded the %s builder for %s." % ("reused" if reused else "fresh", unit))
         if unit not in run.open:
             why = run.why_not(unit)
             if why:
-                raise Refused("%s %s." % (unit, why), run.command("next"), unit=unit, why=why)
+                raise Refused("%s %s." % (unit, why), run.command("next"), unit=unit, why=why, deferred=True)
             if len(run.open) >= run.settings["open_units"]:
                 listed = ", ".join(run.open)
-                raise Refused("%d units are open, the most ship.toml allows: %s." % (len(run.open), listed), run.command("status"))
+                raise Refused("%d units are open, the most ship.toml allows: %s." % (len(run.open), listed), run.command("status"), deferred=True)
+            if run.disk_low() and not parked.get("owner_wait"):
+                raise Refused("Free disk space on the checkout filesystem before opening more units.", disk_low=True)
             remove_finished(run)
         last = next(reversed(run.of("unit_opened", unit=unit)), None)
         if not last or Path(last["checkout"]) not in checkouts(run.repo) or not Path(last["checkout"]).is_dir():
             log = run.new_file("logs", "setup-" + unit, ".log")
-            last = {"checkout": str(run.prepare_checkout(unit, log, run.command("next", unit))), "base": run.tip}
+            path = (run.predecessor(unit)[1] or {}).get("checkout") if args.continue_builder else None
+            reuse = Path(path) if path and not os.path.lexists(path) and Path(path) not in checkouts(run.repo) else None
+            last = {"checkout": str(run.prepare_checkout(unit, log, run.command("next", unit), path=reuse)), "base": run.tip}
         if last != run.open.get(unit):  # new, made again, or back from being set aside with its work
-            run.record({"event": "unit_opened", "unit": unit, "checkout": last["checkout"], "base": last["base"]})
+            event = {"event": "unit_opened", "unit": unit, "checkout": last["checkout"], "base": last["base"]}
+            run.record(event | ({"writer": args.writer} if args.writer else {}))
     planned, path = run.plan.units[unit], last["checkout"]
-    facts = {"unit": unit, "title": planned.title, "checkout": path, "base": last["base"], "text": planned.text}
-    facts |= {"requirements": {r: run.plan.definitions.get(r) for r in planned.requirements}, "design_review": planned.design_review or None}
+    set_aside = run.of("exit_chosen", unit=unit, exit="set-aside")
+    facts = {"unit": unit, "title": planned.title, "checkout": path, "base": last["base"], "text": planned.text, "instructions": str(ROOT),
+             "contract_only": planned.contract_only, "pictures": planned.pictures, "aside": set_aside[-1]["reason"] if set_aside else None}
+    facts |= {"requirements": {r: run.plan.definitions.get(r) for r in planned.requirements},
+              "core_first": planned.core_first, "core_last": review.core_status(run, unit)}
     return result("%s is open in %s." % (unit, path), "cd %s" % shlex.quote(path), unit_brief(run, unit), **facts)
 
 
@@ -193,8 +279,6 @@ def unit_brief(run, unit):
     planned = run.plan.units[unit]
     lines = ["Its checkout is %(checkout)s, started from commit %(base)s." % run.open[unit]] if unit in run.open else []
     lines.append("After the unit's commit that checkout is deleted, with every file that git ignores. Commit what must last.")
-    if planned.design_review:
-        lines.append("The plan names a design review for this unit. It comes before the build.")
     only_contract = [d for d in planned.dependencies if d not in run.done and d in run.contracts]
     if only_contract:
         lines.append("Only the contract is committed so far of: " + ", ".join(only_contract))
@@ -204,7 +288,8 @@ def unit_brief(run, unit):
 def remove_finished(run):
     """Remove the checkouts of units that are no longer open. Returns those kept because they hold work: {path: why}."""
     run.discard_interrupted("unit")
-    paths = {e["checkout"] for e in run.of("unit_opened")} - {e["checkout"] for e in run.open.values()}
+    kept = run.open.keys() | {u for u, e in run.set_aside.items() if e.get("abandon_reviews") or e.get("owner_wait")}
+    paths = {e["checkout"] for e in run.of("unit_opened")} - {run.checkout(u) for u in kept}
     reasons = {path: remove_checkout(run.repo, path, run.branch) for path in sorted(paths)}
     return {path: why for path, why in reasons.items() if why}
 
@@ -217,6 +302,55 @@ def cmd_area(args):
         run = buildable_run(args, run)
         run.lock = lock
         return run_check(run, None if args.step else args.area)
+
+
+def cmd_check_review(args):
+    run = buildable_run(args)
+    run.require_writer(args.unit, args.writer)
+    path = review.checkout_of(run, args.unit)
+    change = change_in(path, run.tip)
+    tree = tree_of(run.repo, change)
+    counted = git(run.repo, "--attr-source=" + change, "diff", "--numstat", change + "^", change, "--", *review.WRITTEN)
+    lines = sum(int(n) for row in counted.splitlines() if (n := row.split("\t")[0]).isdigit())
+    integrated, conflicts = replay(run.repo, change, run.tip)
+    planned = run.plan.units[args.unit]
+    sensitive = bool(re.search(r"^\W*(Data|Contract first)\W*:", planned.text, re.M | re.I) or
+                     re.search(r"\b(database|security)\b", planned.review, re.I) or
+                     any(git(run.repo, "diff", "--name-only", change + "^", change, "--", ":(top,glob)" + pattern)
+                         for pattern in run.settings["contract"]))
+    moved = bool((args.sync or run.settings["check_beside"]) and not conflicts and tree != integrated and commit.move_on(run, path, change, integrated))
+    if moved:
+        tree = integrated
+        change = change_in(path, run.tip)
+    pictures_changed = moved
+    if args.sync and args.tree:
+        paths = review.specialist_paths(run, "usability") or [":(top,literal)" + p for p in review.names(run.repo, change + "^", change)]
+        picture_base = git(run.repo, "merge-base", args.tree, run.tip)
+        pictures_changed = bool(paths and review.names(run.repo, picture_base, change + "^", *paths))
+    git(path, "update-ref", "refs/worktree/ship/checked", change)
+    fields = {"tree": tree, "integrated": integrated if not conflicts else "", "lines": lines,
+              "moved": moved, "pictures_changed": pictures_changed, "max_lines": run.settings["max_lines"],
+              "sensitive": sensitive, "beside": bool(run.settings["check_beside"] and not conflicts),
+              "beside_minutes": run.settings["beside_minutes"]}
+    if lines > fields["max_lines"]:
+        return result("%s has %s written lines. Split it before review." % (args.unit, lines), code=REFUSED, **fields)
+    if run.settings["check_review"]:
+        log = run.new_file("logs", "before-review-" + args.unit, ".log")
+        limit = run.settings["check_minutes"] * 60
+        ok, seconds, _ = run.execute("check_review", path, log, limit, SHIP_BASE=change + "^", SHIP_UNIT=args.unit)
+        run.record({"event": "check_run", "scope": "review", "unit": args.unit, "tree": tree,
+                    "ok": ok and snapshot(path) == tree, "seconds": seconds, "postponed": [], "log": log})
+        if not run.events[-1]["ok"]:
+            return result("The check before review failed or changed files. See %s." % (run.dir / log), code=CHECK_FAILED, **fields)
+    return result("Ready for review.", **fields)
+
+
+def cmd_review(args):
+    if args.beside:
+        return commit.check_beside(args, buildable_run)
+    if args.pictures:
+        return pictures.changed(args, buildable_run(args))
+    return cmd_check_review(args) if args.check else review.ask(args, open_run if args.writer and args.exit == "set-aside" else buildable_run)
 
 
 def run_check(run, area):
@@ -242,11 +376,14 @@ def run_check(run, area):
     path = run.prepare_checkout("check", log, again)
     closed, kept = False, {}
     try:
-        ok, seconds = run.execute(setting, path, log, SHIP_BASE=first, SHIP_POSTPONED_IN=given, **variables)
+        ok, seconds, _ = run.execute(setting, path, log, SHIP_BASE=first, SHIP_POSTPONED_IN=given, **variables)
         check = {"event": "check_run", "scope": "area" if area else "step", "area": area, "commit": run.tip}
         check |= {"tree": git(run.repo, "rev-parse", run.tip + "^{tree}"), "ok": ok, "seconds": seconds}
         check |= {"postponed": lines, "covers": [c["seq"] for c in checks], "log": log}
-        if area or not ok:
+        if area:
+            with locked(run.dir / "land.lock", "A commit is landing before the area result can be recorded."):
+                Run(run.id).record(check)
+        elif not ok:
             run.record(check)
         else:
             with alone(run):
@@ -269,6 +406,8 @@ def run_check(run, area):
 
 def cmd_status(args):
     run = current_run(args)
+    if args.unit_times:
+        return record_unit_times(args, run)
     if args.close is not None:
         return close(args, run)
     if args.unit:
@@ -299,13 +438,20 @@ def cmd_status(args):
     details += ["", "Postponed tests, still to run:"] + ["  " + line for line in postponed] if postponed else []
     progress = (run.id, run.branch, len(run.done.keys() & plan.units), len(plan.units), len(run.open), run.minutes())
     message = "Run %s on %s: %d of %d units committed, %d open, %s test minutes." % progress
+    repairs = [c["repair"] for c in run.commits if "repair" in c]
     return result(
         message + (" Closed: %s." % run.closed if run.closed is not None else ""),
         next((command for _, command in steps if command), None),
         details,
-        **{"run": run.id, "plan": run.plan_path, "branch": run.branch, "version": run.version, "base": run.base, "closed": run.closed},
+        **{"run": run.id, "plan": run.plan_path, "branch": run.branch, "version": run.version, "workflow_protocol": 1,
+           "base": run.base, "closed": run.closed},
         **{"problems": plan.problems, "done": run.done, "contracts": run.contracts, "units": units, "areas": states},
-        **{"postponed": postponed, "minutes": run.minutes(), "instructions": str(ROOT), "edited": edited},
+        **{"postponed": postponed, "minutes": run.minutes(), "instructions": str(ROOT), "edited": edited,
+           "step_ready": not run.why_no_step(), "repairs": dict(Counter(area for area, _ in repairs)),
+           "repair_pending": [area for area, units in repairs if set(units) - run.done.keys()],
+           "area_revisions": {a: max((run.done[u] for u in us if u in run.done), key=run.position, default=run.base)
+                              for a, us in (areas | {"": plan.units}).items()},
+           "tip": run.tip},
         to_do=[{"what": text, "command": command} for text, command in steps],
     )
 
@@ -317,8 +463,26 @@ def about(run, unit):
     blocking = [f for f in findings if f["blocks"]]
     entry = {"unit": unit, "title": run.plan.units[unit].title if unit in run.plan.units else "(no longer in the plan)"}
     entry |= {"state": "set aside" if unit in run.set_aside else "open", "since": event.get("at"), "reason": event.get("reason")}
+    if event.get("writer"):
+        entry["writer"] = event["writer"]
+    if (reused := run.builder_reused(unit)) is not None:
+        entry["builder_reused"] = reused
     entry |= {"checkout": opened[-1]["checkout"] if opened else None, "minutes": run.minutes(unit)}
     return entry | {"blocking": blocking, "other_findings": len(findings) - len(blocking)}
+
+
+def record_unit_times(args, run):
+    minutes = json.loads(Path(args.unit_times).read_text(encoding="utf-8"))
+    if not args.unit or not args.writer or not isinstance(minutes, dict) or set(minutes) != {"build", "review", "beside", "owner", "core"}:
+        raise Refused("Unit times need a unit, workflow writer and the phase times.", code=BROKEN)
+    if any(type(n) not in (int, float) or not math.isfinite(n) or n < 0 for n in minutes.values()):
+        raise Refused("Unit times must be finite nonnegative minutes.", code=BROKEN)
+    with locked(run.dir / "unit-times.lock", "Another workflow is recording its unit times."):
+        run = current_run(args)
+        key = {"unit": args.unit, "writer": args.writer}
+        if run.of("unit_opened", **key) and not run.of("unit_times", **key):
+            run.record({"event": "unit_times", **key, "minutes": minutes, "core_answers": [e["answer"] for e in run.of("core_reviewed", **key)]})
+    return result("Unit times recorded.")
 
 
 def one_unit(args, run):
@@ -337,7 +501,10 @@ def one_unit(args, run):
     found = run.findings(unit)
     text = unit_brief(run, unit) if unit in run.plan.units else []
     details = ["", "## Open findings", "", *map(review.describe, found)] if found else []
-    return result("%s %s." % (unit, what), None, [*text, *details], **entry, findings=found, text="\n".join(text))
+    pending = {r.number: r.waiting for contract in (False, True) for r in review.rounds(run, unit, contract) if r.waiting}
+    offered = review.after_blocking(run, unit)[1] if entry["blocking"] and not pending else []
+    return result("%s %s." % (unit, what), None, [*text, *details], **entry, findings=found, text="\n".join(text),
+                  pending=pending, offered=offered, contract_blocking=review.blocking(run, unit, contract=True), workflow_protocol=1)
 
 
 def what_next(run, states):
@@ -375,6 +542,8 @@ def close(args, run):
         raise Refused("Say after --close why the run ends.", code=BROKEN)
     with alone(run):
         run = open_run(args, run)
+        if any(e.get("writer") for e in run.open.values()):
+            raise Refused("Cancel or finish the active workflows before closing this run.")
         run.record({"event": "run_closed", "reason": args.close})
         kept = remove_finished(run)
     kept |= {e["checkout"]: "%s was not finished" % unit for unit, e in run.open.items()}
@@ -401,6 +570,7 @@ def parser():
     top = Parser(prog="ship", description="Build a plan unit by unit, with every step on the record.")
     top.add_argument("--run", help="the run to use; needed only when several are open in this repository")
     top.add_argument("--json", action="store_true", help="print one JSON object")
+    top.add_argument("--writer", help="the workflow that holds this unit's checkout")
     commands = top.add_subparsers(dest="command", required=True, metavar="COMMAND", parser_class=Parser)
 
     def add(name, function, text):
@@ -413,16 +583,34 @@ def parser():
     start.add_argument("plan", metavar="PLAN")
     start.add_argument("--branch", help="the build branch; default: `branch` in ship.toml")
     start.add_argument("--base", metavar="COMMIT", help="where the run starts; units committed after it count as done; default: the branch tip")
-    unit = add("next", lambda args: (open_unit if args.unit else list_units)(args, buildable_run(args)), "list what can start, or open a unit")
+    unit = add("next", lambda args: (open_unit if args.unit or args.builder_reused or args.owner_answer else list_units)(args, buildable_run(args)),
+               "list what can start, or open a unit")
     unit.add_argument("unit", metavar="UNIT", nargs="?", help="make this unit's checkout and print its plan text")
-    asked = add("review", lambda args: review.ask(args, buildable_run), "write the briefs and keys for the review a unit needs, or choose a way out")
+    unit.add_argument("--builder-reused", choices=("yes", "no"), help="record the active workflow's builder")
+    unit.add_argument("--continue-builder", action="store_true", help="reuse the predecessor's freed checkout path")
+    unit.add_argument("--owner-answer", help="record the authenticated answer from this workflow")
+    unit.add_argument("--owner-repair", help="resume a parked picture unit with new blocking findings")
+    unit.add_argument("--builder-stopped", metavar="REASON", help="confirm the previous builder has stopped and retake its checkout")
+    asked = add("review", cmd_review, "check a unit, write its review briefs and keys, or choose a way out")
     asked.add_argument("unit", metavar="UNIT")
+    asked.add_argument("--check", action="store_true", help="check the unit's size and run the project's quick check")
+    asked.add_argument("--core", nargs="?", const="", metavar="FILE", help="show the core snapshot or record its answer from FILE")
+    asked.add_argument("--beside", action="store_true", help="run the wide check on the checked review tree")
+    asked.add_argument("--pictures", metavar="FILE", help="compare selected pictures with the previous selection")
+    asked.add_argument("--sync", action="store_true", help="with --check, move a conflict-free change onto the integration tip")
     asked.add_argument("--contract", action="store_true", help="review only the unit's contract, before the rest is built")
     asked.add_argument("--replace", metavar="ROLE", help="ask again for a reviewer that is gone; its key stops counting")
     asked.add_argument("--exit", choices=review.WAYS, help="what happens when the fix checks are used up")
     asked.add_argument("--reason", help="why, for the record; with --exit")
+    asked.add_argument("--after-area", action="store_true", help="offer this set-aside unit again when its area dependency passes")
+    asked.add_argument("--owner-wait", help="park the unit for the current workflow while its owner decides")
+    asked.add_argument("--keep-review", action="store_true", help="park after concurrent review work, unless the owner already answered")
+    asked.add_argument("--ticket", help="identify a workflow request for a review")
+    asked.add_argument("--tree", help="only ask for this checked tree")
     submitted = add("submit", lambda args: review.submit(args, open_run), "hand in a reviewer's own result")
-    submitted.add_argument("--key", required=True, help="the key this reviewer was given")
+    credentials = submitted.add_mutually_exclusive_group(required=True)
+    credentials.add_argument("--key", help="the key this reviewer was given")
+    credentials.add_argument("--key-file", help="read the review key from its private file")
     submitted.add_argument("file", metavar="FILE", help="the result, CONTRACT.md section 4")
     committed = add("commit", lambda args: commit.commit(args, open_run if args.lead else buildable_run), "rebase, check and commit a unit, its contract, or files of the lead")
     committed.add_argument("what", metavar="UNIT|PATH", nargs="*")
@@ -430,12 +618,20 @@ def parser():
     committed.add_argument("--contract", action="store_true", help="commit only the unit's contract; the unit stays open")
     committed.add_argument("--lead", action="store_true", help="commit named plan, status or process files")
     committed.add_argument("--reason", help="why, with --lead")
+    committed.add_argument("--review-tree", help="only commit this checked worktree")
+    committed.add_argument("--pictured-tree", help="only land this approved integrated tree")
+    committed.add_argument("--builder-session", nargs=3, metavar=("THREAD", "MODEL", "ROUNDS"), help="record a short builder session")
+    committed.add_argument("--plan-edit", help="apply the exact before and after text in this JSON file to the plan")
+    committed.add_argument("--plan-unit", help="the unit a plan decision may change while open")
+    committed.add_argument("--repair-area", help="add repairs in this area, or an empty string for the step")
     area = add("area", cmd_area, "run the check of a finished area, or of the step")
     area.add_argument("area", metavar="AREA", nargs="?")
     area.add_argument("--step", action="store_true", help="the end-of-step check; when it passes the run is closed")
-    status = add("status", cmd_status, "show progress and what to do next").add_mutually_exclusive_group()
-    status.add_argument("unit", metavar="UNIT", nargs="?", help="show this unit in full: state, findings, plan text; changes nothing")
-    status.add_argument("--close", metavar="REASON", help="end a run that will not be finished")
+    status = add("status", cmd_status, "show progress and what to do next")
+    target = status.add_mutually_exclusive_group()
+    target.add_argument("unit", metavar="UNIT", nargs="?", help="show this unit in full: state, findings, plan text")
+    target.add_argument("--close", metavar="REASON", help="end a run that will not be finished")
+    status.add_argument("--unit-times", metavar="FILE", help="record phase times for this workflow's unit")
     add("upgrade", cmd_upgrade, "move the run to another installed version").add_argument("version", metavar="VERSION")
     return top
 

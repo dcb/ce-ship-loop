@@ -27,6 +27,30 @@ def ended(number):
     return not state.exists() or state.read_text().split()[2] == "Z"
 
 
+def test_additional_finding_during_check_prevents_landing(project):
+    begun, release = project.root / "begun", project.root / "release"
+    project.settings(check=f"touch '{begun}'; until [ -e '{release}' ]; do sleep 0.02; done")
+    project.commit("Slow check settings")
+    project.start()
+    path = project.open(note="candidate\n")
+    key = project.ship("review", "U1")["reviewers"][0]
+    project.submit(key, None)
+    (path / "note").write_text("new candidate\n")
+    newer = project.ship("review", "U1", "--ticket", "newer")["reviewers"][0]
+    project.submit({"key": Path(newer["key_file"]).read_text().strip()})
+    landing = begin(project, "commit", "U1", "--message-file", project.message())
+    try:
+        wait_for(begun.exists)
+        project.submit(key, "requirement")
+    finally:
+        release.touch()
+        landing.communicate(timeout=10)
+    assert landing.returncode == 1
+    assert (path / "note").read_text() == "new candidate\n"
+    assert [f["id"] for f in project.ship("status", "U1")["blocking"]] == ["R1-lead-2"]
+    assert not project.events("unit_committed")
+
+
 def test_what_is_reviewed_and_checked_is_what_is_committed(project):
     project.settings(check="git status --short > ../seen; test -x run.sh && test -L link && test ! -e old && test -e kept.log")
     project.commit("start", {"old": "gone", "moved": "same\n" * 9, ".gitignore": "*.log\n", ".gitattributes": "*.gen linguist-generated\n"})
@@ -59,7 +83,7 @@ def test_what_is_reviewed_and_checked_is_what_is_committed(project):
     assert not path.exists(), "it holds nothing of its own any more"
 
 
-def test_each_refusal_says_what_is_missing(project):
+def test_each_refusal_says_what_is_missing(project, every_edit_is_read):
     project.settings(check="test ! -e broken")
     project.commit("settings")
     project.start()
@@ -100,7 +124,7 @@ def test_postponed_tests_do_not_hold_the_commit_and_go_to_the_area_check(project
     assert project.ship("area", "orders")["postponed"] == ["slow menu", "slow oven"]
 
 
-def test_a_clean_rebase_keeps_the_review_and_repeats_the_check(project):
+def test_a_clean_rebase_keeps_the_review_and_repeats_the_check(project, every_edit_is_read):
     project.settings(check="ls > ../seen; echo x >> ../runs; test ! -e stop", open_units=3)
     project.commit("settings", {"page": "1\n2\n3\n4\n5\n6\n7\n8\n9\n"})
     project.start()
@@ -127,7 +151,7 @@ def test_a_clean_rebase_keeps_the_review_and_repeats_the_check(project):
     assert project.git("status", "--short") == "M other\n?? untracked" and (project.repo / "page").read_text().startswith("one")
 
 
-def test_a_conflict_is_brought_into_the_checkout_and_its_resolution_reviewed(project):
+def test_a_conflict_is_brought_into_the_checkout_and_its_resolution_reviewed(project, every_edit_is_read):
     project.commit("page", {"page": "1\n2\n"})
     project.start()
     path = ready(project, page="unit\n2\n", other_py="new\n")
@@ -146,7 +170,7 @@ def test_a_conflict_is_brought_into_the_checkout_and_its_resolution_reviewed(pro
     assert project.git("show", "main:page") == "main and unit\n2"
 
 
-def test_keeping_a_file_that_was_deleted_meanwhile_is_read_too(project):
+def test_keeping_a_file_that_was_deleted_meanwhile_is_read_too(project, every_edit_is_read):
     """A conflict that leaves no marks in the file."""
     project.commit("page", {"page": "1\n"})
     project.start()
@@ -312,6 +336,23 @@ def test_a_contract_is_committed_first_and_lets_dependents_start(project):
     assert set(project.ship("status")["done"]) == {"U1"}
 
 
+def test_a_unit_that_is_only_a_contract_is_finished_with_it(project):
+    with (project.repo / "ship.toml").open("a") as out:
+        out.write(CONTRACT)
+    project.commit("settings")
+    project.start()
+    project.open(api__order="id\n")
+    project.review("U1", args=["--contract"])
+    project.land("U1", "--contract")
+    refused = project.land(code=1)
+    assert "holds nothing" in refused["message"] and project.ship("next")["done"] == []
+    plan = project.repo / "plan.md"
+    plan.write_text(plan.read_text().replace("**Area:** orders\n", "**Area:** orders\n**Kind:** contract\n", 1))
+    project.lead("plan.md")
+    listed = project.ship("next")
+    assert listed["done"] == ["U1"] and listed["open"] == [] and "U2" in listed["can_start"]
+
+
 def test_the_lead_commits_only_the_files_it_names(project):
     project.settings(check="pwd > $SHIP_STATE/where; test ! -e secret")
     project.commit("settings", {"status.md": "", "old.md": ""})
@@ -367,17 +408,6 @@ def test_a_plan_is_committed_without_a_check_so_that_a_broken_branch_can_be_repa
     project.land("U5")
     assert project.events("unit_committed")[0]["checked"] is True
     project.lead("plan.md", "status.md")
-
-
-def test_an_area_that_failed_meanwhile_holds_the_commit(project):
-    project.settings(check_area="false")
-    project.commit("settings")
-    project.start()
-    project.finish("U1")
-    project.finish("U2")
-    ready(project, "U3")
-    project.ship("area", "orders", code=3)
-    assert "waits for area orders" in project.land("U3", code=1)["message"]
 
 
 def test_a_branch_that_is_checked_out_nowhere_moves_too(project):
@@ -545,23 +575,6 @@ def test_a_unit_set_aside_during_its_check_is_not_committed(project, checking):
     assert code == 2 and "U1 is not open" in said and project.git("log", "-1", "--format=%s") == "settings"
 
 
-def test_an_area_that_fails_during_the_check_holds_the_commit(project):
-    project.settings(check="touch ../began; while [ ! -e ../go ]; do sleep 0.02; done")
-    project.commit("settings")
-    project.start()
-    project.finish("U1")
-    project.finish("U2")
-    ready(project, "U3")
-    process = begin(project, "commit", "U3", "--message-file", project.message())
-    wait_for((project.root / "units/began").exists)
-    tip = project.git("rev-parse", "main")
-    failed = {"scope": "area", "area": "orders", "commit": tip, "tree": "t", "ok": False}
-    project.append({"event": "check_run", **failed, "seconds": 1, "postponed": [], "covers": [], "log": "l"})
-    (project.root / "units/go").touch()
-    said = process.communicate()[1]
-    assert process.returncode == 1 and "waits for area orders" in said and project.git("rev-parse", "main") == tip
-
-
 def test_an_ignored_file_that_appears_during_the_check_is_not_overwritten(project):
     project.settings(check="touch ../began; while [ ! -e ../go ]; do sleep 0.02; done")
     project.commit("settings", {".gitignore": "*.local\n"})
@@ -612,7 +625,7 @@ def test_an_ignored_file_is_never_overwritten(project):
     assert "my.local" in project.land("U4", code=2)["message"] and (path / "my.local").read_text() == "the builder's\n"
 
 
-def test_a_unit_cannot_break_the_settings_or_the_plan(project):
+def test_a_unit_cannot_break_the_settings_or_the_plan(project, every_edit_is_read):
     project.start()
     path = project.open()
     (path / "ship.toml").write_text("branch = 1\n")

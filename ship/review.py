@@ -1,20 +1,22 @@
 """`ship review` and `ship submit`: which review a unit needs, its briefs and keys, and the results (CONTRACT.md, sections 4 and 7)."""
 
+import contextlib
 import hashlib
 import json
 import re
 import secrets
 import shlex
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from checkout import BROKEN, WRITTEN, Refused, change_in, git, names, replay, result, same_change
+from checkout import BROKEN, WRITTEN, Refused, change_in, git, names, replay, result, same_change, tree_of
 from record import SPECIALISTS, locked, private_dir, write_file
 
 HERE = Path(__file__).resolve().parent
 FIX_CHECKS = 2
-SMALL = 100  # changed lines after a review that no reviewer reads again, unless the unit is critical
-CHECKS = ("fix", "edit", "last")  # the kinds in which the lead reviewer reads only what changed
+SMALL = 100  # changed lines after a review that no reviewer reads again
+CHECKS = ("fix", "edit", "last")
 BLOCKS = ("requirement", "data", "cost", "security", "stuck", None)
 WAYS = ("cut", "change", "builder", "set-aside")  # what each means: ship-loop/SKILL.md
 
@@ -39,8 +41,10 @@ def rounds(run, unit, contract=False):
             asked = found.setdefault(e["review"], Round(e["review"], e["kind"], e["change"], {}, []))
             asked.reviewers.update({r["role"]: r for r in e["reviewers"]})
             asked.waiting = list(dict.fromkeys([*asked.waiting, *(r["role"] for r in e["reviewers"])]))
-        elif e["event"] == "review_submitted" and e["unit"] == unit and e["review"] in found:
+        elif e["event"] == "review_submitted" and "offset" not in e and e["unit"] == unit and e["review"] in found:
             found[e["review"]].waiting.remove(e["role"])
+        elif e["event"] == "exit_chosen" and e["unit"] == unit and e.get("abandon_reviews"):
+            found = {number: one for number, one in found.items() if not one.waiting}
     return list(found.values())
 
 
@@ -83,7 +87,7 @@ def progress(run, unit):
     found, ways = blocking(run, unit), after_blocking(run, unit)[1]
     if found and ways:  # asking for the review lists the commands
         return "has %s. The lead chooses %s" % (still_open(found), " or ".join(ways)), "", run.command("review", unit)
-    built = any(r.kind != "design" for r in rounds(run, unit))
+    built = bool(rounds(run, unit))
     state = still_open(found) if found else "reviewed, not committed" if built else "being built"
     return "is open (%s)" % state, ". Only if its builder is gone, a new one gets: " + run.command("next", unit), None
 
@@ -124,9 +128,49 @@ def checkout_of(run, unit):
     return path
 
 
-def need(run, unit, now, contract=False):
+def core_status(run, unit):
+    seen = run.of("core_reviewed", unit=unit, core=run.plan.units[unit].core_first)
+    return seen[-1] if seen else {}
+
+
+def look_at_core(run, args):
+    unit, path = args.unit, checkout_of(run, args.unit)
+    core = run.plan.units[unit].core_first
+    if not core:
+        raise Refused("%s has no Core first field." % unit)
+    last = core_status(run, unit)
+    change = change_in(path, run.tip)
+    plan = "\n".join(run.says(unit))
+    candidate = {"core": core, "round": last.get("round", 0) + 1, "tree": tree_of(run.repo, change), "plan": sha256(plan)}
+    ref = "refs/worktree/ship/core-%d" % candidate["round"]
+    if args.core:
+        reply = json.loads(Path(args.core).read_text(encoding="utf-8"))
+        if not isinstance(reply, dict):
+            raise Refused("Give a core answer as a JSON object.", code=BROKEN)
+        answer, reason = reply.get("answer"), reply.get("reason")
+        if answer not in ("go on", "other way") or not isinstance(reason, str) or not reason.strip():
+            raise Refused("Give go on or other way and a reason.", code=BROKEN)
+        if last and all(last.get(key) == reply.get(key) for key in (*candidate, "answer", "reason")):
+            return result("The core answer is already recorded.")
+        if (any(reply.get(key) != value for key, value in candidate.items()) or
+                git(path, "rev-parse", "--verify", ref + "^{tree}", check=False) != candidate["tree"]):
+            raise Refused("The core or its plan changed since the reader took it up.")
+    if last.get("answer") == "go on" or candidate["round"] > 2:
+        raise Refused("The core has already been approved or has had both looks.")
+    if candidate["tree"] == tree_of(run.repo, change + "^"):
+        raise Refused("Build the working core and its test first.")
+    if args.core:
+        run.record({"event": "core_reviewed", "unit": unit, "writer": args.writer, **candidate, "answer": answer, "reason": reason})
+        return result("Recorded the core answer.")
+    git(path, "update-ref", ref, change)
+    return result("The core is ready for its reader.", change=change, text=plan, **candidate)
+
+
+def need(run, unit, now, contract=False, strict=False):
     """What a change needs before its commit, for `ship review` and `ship commit` alike: the kind of the review that is
     due, or None, then why, and fields. The lead's `commands` are among them. Without a why its review is finished."""
+    if run.plan.units[unit].core_first and core_status(run, unit).get("answer") != "go on":
+        return "core", unit + " needs a go-on answer to its core review", {}
     asked = rounds(run, unit, contract)
     last = asked[-1] if asked else None
     if last and last.waiting:
@@ -135,20 +179,15 @@ def need(run, unit, now, contract=False):
     kinds = [r.kind for r in asked]
     if contract:
         require_contract_only(run, unit, now)
-    elif not kinds and run.plan.units[unit].design_review:
-        return "design", unit + " has not had its design review", {}
-    elif names(run.repo, now + "^", now, ":(top,literal)DESIGN-%s.md" % unit):
-        delete = shlex.join(["rm", "%s/DESIGN-%s.md" % (run.open[unit]["checkout"], unit)])
-        raise Refused("The design note is still in the change. Its review is over, so delete it.", delete)
     what, due = "The contract of " * contract + unit, "contract" if contract else "edit"
     if "full" not in kinds and not (contract and kinds):
         return "contract" if contract else "full", what + " has not been reviewed", {}
     found = blocking(run, unit, contract)
-    seen = same_change(run.repo, last.change, now, *() if found else WRITTEN)
-    if not seen and not contract and needs_no_reader(run, unit, asked, found, now):
+    seen = same_change(run.repo, last.change, now, *() if found or strict else WRITTEN)
+    if not seen and not contract and not strict and needs_no_reader(run, unit, asked, found, now):
         return None, "", {}
     if not found:
-        return (None, "", {}) if seen else (due, what + " changed since its last review", {})
+        return (None, "", {}) if seen and (not strict or same_plan(run, unit, last)) else (due, what + " changed since its last review", {})
     due, ways = (due, []) if contract else after_blocking(run, unit)
     if ways:
         commands = [way_command(run, unit, way, found) for way in ways]
@@ -167,7 +206,8 @@ def needs_no_reader(run, unit, asked, found, now):
     if found and (unread or last.kind != "fix" or after_blocking(run, unit)[0] == "last") or specialists(run, asked, now):
         return False
     before, contract = replay(run.repo, last.change, now + "^")[0], [":(top,glob)" + path for path in run.settings["contract"]]
-    if re.search(r"^\W*(Critical\W*:|Kind\W*:\W*contract)", run.says(unit)[0], re.M | re.I) or contract and names(run.repo, before, now, *contract):
+    if found and (re.search(r"^\W*(Critical\W*:|Kind\W*:\W*contract)", run.says(unit)[0], re.M | re.I)
+                  or contract and names(run.repo, before, now, *contract)):
         return False
     counted = git(run.repo, "--attr-source=" + now, "diff", "--numstat", "--no-renames", before, now, "--", *WRITTEN)
     return bool(found) <= sum(int(n) for line in counted.splitlines() for n in line.split("\t")[:2] if n.isdigit()) <= SMALL
@@ -197,15 +237,59 @@ def ask(args, look):
     run = look(args)
     if any(Path.cwd().is_relative_to(e["checkout"]) for e in run.of("checkout_added")):
         raise Refused("Only the lead asks for reviews, and from its own checkout. Tell it where %s stands." % args.unit)
-    with locked(run.dir / "review.lock", "Another review command of this run is running."):
+    unit, writer, way = args.unit, args.writer, args.exit
+    with contextlib.ExitStack() as locks:
+        if writer and way == "set-aside":
+            locks.enter_context(locked(run.dir / "land.lock", "Waiting for any in-flight commit to finish before setting the unit aside."))
+            locks.enter_context(locked(run.dir / "run.lock", "The checkout is being opened."))
+        locks.enter_context(locked(run.dir / "review.lock", "Another review command of this run is running."))
         run = look(args, run)
-        if args.exit:
-            return take_way_out(run, args.unit, args.exit, " ".join((args.reason or "").split()))
-        return ask_for_review(run, args.unit, args.contract, args.replace)
+        if writer and way == "set-aside" and run.open.get(unit, {}).get("writer") != writer:
+            parked = run.set_aside.get(unit, {})
+            if parked.get("owner_wait") and parked["writer"] == writer:
+                if parked["owner_wait"] == args.owner_wait:
+                    return result("The unit is already waiting for this answer.")
+                run.record({"event": "exit_chosen", "unit": unit, "exit": way, "reason": args.reason,
+                            "abandon_reviews": True})
+            if not run.of("opening_ended", unit=unit, writer=writer):
+                run.record({"event": "opening_ended", "unit": unit, "writer": writer})
+            return result("This workflow no longer holds the unit.")
+        run.require_writer(unit, writer)
+        if args.core is not None:
+            return look_at_core(run, args)
+        if args.keep_review and (way != "set-aside" or not args.owner_wait or not writer):
+            raise Refused("Keeping the review requires a workflow parking for an owner answer.", code=BROKEN)
+        if not way:
+            return ask_for_review(run, unit, args.contract, args.replace, args.ticket, args.tree)
+        if args.keep_review and run.of("owner_answer", unit=unit, writer=writer, question=args.owner_wait):
+            return result("The owner already answered.")
+        if args.keep_review and blocking(run, unit):
+            return result("The unit needs repairs before parking.", needs_repair=True)
+        abandon = bool(writer and way == "set-aside" and not args.keep_review)
+        answer = take_way_out(run, unit, way, " ".join((args.reason or "").split()), abandon, args.after_area, args.owner_wait, writer)
+        if abandon:
+            drop_keys(run, unit)
+        return answer
 
 
-def ask_for_review(run, unit, contract, replace):
+def drop_keys(run, unit, contract=False):
+    for event in run.of("review_asked", unit=unit):
+        if not contract or event["kind"] == "contract":
+            for item in event["reviewers"]:
+                if item.get("key_file"):
+                    (run.dir / item["key_file"]).unlink(missing_ok=True)
+
+
+def ask_for_review(run, unit, contract, replace, ticket=None, tree=None):
     path, asked = checkout_of(run, unit), rounds(run, unit, contract)
+    if ticket:
+        recorded = run.of("review_asked", unit=unit, ticket=ticket)
+        if recorded:
+            event = recorded[-1]
+            one = next(r for r in asked if r.number == event["review"])
+            pending = [{"role": role, "brief": str(run.dir / one.reviewers[role]["brief"]),
+                        "key_file": str(run.dir / one.reviewers[role]["key_file"])} for role in one.waiting]
+            return result("Review R%d is on record." % one.number, review=one.number, kind=one.kind, reviewers=pending)
     if replace:
         if not asked or replace not in asked[-1].waiting:
             raise Refused("No review of %s waits for a result of %s." % (unit, replace), run.command("status"))
@@ -213,38 +297,66 @@ def ask_for_review(run, unit, contract, replace):
         now, number, kind, roles = again.change, again.number, again.kind, [replace]
     else:
         now = change_in(path, run.tip)
-        kind, why, fields = need(run, unit, now, contract)
+        if tree and git(run.repo, "rev-parse", now + "^{tree}") != tree:
+            raise Refused("The checkout changed after the check before review. Check it again.")
+        kind, why, fields = need(run, unit, now, contract, strict=bool(ticket))
+        if kind == "core":
+            raise Refused(why + ".", run.command("review", unit, "--core"))
         if not kind:
             why = (why or "%s needs no further review, so its builder can commit it" % unit) + "."
+            if ticket and not fields:
+                return result(why, reviewers=[])
             if "commands" in fields:
                 hint = "Only if that reviewer is gone, ask again:" if "waiting" in fields else "The lead chooses:"
                 why = "\n  ".join([why + " " + hint, *fields["commands"]])
             raise Refused(why, fields["commands"][0] if fields.get("offered") == ["set-aside"] else None, **fields)
-        number = 1 + max((r.number for r in rounds(run, unit) + rounds(run, unit, contract=True)), default=0)
+        number = 1 + max((e["review"] for e in run.of("review_asked", unit=unit)), default=0)
         if kind in ("full", "contract") and not names(run.repo, now + "^", now):
             raise Refused("The checkout of %s holds no change yet: %s" % (unit, path), run.command("status"))
-        roles = ["lead", *(specialists(run, asked, now) if kind not in ("design", "contract") else [])]
+        seen = sorted([*asked, *rounds(run, unit, not contract)], key=lambda r: r.number) if ticket else asked
+        repair = replay(run.repo, asked[-1].change, now + "^")[0] if asked and kind in (*CHECKS, "contract") else None
+        roles = ["lead", *(specialists(run, seen, now, repeat=bool(ticket), since=repair) if ticket or kind != "contract" else [])]
+        if ticket and kind in ("full", "contract"):
+            extra = re.findall(r"\b(database|security|usability)\b", run.plan.units[unit].review.lower())
+            roles = list(dict.fromkeys([*roles, *(r for r in extra if specialist_changed(run, seen, now, r))]))
+    before = asked[-1] if asked and kind in (*CHECKS, "contract") else None
     reviewers, started = [], []
     for role in roles:
-        before = asked[-1] if role == "lead" and kind in CHECKS else None
-        brief, diff = write_brief(run, unit, number, "full" if role != "lead" else kind, role, path, now, before)
+        brief, diff = write_brief(run, unit, number, kind if role == "lead" or before else "full", role, path, now, before)
         key = secrets.token_hex(16)
         reviewers.append({"role": role, "key_sha256": sha256(key), "brief": brief})
         started.append({"role": role, "brief": str(run.dir / brief), "diff": str(run.dir / diff), "key": key})
+        if ticket:
+            relative = "keys/%s-R%d-%s" % (unit, number, role)
+            write_file(private_dir(run.dir / "keys").parent / relative, key + "\n")
+            reviewers[-1]["key_file"] = relative
+            started[-1]["key_file"] = str(run.dir / relative)
+            del started[-1]["key"]
     git(path, "update-ref", "refs/worktree/ship/R%d" % number, now)  # so that git keeps it as long as the checkout
     event = {"event": "review_asked", "unit": unit, "review": number, "kind": kind, "change": now, "reviewers": reviewers}
-    run.record(event | ({"replaces": replace} if replace else {}))
+    run.record(event | ({"replaces": replace} if replace else {}) | ({"ticket": ticket} if ticket else {}))
+    if ticket:
+        return result("R%d of %s is a review of kind %s." % (number, unit, kind),
+                      unit=unit, review=number, kind=kind, reviewers=started)
     details = ["Start each reviewer in a fresh session, with this line and nothing else:"]
     details += ["  %(role)s: Read %(brief)s and do what it says. Your key: %(key)s" % r for r in started]
     message = "R%d of %s is a review of kind `%s`. The keys are shown only here." % (number, unit, kind)
     return result(message, run.command("status"), details, unit=unit, review=number, kind=kind, reviewers=started)
 
 
-def specialists(run, asked, now):
-    """The specialists whose paths the unit touches and who were not asked yet. Later ones join a fix or edit check."""
-    had, paths = {role for r in asked for role in r.reviewers}, run.settings["specialists"]
-    new = [r for r in SPECIALISTS if r not in had and paths.get(r)]  # an empty list would match every file
-    return [r for r in new if names(run.repo, now + "^", now, *(":(top,glob)" + p for p in paths[r]))]
+def specialists(run, asked, now, repeat=False, since=None):
+    return [r for r in SPECIALISTS if (paths := specialist_paths(run, r))
+            and names(run.repo, since or now + "^", now, *paths) and (since or specialist_changed(run, asked, now, r, repeat))]
+
+
+def specialist_paths(run, role):
+    return [":(top,glob)" + p for p in run.settings["specialists"].get(role, [])]
+
+
+def specialist_changed(run, asked, now, role, repeat=True):
+    past = next((r.change for r in reversed(asked) if role in r.reviewers), None)
+    paths = specialist_paths(run, role)
+    return past is None or bool(repeat and paths and not same_change(run.repo, past, now, *paths))
 
 
 def sha256(key):
@@ -291,9 +403,13 @@ def fill(name, tags, **values):
     return re.sub(r"\{\{(\w+)\}\}", lambda found: str(values[found[1]]), "\n".join(lines)) + "\n"
 
 
-def take_way_out(run, unit, way, reason):
+def take_way_out(run, unit, way, reason, abandon=False, after_area=False, owner_wait=None, writer=None):
     if not reason:
         raise Refused("Say with --reason why.", code=BROKEN)
+    last = next((e for e in reversed(run.events) if e.get("unit") == unit and e["event"] in
+                 ("unit_opened", "exit_chosen", "review_asked")), {})
+    if last.get("exit") == way and last.get("reason") == reason:
+        return result("The way out is already recorded.", unit=unit, exit=way)
     if way == "set-aside" and unit in run.open:
         message = "%s is set aside, with its work in %s. Tell the owner. `ship next %s` takes it up again." % (unit, run.open[unit]["checkout"], unit)
     else:
@@ -304,7 +420,12 @@ def take_way_out(run, unit, way, reason):
             why = "`%s` is no way out for %s now. Asking for its review shows what comes next." % (way, unit)
             raise Refused(why, run.command("review", unit), offered=ways)
         message = "The way out for %s is `%s`. One last review follows it." % (unit, way)
-    run.record({"event": "exit_chosen", "unit": unit, "exit": way, "reason": reason})
+    event = {"event": "exit_chosen", "unit": unit, "exit": way, "reason": reason}
+    if after_area:
+        event["after_area"] = True
+    if owner_wait:
+        event |= {"owner_wait": owner_wait, "writer": writer}
+    run.record(event | ({"abandon_reviews": True} if abandon else {}))
     return result(message, run.command("status"), unit=unit, exit=way)
 
 
@@ -312,21 +433,27 @@ def submit(args, look):
     run = look(args)
     with locked(run.dir / "review.lock", "Another review command of this run is running."):
         run = look(args, run)
-        digest = sha256(args.key)
+        digest = sha256(args.key if args.key else Path(args.key_file).read_text(encoding="utf-8").strip())
         asked = [(e, r["role"]) for e in run.of("review_asked") for r in e["reviewers"] if r["key_sha256"] == digest]
         if not asked:
             raise Refused("No reviewer of run %s was given this key." % run.id)
         (event, role), = asked
         unit, contract = event["unit"], event["kind"] == "contract"
-        one = next(r for r in rounds(run, unit, contract) if r.number == event["review"])
+        one = next((r for r in rounds(run, unit, contract) if r.number == event["review"]), None)
+        if one is None:
+            raise Refused("This review was closed when %s was set aside." % unit)
         name = "R%d-%s of %s" % (one.number, role, unit)
-        if role not in one.waiting:
-            raise Refused("%s was already handed in. A key is good for one result." % name)
         if one.reviewers[role]["key_sha256"] != digest:
             raise Refused("%s was asked again from another reviewer, so this key no longer counts." % name)
-        if unit not in run.open:
+        prior = run.of("review_submitted", unit=unit, review=one.number, role=role)
+        parked = run.set_aside.get(unit, {})
+        if unit not in run.open and not (prior and parked.get("owner_wait") and not parked.get("abandon_reviews")):
             raise Refused("%s is no longer open, so its reviews are over." % unit)
-        found = [f["id"] for f in to_answer(run, unit, one.number, role, contract)]
+        abandoned = any(e["seq"] > event["seq"] and e.get("abandon_reviews") for e in run.of("exit_chosen", unit=unit))
+        if prior and (len(prior) > 1 or abandoned or contract and unit in run.contracts):
+            raise Refused("%s was already handed in and cannot take additional findings." % name)
+        original = json.loads((run.dir / prior[0]["result"]).read_text(encoding="utf-8")) if prior else None
+        found = [f["id"] for f in (original.get("earlier", []) if original else to_answer(run, unit, one.number, role, contract))]
         try:
             given = json.loads(Path(args.file).read_text(encoding="utf-8"))
         except (OSError, ValueError) as error:
@@ -334,11 +461,28 @@ def submit(args, look):
         wrong = what_is_wrong(given, found)
         if wrong:
             raise Refused("Not accepted yet: %s. Correct the file and submit it again with the same key." % "; ".join(wrong), code=BROKEN, wrong=wrong)
-        stored = "results/%s-R%d-%s.json" % (unit, one.number, role)
+        if original:
+            given["findings"] = [f for f in given["findings"] if f not in original["findings"]]
+            if not given["findings"]:
+                raise Refused("%s was already handed in. There are no additional findings." % name)
+            given["earlier"] = []  # Only the first result may answer previous findings.
+        stored = "results/%s-R%d-%s%s.json" % (unit, one.number, role, "-extra" if original else "")
         write_file(private_dir(run.dir / "results").parent / stored, json.dumps(given, ensure_ascii=False, indent=1) + "\n")
         count = sum(f["blocks"] is not None for f in given["findings"])
-        run.record({"event": "review_submitted", "unit": unit, "review": one.number, "role": role, "result": stored, "blocking": count})
+        event = {"event": "review_submitted", "unit": unit, "review": one.number, "role": role, "result": stored, "blocking": count}
+        run.record(event | ({"offset": len(original["findings"])} if original else {}))
     message = "%s is on record: %d findings, %d of them blocking. Your review is done." % (name, len(given["findings"]), count)
+    if count and parked.get("owner_wait") and not parked.get("abandon_reviews"):
+        # Submit the result first. A failed wake must never erase a reviewer's finding.
+        try:
+            wake = subprocess.run(["t3", "workflow", "signal", "--run", parked["writer"],
+                                   "--wait", "repair-" + parked["owner_wait"], "true"],
+                                  cwd=run.repo, capture_output=True, timeout=10)
+            sent = wake.returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            sent = False
+        if not sent:
+            message += " The waiting workflow could not be woken. Tell the coordinator about this finding."
     return result(message, None, unit=unit, review=one.number, role=role, blocking=count)
 
 

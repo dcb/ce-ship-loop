@@ -1,5 +1,8 @@
 # Results
 
+**Version 2.6 was not replayed.** A unit of the kind `contract` whose contract was committed with `--contract` counts as finished. Before,
+nothing was left to commit, so it could not be finished at all.
+
 **Version 2.5 was not replayed.** After a clean review, a change of generated files alone needs no reader, also in a contract. With
 four contracts open at once, each one that was committed made the others generate their files again, and each time a new reviewer
 was asked to look at lines that no reviewer is shown.

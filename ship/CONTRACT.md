@@ -16,6 +16,9 @@ stops and lists them.
 | `ship start PLAN [--branch B] [--base COMMIT]` | lead | Open a run. `--base` is the run's start commit, default the branch tip |
 | `ship next [UNIT]` | lead | Without a unit: what can start, and why the rest cannot. With one, also one that was set aside: open it, make its checkout, run setup, print its plan text and the requirements it cites |
 | `ship review UNIT [--contract] [--replace ROLE]` | lead | Write the briefs for the review the unit needs now and print one key per reviewer. The tool decides which review that is. Refused inside a checkout `ship` made, because a builder must not see a reviewer's key |
+| `ship review UNIT --core [FILE]` | lead | Pin the working core for its reader or record the reader's answer from FILE |
+| `ship review UNIT --check [--sync]` | lead | Count written lines and run the project's optional quick check on the unit's checkout. With `--sync`, first move a conflict-free change onto the integration tip |
+| `ship review UNIT --beside --tree TREE` | workflow | Run the optional wide check on the checked tree in its own checkout |
 | `ship review UNIT --exit cut\|change\|builder\|set-aside --reason R` | lead | Choose the way out when both fix checks are used and a blocking finding is open: `cut`, `change` or `builder`. `set-aside` is offered once the last check has failed too. It is accepted at any time with a reason, for example to wait for an answer or for an open unit that is no longer in the plan, but never suggested before that |
 | `ship submit --key KEY FILE` | reviewer | Hand in a result (section 4) |
 | `ship commit UNIT --message-file F [--contract]` | builder | Rebase, check, commit. `--contract` commits only the unit's contract and does not finish the unit |
@@ -31,6 +34,14 @@ and `next` is `null`. A refused `ship commit` never gives a review command: it s
 review that is due, the exits `offered` or the roles it is `waiting` for as fields. Waiting for a reviewer is no step either, so `ship review`
 and `ship status` put the command that asks again into the sentence. With `--json`, stdout is one JSON object with
 `ok`, `code`, `message`, `next` and the command's own fields.
+
+Workflows pass `--writer ID` to reserve the checkout. Other writers wait until the unit lands or is set aside. Set-aside preserves work,
+ends incomplete reviews and frees the opening. `--after-area` offers ready held units under `resume` in `ship --json next`.
+`ship review --ticket ID --tree TREE` resumes an existing request without replacing a pending reviewer. It returns paths to private
+key files for `ship submit --key-file FILE RESULT`. A valid second result of the active review adds only new findings and cannot close earlier ones. Ship removes key files at landing or set-aside. A workflow commit can require
+the checked worktree via `--review-tree` and the approved integrated tree via `--pictured-tree`. It rechecks changes since review,
+including the plan text. A lead commit with `--plan-edit FILE` applies JSON `before` and `after` text to the plan under the existing
+landing lock, validates the result and leaves any other edits in the coordinator's checkout alone.
 
 `ship` refuses only these: a plan it cannot build in order; a unit whose dependencies are not committed or whose area check
 failed; a unit's code without a finished review; a commit whose required checks did not pass on that exact code. A unit beyond `open_units` waits for one
@@ -55,6 +66,12 @@ tmp = "/var/tmp/ship"                # large temporary files; optional
 contract = ["api/**", "gen/api/**"]  # all that a contract commit may hold: contracts and what is generated from them; optional
 open_units = 4
 check_minutes = 10
+check_review = ""                    # optional quick check before a workflow review
+check_beside = ""                    # optional wide check of changed parts during review
+beside_minutes = 10                  # defaults to check_minutes when omitted
+max_lines = 1500                     # written lines excluding generated files
+min_free_mb = 0                      # stop opening units below this much free space on the checkout filesystem
+builder_settings = ""                # optional path copied to the unit's ignored .claude/settings.local.json
 
 [specialists]                        # path patterns that add a reviewer
 database = ["db/**"]
@@ -83,14 +100,15 @@ being checked, with these variables. They must not call `ship`, which can be loc
 
 | Variable | Set for | Meaning |
 |---|---|---|
-| `SHIP_BASE` | all | Commit to compare with: the parent for `check`, the area's first parent for `check_area`, the run's base for `check_step` |
-| `SHIP_UNIT` | `check` | The unit, or `lead` |
+| `SHIP_BASE` | all | Commit to compare with. The candidate's parent for `check` and `check_beside`, the area's first parent for `check_area`, or the run's base for `check_step` |
+| `SHIP_UNIT` | `check`, `check_beside` | The unit, or `lead` |
 | `SHIP_AREA` | `check_area` | The area |
-| `SHIP_DEADLINE` | `check` | Unix time at which the check must have ended. One still running then is stopped with all it started, and has failed |
+| `SHIP_DEADLINE` | `check`, `check_beside` | Unix time at which the check must have ended. One still running then is stopped with all it started, and has failed |
 | `SHIP_POSTPONED_OUT` | `check` | File to write postponed checks to, one per line, in the project's own words |
 | `SHIP_POSTPONED_IN` | `check_area`, `check_step` | File with the collected lines from the units checked and from lead commits. All of them must run |
 
 Exit `0` means everything required passed. A postponed check never makes `check` fail and is never reported as passed.
+`check_beside` must pass on the landing tree. Ship also accepts its pass after a clean rebase when the unit's change is the same and none of its paths changed underneath it.
 
 ## 3. The run record
 
@@ -98,7 +116,8 @@ One repository has one state folder. The commit hook, shared by all its checkout
 another one would go unguarded.
 
 `${SHIP_STATE:-~/.local/state/ship}/runs/<run>/record.jsonl` (use an absolute path for `SHIP_STATE`): one JSON object per line, only ever appended to, each with `seq`,
-`at` (UTC) and `event`. Progress is computed from it and from the `Plan-Unit:` trailers of commits after the run's base. An
+`at` (UTC) and `event`. Progress is computed from it and from the `Plan-Unit:` trailers of commits after the run's base. Commits
+that a merge brought in do not count: another plan can use the same numbers. So the run's branch is the first parent of a merge. An
 entry counts once its line is ended, so what a crash cut short is ignored. Briefs, submitted results and check logs are files beside it, named in the events.
 
 | `event` | Fields besides the unit |
@@ -106,8 +125,10 @@ entry counts once its line is ended, so what a crash cut short is ignored. Brief
 | `run_started` | `version`, `repo`, `branch`, `base`, `plan` |
 | `checkout_added` | `checkout`, `for` (the unit, or `check`); written before the checkout is made |
 | `unit_opened` | `checkout`, `base`; written when setup is done |
+| `builder_started` | `writer`, `reused` |
+| `builder_session` | `commit`, `session`; usable once its commit finishes the unit |
 | `review_asked` | `review` (number), `kind`, `change`, `reviewers`: `[{role, key_sha256, brief}]`, `replaces` |
-| `review_submitted` | `review`, `role`, `result` (file), `blocking` (count of new blocking findings) |
+| `review_submitted` | `review`, `role`, `result` (file), `blocking` (count of new blocking findings), `offset` (prior findings, for a second result) |
 | `exit_chosen` | `exit`, `reason` |
 | `check_run` | `scope` (`unit`, `contract`, `lead`, `area`, `step`), `tree`, for a unit, contract or lead also `parent` (the commit it goes on top of), `ok`, `seconds`, `postponed` (list of lines), `log`, `why` if `ship` itself failed it (past its deadline, or files changed while it ran); for an area also `area`; for an area or step also `commit` (the commit checked) and `covers`: the `seq` of each `check_run` whose postponed lines it was given |
 | `contract_committed`, `unit_committed`, `lead_committed` | `commit`; `checked`, false for a lead commit of the plan alone, which runs no check; for a unit also `written_lines` (added lines without files that git attributes mark `linguist-generated`), `reviews` (passes, without those of its contract), `minutes` (of its checks; the project counts other test runs) |
@@ -122,7 +143,7 @@ those whose commit is in what it checked.
 What is open and what is owed comes from the record, not from the plan's present units. An open unit that is gone from the plan stays
 open until it is back in the plan and committed, or set aside. An area whose check failed stays failed when it is gone from the plan.
 
-Review `kind`: `design` (before the build, one pass, only for a unit whose plan names its own design review), `full`, `fix`, `edit` (code changed after a clean review, and it needs a reader), `contract`, `last` (after an exit was chosen). Only `fix`
+Review `kind`: `full`, `fix`, `edit` (code changed after a clean review, and it needs a reader), `contract`, `last` (after an exit was chosen). Only `fix`
 counts towards the two fix checks. `change` is a commit that holds the reviewed change, on top of the commit it was made on. After a
 clean rebase the unit's change still counts as this one. A review asked again for one role (`replaces`) keeps its number, kind and
 change, and only the newest key of a role counts.
@@ -149,9 +170,14 @@ Fields a reviewer adds are kept, but never replace those of `ship`.
 ## 5. Plan files
 
 A unit is a heading `### U<number>. Title`. Below it, `**Area:**`, `**Dependencies:**` and `**Size:**` lines are read, with or
-without a leading list dash; `**Kind:** contract` marks a contract unit and `**Design review:**` a unit that keeps its own.
+without a leading list dash. `**Kind:** contract` marks a unit that is nothing but a contract, finished also when it was committed with `--contract`.
 A field that `ship` reads may stand only once in a unit. `S<step>U<number>` names a unit of an earlier step and counts as done. A unit heading the reader does not understand, such as
 `U8a`, is refused by name.
+
+Workflow fields are `**Builder:** neon|sol|sonnet|opus: reason`, `**Pictures:** yes`, and `**Review:** database, security, usability`.
+`**Continues:** U12` can reuse a short, available session from a committed unit. Without it, that is the newest committed unit of the same
+area that the unit depends on. `**Holds:** U12, U13` makes the unit a dependency of these: for a repair that they need.
+`**Core first:**` names the working core that needs approval before the rest is built.
 
 A commit belongs to a unit through its trailer `Plan-Unit: U12`, on a line of its own anywhere in the message. A contract commit carries `Plan-Contract: U12` instead, a lead
 commit `Plan-Lead: yes` and `Plan-Reason:` with the reason. `ship` adds these lines, and takes out any the message already has. It refuses the
@@ -165,21 +191,25 @@ and, where it matters, `kind`, `offered` or `next`. Histories describe what happ
 
 ## 7. What a review and a commit look at
 
-**Which review comes next** follows from the record and the unit's checkout. The first is `design` where the plan names one, then
-`full`, whose lead reviewer answers what the design review left open. The design note, `DESIGN-U12.md` at the root of the checkout, has to be
-deleted before that. With a blocking finding open the next one is `fix`, twice at most, then the lead's choice and `last`. Without one it is
+**The working core** of a marked unit needs a `go on` answer before the full or contract review and commit. To record the answer,
+give `--core` the `core`, `round`, `tree` and `plan` fields of the pinned snapshot plus `answer` and `reason` in JSON. The answer is
+`go on` or `other way`. Ask the reader to give its reason within 150 words. Two looks at the named core lead to approval or a coordinator decision.
+
+**Which review comes next** follows from the record and the unit's checkout. The first is `full`, or `contract` for a contract that lands separately.
+With a blocking finding open the next one is `fix`, twice at most, then the lead's choice and `last`. Without one it is
 `edit` if the code changed since the last review, and none if it did not or only generated files did. None is due either, after a clean review or after a `fix`, for a change
-of up to 100 written lines since then. What that `fix` left open then stays on the record as open. A review is still due for a unit with a
-`**Critical:**` line or of `**Kind:** contract`, for a change to the paths of `contract` or to those of a specialist who has not seen the unit, for
-the first fix of a finding, and after a way out was chosen. A unit set aside after its `last` review and taken up again gets two new fix checks. A review
+of up to 100 written lines since then. What that `fix` left open then stays on the record as open. A review is still due for
+the first fix of a finding, after a way out was chosen, for a change to the paths of a specialist who has not seen the unit, and, where the last
+review was a `fix`, for a unit with a `**Critical:**` line or of `**Kind:** contract` and for a change to the paths of `contract`. A unit set aside after its `last` review and taken up again gets two new fix checks. A review
 of findings, also of a contract's, is refused while neither the code nor the unit's plan text has changed. A finding that is wrong is answered
 with a test or a comment in the code.
 
-**Specialists** join the `full` review by the paths of the change. One whose paths are first touched later joins the check of that fix or edit
-and reads the unit's whole change for its part, because nobody has. After that the lead reviewer checks its findings.
+**Specialists** join the `full` review by the paths of the change. A repair needs only the lead and the specialists whose paths the repair touches.
+Replacement readers get the same repair diff.
 
-**A dependency** is met when the unit's own commit or its contract commit is on the branch. When an area fails its check, the units that depend
-on it wait until it passes, those already open too: they can be reviewed, but not committed.
+**A dependency** is met when the unit's own commit or its contract commit is on the branch. A failed check of an
+area holds only the units that its repair names in `**Holds:**`, those already open too: they can be reviewed, but not committed. The
+check of the step needs every area to have passed.
 
 **A contract** is told from other code by its paths: all of the change must match `contract` in `ship.toml`. Other work in the checkout
 has to be put away first, and the refusal gives the command. A contract with a blocking finding gets another `contract` review. One

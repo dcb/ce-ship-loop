@@ -25,6 +25,7 @@ It works in Claude Code, Codex and Google Antigravity, also mixed, and with T3 C
 | [`ship-builder/SKILL.md`](ship-builder/SKILL.md) | The builder |
 | [`ship-plan/SKILL.md`](ship-plan/SKILL.md) | Whoever prepares the plan |
 | [`ship/checklist.md`](ship/checklist.md) | What the lead reviewer settles, and builders read before they start |
+| [`ship/simple.md`](ship/simple.md) | The simplest way, sound and fast: what every plan, unit and fix is held to |
 | [`ship-models/SKILL.md`](ship-models/SKILL.md) | Which model and account runs each role. It always takes the newest version |
 | [`root-fix/SKILL.md`](root-fix/SKILL.md) | Finding the cause of a bug together with you. Not part of a build |
 | [`ship/CONTRACT.md`](ship/CONTRACT.md) | Commands, settings, record and plan format |

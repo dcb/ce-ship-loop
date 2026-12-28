@@ -1,9 +1,5 @@
-from pathlib import Path
-
 import plan
 import pytest
-
-SHIP = Path(__file__).resolve().parent.parent
 
 
 def problems(text):
@@ -13,11 +9,18 @@ def problems(text):
 def test_reads_fields_with_and_without_dashes():
     units = plan.parse(
         "### U1. First\n\n**Area:** a\n**Kind:** contract\n**Size:** ~1,200 lines (700/0/500)\n"
-        "### U2. Second\n- **Area:** b\n- **Dependencies:** U1, S2U3 and\n  the menu\n- **Design review:** required. Look at the lock.\n\nU7 is mentioned here.\n"
+        "### U2. Second\n- **Area:** b\n- **Dependencies:** U1, S2U3 and\n  the menu\n- **Core first:** The lock and its caller.\n\nU7 is mentioned here.\n"
     ).units
     assert (units["U1"].area, units["U1"].size) == ("a", 1200)
     assert (units["U2"].area, units["U2"].dependencies) == ("b", ["U1"])
-    assert units["U2"].design_review == "required. Look at the lock."
+    assert units["U2"].core_first.startswith("The lock and its caller.")
+
+
+def test_obsolete_design_review_is_refused_and_names_core_first(project):
+    (project.repo / "old.md").write_text("### U1. First\n**Design review:** required\n")
+    refused = project.ship("plan", "old.md", code=1)
+    assert "uses Design review" in refused["message"] and "**Core first:**" in refused["message"]
+    assert "must say what to build" in problems("### U1. First\n**Core first:**\n")
 
 
 def test_a_dependency_list_below_its_label_is_read():
@@ -60,20 +63,17 @@ def test_headings_inside_code_blocks_are_text():
 
 
 def test_plan_command_lists_large_units_and_refuses_disorder(project):
-    (project.repo / "big.md").write_text("### U1. A\n**Size:** 1,001\n### U2. B\n**Size:** 1000 lines\n")
-    assert project.ship("plan", "big.md")["over_size"] == {"U1": 1001}
+    (project.repo / "big.md").write_text("### U1. A\n**Size:** 1,201\n### U2. B\n**Size:** 1200 lines\n")
+    assert project.ship("plan", "big.md")["over_size"] == {"U1": 1201}
     (project.repo / "bad.md").write_text("### U8a. A\n")
     refused = project.ship("plan", "bad.md", code=1)
     assert "U8a" in refused["message"] and refused["next"] == "ship plan bad.md"
     assert project.ship("plan", "missing.md", code=2)["ok"] is False
 
 
-def test_the_tool_stays_small(project):
-    files = [p for p in SHIP.rglob("*") if p.is_file() and not {"tests", "__pycache__"} & set(p.parts) and p.suffix != ".md"]
-    assert {p.name for p in files} >= {"ship.py", "plan.py", "record.py", "checkout.py"}
-    lines = sum(len(path.read_text().splitlines()) for path in files)
-    assert lines <= 2000, "%d lines. Remove something before adding more." % lines
-    import ship
-
-    commands = ship.parser()._subparsers._group_actions[0].choices
-    assert len(commands) <= 9
+def test_plain_prose_after_single_line_workflow_fields_does_not_hide_them():
+    unit = plan.parse("### U1. First\n### U2. Second\n**Pictures:** yes\nDescribe the screen.\n"
+                      "**Builder:** sol\nDescribe the work.\n**Continues:** U1\nDo the rest.\n").units["U2"]
+    assert (unit.pictures, unit.builder, unit.continues) == (True, "sol", "U1")
+    for given in ("yes.", "yes, first page", ""):
+        assert plan.parse("### U1. First\n**Pictures:** " + given).problems

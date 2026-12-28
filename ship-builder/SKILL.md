@@ -16,7 +16,8 @@ from there.
 
 1. `ship --run RUN status U12` prints the unit's state, its open findings, its text and the requirements it cites. If it is set
    aside or committed, stop and ask the lead. `ship next` is the lead's command.
-2. `../ship/checklist.md`: the questions a reviewer will ask. Read them once, before you build.
+2. `../ship/simple.md`, which your code is held to, and `../ship/checklist.md`, the questions a reviewer will ask. Read them once, before
+   you build.
 3. The project's own rules for agents, such as `AGENTS.md` or `CLAUDE.md`, at the root of the checkout.
 4. The code you will touch, its callers, and one finished piece of the same kind to follow.
 
@@ -39,15 +40,15 @@ there.
 
 ## 2. Before the code
 
-- **Design review.** If the text has the line `**Design review:**`, write one page to `DESIGN-U12.md` at the root of the checkout
-  before any code: how each point named there is solved, what is left behind when it stops halfway and who finishes it, and which
-  data is read and written. Report "design ready" and stop. When the findings come, use them, delete the page and build. There is
-  no second design review.
+- **Core first.** Build the named core only: the types, how the parts connect, the hardest piece working, and one test that shows it.
+  Leave edge cases, texts and polish for later. Report "core ready" and wait. On "go on", build the rest. On "other way", replace
+  the core and report it ready again. If you disagree with the proposed approach, ask for a decision before editing.
 - **Contract first.** If the text has the line `**Contract first:** yes`, write only the contract, meaning signatures, schema and
   error codes, with what is generated from them. Report "contract ready" and stop. When the lead says it is clean, run
   `ship --run RUN commit U12 --contract --message-file F` and build the rest at once. If the contract has to change later, it
   takes the same way again. A unit with `**Kind:** contract` is a contract and nothing else: it goes the normal way, from section
-  3 on.
+  3 on. When both gates apply, get the core approved first. Save the rest of the core in a temporary folder, report only the
+  contract ready, and restore the saved work after the contract lands.
 
 ## 3. Build
 
@@ -63,10 +64,9 @@ code, and under all of them if the unit has a `**Critical:**` line. If the scena
 data, lets someone in or stops someone's work, and name the rest in your report. A failure that no scenario names and that does none
 of these gets neither code nor test.
 
-**Running them.** Run the tests of the packages and screens you change, the unit's own acceptance tests, and lint. While you
-build, run single cases. A suite that takes longer than half a minute runs twice in all: when the unit is finished, and after the
-fixes. Leave the project's full checks and the suites of other packages alone: `ship` runs them at the commit and after it. The
-project's setup has prepared the checkout. If a test reaches a missing or a wrong service or database, stop and tell the lead.
+**Running them.** Run individual tests of what you change, at one width in one browser. Run the focused checks at most once at
+the end, after a change. In a repair round, check only the repaired faults. Ship runs the wide checks. If a test reaches a
+missing or wrong service or database, stop and tell the lead.
 
 **For a bug,** write the test first and see it fail for the reason in the report. Then look for the cause, search for every place
 that has it, and fix it in all of them. A guard at the place where it showed up leaves the other places broken.
@@ -84,10 +84,10 @@ see a clearly better way:
 
 1. **Break it on purpose** only where you fixed a bug, and for what a `**Critical:**` line of the unit names. Do it in one batch
    when the code is finished: run the tests of these places unbroken, then once per fault with one fault in the code, then
-   unbroken again. A bug whose test you saw fail before the fix needs no second proof. Nothing else asks for faults
-   on purpose. If a test scenario does, write the ordinary test for it.
-2. **Read your whole diff** once, new files included. Fix what is wrong, and remove what the unit does not need and each test that
-   another one covers. Then stop: no second look, and no written answers to the checklist. A reviewer reads next.
+   unbroken again. A bug whose test you saw fail before the fix needs no second proof. If a test scenario
+   asks for more faults, write the ordinary test.
+2. **Read your whole diff** once, new files included. Fix what is wrong, and remove what the unit does not need, what `simple.md`
+   forbids and each test that another one covers. Then stop: no second look, no written answers to the checklist.
 
 ## 5. Report to the lead, and stop
 
@@ -95,8 +95,10 @@ Say **ready for review**, then:
 
 - one line for each requirement and each test scenario of the unit: where it is in the code, and the test that shows it. For a
   shared requirement say which part this is and, if the plan names it, which unit has the rest
+- what you used again or made general, and what you wrote new beside something similar, and why
 - where you departed from the plan, and why
 - what is left out, not working or not tested. Say it first if there is something
+- the calls to the database and the commits that one use costs, counted from what the person does
 - the lines of code, the lines of tests, and the seconds of tests you ran
 
 Leave the code alone until the lead comes back. The reviewers are reading it. You never ask for your own review. If a reviewer's
@@ -111,7 +113,7 @@ key reaches you, tell the lead and do not use it.
 2. For each cause, make a test fail, by extending the nearest one if you can. Fix the cause, and search for the same mistake in the
    rest of your change and in the code it calls.
 3. Look at what your fix touches: its callers, the states next to it, the other order of events, and whether its test would really
-   fail. Most later findings come from the fix before.
+   fail.
 4. If a finding is wrong, show it with a test, or with a comment at that place that gives the reason. The next reviewer sees only
    the code, not your report.
 5. Fix only blocking findings. The others are on the record, and the lead decides about them.

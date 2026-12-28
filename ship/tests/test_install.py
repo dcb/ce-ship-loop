@@ -151,7 +151,7 @@ def test_every_harness_gets_the_same_texts_and_what_was_there_is_kept(machine):
         assert machine.texts(home) == machine.texts(".claude")
         there = {p.name for p in (machine.home / home / "skills").iterdir()}
         assert there == {*SKILLS, "ship"} if home == ".claude" else there == {*SKILLS}
-        kept = {p.name[:-len(p.name.split("-2")[-1]) - 2]: p for p in (machine.home / home / "skills.bak").iterdir()}
+        kept = {p.name.rsplit("-", 3)[0]: p for p in (machine.home / home / "skills.bak").iterdir()}
         assert set(kept) == {*OLD}
         if home == ".claude_work":  # links, to skills that have moved too
             assert all(p.is_symlink() for p in kept.values())

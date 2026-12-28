@@ -24,6 +24,17 @@ def test_units_committed_before_the_start_do_not_count(project):
     assert listed["can_start"] == ["U2", "U3", "U4"]
 
 
+def test_the_units_of_a_merged_branch_do_not_count(project):
+    project.start()
+    project.finish("U1")
+    project.git("checkout", "-q", "-b", "other", "HEAD~")
+    project.finish("U4")
+    project.git("checkout", "-q", "main")
+    project.git("merge", "-q", "--no-verify", "-X", "ours", "-m", "Bring in the other branch", "other")
+    project.finish("U2")
+    assert project.ship("next")["done"] == ["U1", "U2"]
+
+
 def test_a_unit_waits_for_a_commit_or_a_contract(project):
     project.start()
     listed = project.ship("next")
@@ -36,7 +47,7 @@ def test_a_unit_waits_for_a_commit_or_a_contract(project):
     assert listed["can_start"] == ["U1", "U2", "U3", "U4"] and listed["done"] == []
 
 
-def test_a_failed_area_check_holds_dependents_until_it_passes(project):
+def test_a_failed_area_check_holds_only_the_units_that_its_repair_names(project):
     project.settings(check_area="test ! -e broken")
     project.commit("settings", {"broken": ""})
     project.start()
@@ -46,18 +57,16 @@ def test_a_failed_area_check_holds_dependents_until_it_passes(project):
     failed = project.ship("area", "orders", code=3)
     assert failed["next"] == "ship --run %s status" % project.run and "ship --run %s area orders" % project.run in failed["message"]
     listed = project.ship("next")
-    assert listed["can_start"] == ["U4"] and "area orders" in listed["waiting"]["U3"]
-    assert "area orders" in project.ship("next", "U3", code=1)["message"]
+    assert {"U3", "U4"} <= {*listed["can_start"]}
     assert "Add a unit in that area" in project.ship("status")["to_do"][0]["what"]
 
-    # The unit that repairs an area belongs to it, so the failure must not hold it.
-    text = (project.repo / "plan.md").read_text() + "\n### U5. Repair\n**Area:** orders\n**Dependencies:** U2\n"
+    text = (project.repo / "plan.md").read_text() + "\n### U5. Repair\n**Area:** orders\n**Dependencies:** U2\n**Holds:** U3\n"
     project.commit("plan the repair", {"plan.md": text})
-    assert "U5" in project.ship("next")["can_start"]
+    listed = project.ship("next")
+    assert "U5" in listed["can_start"] and listed["waiting"]["U3"] == "waits for U5 to be committed"
     (project.repo / "broken").unlink()
     project.finish("U5")
     assert project.ship("status")["to_do"][0]["command"] == "ship --run %s area orders" % project.run
-    assert "U3" in project.ship("next")["waiting"]
     project.ship("area", "orders")
     assert "U3" in project.ship("next")["can_start"]
     assert project.ship("status")["areas"]["orders"] == "passed"
